@@ -16,6 +16,7 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationCutoverResult;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
+import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
 import com.zlt.aps.lh.engine.strategy.support.ScheduleSubstitutionDirective;
 import com.zlt.aps.lh.engine.strategy.support.SharedMouldSubstitutionPlan;
 import com.zlt.aps.lh.engine.strategy.support.SharedMouldSubstitutionRecord;
@@ -103,7 +104,7 @@ public class SharedMouldSubstitutionCoordinator {
             SkuScheduleDTO targetSku = resolveSku(
                     context, unscheduled.getMaterialCode(),
                     unscheduled.getProductStatus());
-            if (Objects.isNull(targetSku)) {
+            if (Objects.isNull(targetSku) || PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, targetSku)) {
                 continue;
             }
             successGroupCount += substituteTargetSku(

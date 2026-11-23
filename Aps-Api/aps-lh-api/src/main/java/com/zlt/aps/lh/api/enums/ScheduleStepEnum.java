@@ -38,6 +38,10 @@ public enum ScheduleStepEnum {
     S4_5_1_SPECIAL_MATERIAL_SUBSTITUTION("S4.5.1", "特殊材料硫化机置换"),
     /** S4.5.3 试制/量试虚拟机台排产：全部实际机台排产阶段完成后，对仍有硫化余量的试制/量试新增候选执行最终兜底 */
     S4_5_3_TRIAL_VIRTUAL_MACHINE_PRODUCTION("S4.5.3", "试制/量试虚拟机台排产"),
+    /**
+     * 置换后的累计欠产余量收尾实机增产。
+     */
+    S4_5_5_SHORTAGE_ENDING_EXPANSION("S4.5.5", "累计欠产余量收尾增机"),
     S4_6_RESULT_VALIDATION("S4.6", "结果校验与发布保存");
 
     /** 步骤编码 */

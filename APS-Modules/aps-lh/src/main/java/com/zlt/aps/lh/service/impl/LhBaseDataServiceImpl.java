@@ -653,6 +653,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
 
         // 年度精准计划完整性只做告警：不自动生成计划、不阻断其他机台排程，
         // 但同时写应用日志和排程过程日志，便于 MES/设备主数据侧闭环补齐或去重。
+        LhPrecisionDatePolicy.rebuildIndex(context);
         auditAnnualMaintenancePlan(context);
 
         // 4. 胎胚收尾标识：依赖月计划、胎胚库存、月累计完成量、T日班次完成量、前日排程结果等均已就绪，
@@ -3841,7 +3842,9 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                                 .and(repairWrapper -> repairWrapper
                                         .eq(MdmDevicePlanShut::getMachineStopType,
                                                 MachineStopTypeEnum.PLANNED_REPAIR.getCode())
-                                        .ge(MdmDevicePlanShut::getBeginDate, cleaningCandidateStartDate))
+                                        .ge(!LhPrecisionDatePolicy.isEnabled(context), MdmDevicePlanShut::getBeginDate, cleaningCandidateStartDate)
+                                        .gt(LhPrecisionDatePolicy.isEnabled(context), MdmDevicePlanShut::getEndDate,
+                                                LhScheduleTimeUtil.addDays(cleaningCandidateStartDate, -1)))
                                 .or(faultWrapper -> faultWrapper
                                         .eq(MdmDevicePlanShut::getMachineStopType,
                                                 MachineStopTypeEnum.TEMPORARY_FAULT.getCode())
@@ -4709,9 +4712,9 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
 
     /**
      * 加载硫化精度保养计划，按机台编号建立Map。
-     * <p>年度完整性审计读取全年原始计划；运行态只加载计划日期不早于排程T日、DAYS_TO_DUE进入
+     * <p>年度完整性审计读取全年原始计划；运行态仅加载原计划日不早于窗口T日、DAYS_TO_DUE进入
      * 预警范围、完成状态为未完成且实际执行日期为空的计划。精度允许在计划日前提前执行，但禁止把
-     * 计划日期已经早于T日的历史计划延后到当前窗口执行。
+     * 历史过期计划延后执行；延期日志不参与资格判断。
      * 已安排但设备侧未执行的计划不再按排程日期排除，允许在后续排程中基于最新数据重新评估。</p>
      *
      * @param context     排程上下文
@@ -4731,13 +4734,12 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                         .eq(LhPrecisionPlan::getYear, BigDecimal.valueOf(scheduleYear))
                         .eq(LhPrecisionPlan::getIsDelete, DeleteFlagEnum.NORMAL.getCode()));
 
-        // PLAN_DATE >= T是精度计划进入本轮排程的首要前提，确保精度只能提前、不能延后；
+        // 始终要求PLAN_DATE >= T，维修阻断不改变原日期准入；
         // 在满足该前提的计划中，再直接使用DAYS_TO_DUE判断30天预警和3天强制范围。
         List<LhPrecisionPlan> maintenancePlanList = lhPrecisionPlanMapper.selectList(
                 new LambdaQueryWrapper<LhPrecisionPlan>()
                         .eq(LhPrecisionPlan::getFactoryCode, factoryCode)
                         .eq(LhPrecisionPlan::getYear, BigDecimal.valueOf(scheduleYear))
-                        .eq(LhPrecisionPlan::getIsDelete, DeleteFlagEnum.NORMAL.getCode())
                         .isNotNull(LhPrecisionPlan::getPlanDate)
                         .ge(LhPrecisionPlan::getPlanDate, scheduleDate)
                         .isNotNull(LhPrecisionPlan::getDaysToDue)

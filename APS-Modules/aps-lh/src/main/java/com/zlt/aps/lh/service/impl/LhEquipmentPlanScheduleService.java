@@ -140,6 +140,9 @@ public class LhEquipmentPlanScheduleService {
      */
     public boolean acceptSandBlastRepairPrecision(LhScheduleContext context, PrecisionMaintenanceJudgeDTO decision,
             List<MachineCleaningWindowDTO> sources, Date inspectionStart, Date inspectionEnd) {
+        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, decision.getPrecisionStartTime())) {
+            return false;
+        }
         EquipmentPlanTimeline original = timelineResolver.resolvePrecision(context, decision,
                 "喷砂维修精度:" + decision.getMachineCode() + ":" + inspectionStart.getTime());
         if (this.hasEffectiveArrangement(context, original.getPhysicalMachineCode())) {
@@ -441,6 +444,9 @@ public class LhEquipmentPlanScheduleService {
 
     /** @param context 上下文 @param timeline 候选时间计划 @return 正式接受门禁的拒绝原因 */
     private String resolveAcceptanceRejectReason(LhScheduleContext context, EquipmentPlanTimeline timeline) {
+        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, timeline.getMaintenanceStartTime())) {
+            return "计划性维修日期不允许精度";
+        }
         String conflict = this.resolveUnsupportedCombination(context, timeline);
         if (StringUtils.isNotBlank(conflict)) {
             return conflict;
@@ -738,6 +744,9 @@ public class LhEquipmentPlanScheduleService {
                 this.revokeArrangement(context, timeline.getPrecisionPlanId(), "最终实际窗口已撤销或与接受时间计划不一致");
                 continue;
             }
+            if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, timeline.getMaintenanceStartTime())) {
+                throw new IllegalStateException(com.ruoyi.common.i18n.utils.I18nUtil.getMessage("ui.data.excut.error"));
+            }
             this.validateFinalProduction(context, timeline);
             context.getEquipmentPlanRuntimeState().getArrangementMap().put(timeline.getPrecisionPlanId(),
                     arrangement.withStatus(EquipmentPlanArrangement.Status.FINALIZED, "后置裁量及安排一致性收口完成"));
@@ -920,6 +929,8 @@ public class LhEquipmentPlanScheduleService {
                 + "|" + (Objects.isNull(prediction) ? null : prediction.getTime())
                 + "|" + (Objects.isNull(confirmed) ? null : confirmed.getTime())
                 + "|" + (Objects.isNull(plan) ? null : plan.getId() + ":" + plan.getDaysToDue() + ":" + plan.getPlanDate())
+                + "|" + context.getRepairPlanRuntimeState().getPrecisionBlockedDates().keySet()
+                + "|" + LhPrecisionDatePolicy.isEnabled(context)
                 + "|" + quotaVersion + "|" + this.occupationFingerprint(context, machine.getMachineCode());
     }
 

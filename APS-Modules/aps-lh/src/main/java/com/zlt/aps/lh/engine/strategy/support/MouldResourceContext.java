@@ -4,6 +4,7 @@ import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
+import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.impl.ContinuationSandBlastRecoveryService;
@@ -244,7 +245,7 @@ public class MouldResourceContext {
         List<String> resultList = new ArrayList<String>(availableMouldCodeList.size());
         for (String mouldCode : availableMouldCodeList) {
             if (occupiedMouldCodeSet.contains(mouldCode)
-                    || this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime)
+                    || this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime, null)
                     || (!CollectionUtils.isEmpty(excludedMouldCodeSet)
                     && excludedMouldCodeSet.contains(mouldCode))) {
                 continue;
@@ -359,7 +360,7 @@ public class MouldResourceContext {
             for (String mouldCode : allowedMouldCodeList) {
                 if (!availableMouldCodeList.contains(mouldCode)
                         || occupiedMouldCodeSet.contains(mouldCode)
-                        || this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime)
+                        || this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime, machineCode)
                         || allocatedMouldCodeList.contains(mouldCode)) {
                     continue;
                 }
@@ -427,7 +428,7 @@ public class MouldResourceContext {
                 : new LinkedHashSet<String>(forcedMouldCodeList);
         LinkedHashSet<String> releasableMouldCodeSet = machineBoundMouldCodeMap.get(machineCode);
         List<String> occupiedForcedMouldCodeList = resolveOccupiedSkuMouldCodeList(
-                new ArrayList<String>(forcedMouldCodeSet), releasableMouldCodeSet, resourceReferenceTime);
+                new ArrayList<String>(forcedMouldCodeSet), releasableMouldCodeSet, resourceReferenceTime, machineCode);
         int availableMouldQty = CollectionUtils.isEmpty(availableMouldCodeList)
                 ? 0 : availableMouldCodeList.size();
         if (forcedMouldCodeSet.size() != requiredMouldQty
@@ -471,7 +472,8 @@ public class MouldResourceContext {
      * @return 本次原组或替代组的实时资源校验结果
      */
     public synchronized MouldResourceAllocationResult previewHistoricalAllocation(PreviousAlternatePlanReleaseEvent event, Date resourceTime) {
-        if (event.getExecutionPlan() != null
+        if (scheduleContext.getCleaningPlanRuntimeState().getCrossMachineTransferTargets().containsKey(event.getMachineCode())
+                || event.getExecutionPlan() != null
                 || StringUtils.equals(event.getPlan().getBeforeMaterialCode(), event.getPlan().getAfterMaterialCode())
                 || event.resolveProductionRole() == PreviousAlternatePlanReleaseEvent.ProductionRole.SAME_MATERIAL_ACTION) {
             return this.resolveAllocation(event.getPlan().getAfterMaterialCode(), event.getMachineCode(), resourceTime);
@@ -509,6 +511,217 @@ public class MouldResourceContext {
                 original.getOriginalMouldCodes(), selected, resourceTime, originalAllocation.getSkipReason(),
                 scheduleContext.isPreviousAlternateGroupPreview() ? "关联预演" : "正式候选");
         return replacement;
+    }
+
+    /**
+     * 使用候选真实月计划及历史身份预检首选完整组，供历史等待和预留复用。
+     * 没有合法组合时保留原分配器的资源诊断，不改变已经冻结的精确重放。
+     *
+     * @param sku 历史后料及月计划来源
+     * @param machine 目标机台
+     * @param resourceTime 实际资源时刻
+     * @return 首选完整组的资源结果或原有失败诊断
+     */
+    public synchronized MouldResourceAllocationResult previewPreferredAllocation(SkuScheduleDTO sku,
+            MachineScheduleDTO machine, Date resourceTime) {
+        List<MouldSelectionDecision> choices = this.previewSelectionCandidates(sku, machine, resourceTime, Collections.emptySet());
+        return choices.isEmpty() ? this.resolveAllocation(sku.getMaterialCode(), machine.getMachineCode(), resourceTime)
+                : this.resolveExactAllocation(sku.getMaterialCode(), machine.getMachineCode(), choices.get(0).getMouldCodes(), resourceTime);
+    }
+
+    /**
+     * 按本次物料、历史身份及场景构造有限的合法完整组合，不修改资源账本。
+     * 每个来源最多构造一组，另保留原组的合法动作；不枚举模具组合。
+     *
+     * @param sku 当前物料状态及月计划来源
+     * @param machine 当前运行侧
+     * @param resourceTime 明确资源时刻
+     * @param excluded 本次成对候选已经选用的模具
+     * @return 按指定优先级及动作偏好排序的完整组合
+     */
+    public synchronized List<MouldSelectionDecision> previewSelectionCandidates(SkuScheduleDTO sku,
+            MachineScheduleDTO machine, Date resourceTime, Set<String> excluded) {
+        if (sku == null || machine == null || resourceTime == null) {
+            return Collections.emptyList();
+        }
+        String machineCode = machine.getMachineCode();
+        String materialCode = sku.getMaterialCode();
+        MouldSelectionDecision frozen = scheduleContext.getActiveMouldSelections().get(machineCode);
+        if (frozen != null && frozen.matches(sku, machineCode)) {
+            return this.resolveExactAllocation(materialCode, machineCode, frozen.getMouldCodes(), resourceTime).isAllowed()
+                    ? Collections.singletonList(frozen) : Collections.emptyList();
+        }
+        MouldSelectionPolicy.Preference preference = MouldSelectionPolicy.preference(scheduleContext, sku, machineCode);
+        Set<String> original = MouldSelectionPolicy.actualMoulds(scheduleContext, machineCode);
+        PreviousAlternatePlanReleaseEvent event = scheduleContext.getActivePreviousAlternateEvent();
+        if (event != null && (!StringUtils.equals(event.getMachineCode(), machineCode)
+                || !scheduleContext.matchesPreviousAlternateAfterMaterial(event.getPlan(), materialCode, sku.getProductStatus()))) {
+            event = null;
+        }
+        List<String> replayMoulds = scheduleContext.getPreviousAlternatePlannedMouldMap().get(machineCode);
+        boolean fixed = HistoricalMouldCleaningTransferSupport.resolveCrossMachineSource(scheduleContext, machineCode) != null
+                || !CollectionUtils.isEmpty(replayMoulds) || StringUtils.isNotBlank(scheduleContext.getCleaningPlanRuntimeState().getActiveRecoverySourceMachineCode())
+                || !CollectionUtils.isEmpty(scheduleContext.resolveOnlySandBlastRequeueEvents(sku))
+                || scheduleContext.isScheduleSubstitutionSku(sku)
+                || event != null && (HistoricalMouldCleaningTransferSupport.resolveReceivingSource(
+                        scheduleContext, event.getPlan()) != null
+                        || scheduleContext.getPreviousAlternatePlannedMouldMap().containsKey(machineCode));
+        if (fixed) {
+            MouldResourceAllocationResult allocation = CollectionUtils.isEmpty(replayMoulds)
+                    ? this.resolveAllocation(materialCode, machineCode, resourceTime)
+                    : this.resolveExactAllocation(materialCode, machineCode, replayMoulds, resourceTime);
+            if (!allocation.isAllowed() || !Collections.disjoint(excluded, allocation.getAllocatedMouldCodeList())) {
+                return Collections.emptyList();
+            }
+            String action = this.canRetainTypeBlock(sku, machine, original, allocation.getAllocatedMouldCodeList(), event)
+                    ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
+            if (event != null && event.getExecutionPlan() != null) {
+                action = event.getExecutionPlan().getAction().getChangeMouldType();
+            }
+            if (StringUtils.isNotBlank(scheduleContext.getCleaningPlanRuntimeState().getActiveRecoverySourceMachineCode())) {
+                action = MouldChangeTypeEnum.REGULAR.getCode();
+            }
+            MouldSelectionDecision fixedDecision = this.selectionDecision(sku, machineCode, original,
+                    allocation.getAllocatedMouldCodeList(), action, preference, resourceTime, "精确来源组合保持原资源边界");
+            if (!CollectionUtils.isEmpty(replayMoulds) && event == null
+                    && MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(action)) {
+                // 配对侧也只能重放原组；主侧的已确认动作决定整机按01还是02执行。
+                return java.util.Arrays.asList(fixedDecision, this.selectionDecision(sku, machineCode, original,
+                        allocation.getAllocatedMouldCodeList(), MouldChangeTypeEnum.REGULAR.getCode(), preference,
+                        resourceTime, "配对侧原组精确重放正规动作"));
+            }
+            return Collections.singletonList(fixedDecision);
+        }
+        int required = this.resolveRequiredMouldQty(machineCode);
+        Set<String> releasable = machineBoundMouldCodeMap.get(machineCode);
+        List<String> available = skuAvailableMouldCodeMap.getOrDefault(materialCode, Collections.emptyList());
+        List<String> legal = available.stream()
+                .filter(code -> !excluded.contains(code) && !this.isUnavailableAtResourceTime(code, resourceTime, machineCode))
+                .filter(code -> !occupiedMouldCodeSet.contains(code) || releasable != null && releasable.contains(code))
+                .collect(Collectors.toList());
+        boolean sameMaterialAction = event != null && event.resolveProductionRole()
+                == PreviousAlternatePlanReleaseEvent.ProductionRole.SAME_MATERIAL_ACTION;
+        boolean singleReplacement = sameMaterialAction && event.isSingleMouldReplacement();
+        Set<String> retained = singleReplacement ? event.getRetainedMouldCodes() : Collections.emptySet();
+        List<String> replacementPool = sameMaterialAction
+                ? legal.stream().filter(code -> !original.contains(code)).collect(Collectors.toList()) : legal;
+        List<MouldSelectionDecision> candidates = new ArrayList<>();
+        Set<Set<String>> seen = new LinkedHashSet<>();
+        for (int tier = 0; tier < 3; tier++) {
+            List<String> ordered = preference.order(replacementPool, tier);
+            if (singleReplacement && (original.size() != required || retained.size() != required - 1)) {
+                continue;
+            }
+            int needed = required - retained.size();
+            if (ordered.size() < needed) {
+                continue;
+            }
+            List<String> selected = new ArrayList<>(retained);
+            selected.addAll(ordered.subList(0, needed));
+            if (!seen.add(new LinkedHashSet<>(selected)) || !this.resolveExactAllocation(materialCode, machineCode, selected, resourceTime).isAllowed()) {
+                continue;
+            }
+            String action = this.canRetainTypeBlock(sku, machine, original, selected, event)
+                    ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
+            candidates.add(this.selectionDecision(sku, machineCode, original, selected, action,
+                    preference, resourceTime, "来源层级=" + tier + "；不可用指定模具已按资源及完整组约束排除"));
+            if (MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(action)) {
+                candidates.add(this.selectionDecision(sku, machineCode, original, selected,
+                        MouldChangeTypeEnum.REGULAR.getCode(), preference, resourceTime, "完整原组可按正规换模重装，供历史类型优先及整机配对回退"));
+            }
+        }
+        // 同料整组禁止新旧混搭；只有没有完整替代组时才允许原整组。单副换模不得回装原组兜底。
+        if (!singleReplacement && (!sameMaterialAction || candidates.isEmpty()
+                || MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(preference.getActionType()))
+                && original.size() == required && Collections.disjoint(original, excluded)
+                && this.resolveExactAllocation(materialCode, machineCode, new ArrayList<>(original), resourceTime).isAllowed()) {
+            String action = this.canRetainTypeBlock(sku, machine, original, new ArrayList<>(original), event)
+                    ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
+            MouldSelectionDecision originalDecision = this.selectionDecision(sku, machineCode, original,
+                    new ArrayList<>(original), action, preference, resourceTime, "完整原组合法回退");
+            if (candidates.stream().noneMatch(candidate -> new LinkedHashSet<>(candidate.getMouldCodes()).equals(original)
+                    && candidate.getActionType().equals(originalDecision.getActionType()))) {
+                candidates.add(originalDecision);
+            }
+            if (MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(action)) {
+                candidates.add(this.selectionDecision(sku, machineCode, original, new ArrayList<>(original),
+                        MouldChangeTypeEnum.REGULAR.getCode(), preference, resourceTime, "完整原组可按正规换模重装，供历史类型优先及整机配对回退"));
+            }
+        }
+        candidates.sort(preference::compare);
+        return candidates;
+    }
+
+    /**
+     * 核对换块必须保留真实完整组；历史后料快照不能冒充前料共模事实。
+     *
+     * @param sku 后物料
+     * @param machine 实际机台
+     * @param original 原组
+     * @param selected 目标组
+     * @param event 当前精确历史事件，可为空
+     * @return 是否可执行换活字块
+     */
+    private boolean canRetainTypeBlock(SkuScheduleDTO sku, MachineScheduleDTO machine, Set<String> original,
+            List<String> selected, PreviousAlternatePlanReleaseEvent event) {
+        if (original.size() != this.resolveRequiredMouldQty(machine.getMachineCode())
+                || !original.equals(new LinkedHashSet<>(selected))
+                || !this.areAllMouldCodesValidForSku(sku.getMaterialCode(), original)
+                || ContinuationSandBlastRecoveryService.isRecoveryCandidate(sku)) {
+            return false;
+        }
+        if (event != null) {
+            if (event.resolveProductionRole() == PreviousAlternatePlanReleaseEvent.ProductionRole.SAME_MATERIAL_ACTION) {
+                return MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(event.getPlan().getChangeMouldType());
+            }
+            String before = event.resolveProductionRole() == PreviousAlternatePlanReleaseEvent.ProductionRole.AFTER_MATERIAL_PREPARATION
+                    ? event.getPlan().getBeforeMaterialCode() : event.getMaterialCode();
+            Set<String> beforeMoulds = scheduleContext.getSkuMouldRelMap().getOrDefault(before, Collections.emptyList())
+                    .stream().filter(Objects::nonNull).map(MdmSkuMouldRel::getMouldCode).collect(Collectors.toSet());
+            return StringUtils.isNotBlank(before) && beforeMoulds.containsAll(original);
+        }
+        return StringUtils.isNotBlank(machine.getCurrentMaterialCode())
+                && !StringUtils.equals(machine.getCurrentMaterialCode(), sku.getMaterialCode())
+                && scheduleContext.getSkuMouldRelMap().getOrDefault(machine.getCurrentMaterialCode(), Collections.emptyList())
+                .stream().filter(Objects::nonNull).map(MdmSkuMouldRel::getMouldCode).collect(Collectors.toSet()).containsAll(original);
+    }
+
+    /**
+     * 将资源核验成功的组转换为可追溯决定。
+     *
+     * @param sku 后物料状态
+     * @param machineCode 运行侧
+     * @param original 原组
+     * @param selected 完整目标组
+     * @param action 实际动作
+     * @param preference 偏好来源
+     * @param resourceTime 资源时刻
+     * @param reason 决策原因
+     * @return 不可变模具决定
+     */
+    private MouldSelectionDecision selectionDecision(SkuScheduleDTO sku, String machineCode, Set<String> original,
+            List<String> selected, String action, MouldSelectionPolicy.Preference preference, Date resourceTime, String reason) {
+        Set<String> available = new java.util.HashSet<>(skuAvailableMouldCodeMap.getOrDefault(
+                sku.getMaterialCode(), Collections.emptyList()));
+        Set<String> selectedSet = new java.util.HashSet<>(selected);
+        Set<String> bound = machineBoundMouldCodeMap.getOrDefault(machineCode, new LinkedHashSet<>());
+        Map<String, String> skipped = new LinkedHashMap<>();
+        preference.getRanks().keySet().stream().filter(code -> !selectedSet.contains(code)).forEach(code -> {
+            String skipReason;
+            if (!available.contains(code)) {
+                skipReason = "不适配后料或台账/到货不可用";
+            } else if (this.isUnavailableAtResourceTime(code, resourceTime, machineCode)) {
+                skipReason = "未到真实释放/清洗完成时刻或恢复预留";
+            } else if (occupiedMouldCodeSet.contains(code) && !bound.contains(code)) {
+                skipReason = "其他机台占用";
+            } else {
+                skipReason = "完整组约束、数量已满足或前序方案回退";
+            }
+            skipped.put(code, skipReason);
+        });
+        return new MouldSelectionDecision(machineCode, sku.getMaterialCode(), sku.getProductStatus(), action,
+                original, selected, preference.sources(selected), preference.getPlanId(), resourceTime.getTime(),
+                reason + "；历史类型=" + preference.getActionType() + "；未选指定=" + skipped);
     }
 
     /**
@@ -551,6 +764,17 @@ public class MouldResourceContext {
      */
     private MouldResourceAllocationResult resolveAllocation(String materialCode, String machineCode, Date resourceReferenceTime) {
         Objects.requireNonNull(resourceReferenceTime, "模具分配必须提供明确的资源时刻");
+        MouldSelectionDecision decision = scheduleContext.getActiveMouldSelections().get(machineCode);
+        if (decision != null && decision.matches(materialCode, machineCode)) {
+            return this.resolveExactAllocation(materialCode, machineCode, decision.getMouldCodes(), resourceReferenceTime);
+        }
+
+        MachineCleaningWindowDTO transferSource = HistoricalMouldCleaningTransferSupport
+                .resolveCrossMachineSource(scheduleContext, machineCode);
+        if (transferSource != null && StringUtils.equals(materialCode, transferSource.getSourceMaterialCode())) {
+            return this.resolveExactAllocation(materialCode, machineCode,
+                    new ArrayList<>(LhMouldCodeUtil.splitMouldCode(transferSource.getMouldCode())), resourceReferenceTime);
+        }
         int requiredMouldQty = resolveRequiredMouldQty(machineCode);
         String recoverySource = scheduleContext.getCleaningPlanRuntimeState().getActiveRecoverySourceMachineCode();
         if (StringUtils.isNotBlank(recoverySource)) {
@@ -598,7 +822,7 @@ public class MouldResourceContext {
         List<String> availableMouldCodeList = skuAvailableMouldCodeMap.get(materialCode);
         int availableMouldQty = CollectionUtils.isEmpty(availableMouldCodeList) ? 0 : availableMouldCodeList.size();
         LinkedHashSet<String> releasableMouldCodeSet = machineBoundMouldCodeMap.get(machineCode);
-        List<String> occupiedSkuMouldCodeList = resolveOccupiedSkuMouldCodeList(availableMouldCodeList, releasableMouldCodeSet, resourceReferenceTime);
+        List<String> occupiedSkuMouldCodeList = resolveOccupiedSkuMouldCodeList(availableMouldCodeList, releasableMouldCodeSet, resourceReferenceTime, machineCode);
         int occupiedMouldQty = occupiedSkuMouldCodeList.size();
         int remainingAvailableMouldQty = Math.max(0, availableMouldQty - occupiedMouldQty);
         if (CollectionUtils.isEmpty(availableMouldCodeList)) {
@@ -621,7 +845,7 @@ public class MouldResourceContext {
         }
         List<String> allocatedMouldCodeList = new ArrayList<String>(requiredMouldQty);
         for (String mouldCode : availableMouldCodeList) {
-            if (this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime)
+            if (this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime, machineCode)
                     || (occupiedMouldCodeSet.contains(mouldCode)
                     && (CollectionUtils.isEmpty(releasableMouldCodeSet) || !releasableMouldCodeSet.contains(mouldCode)))) {
                 continue;
@@ -864,16 +1088,17 @@ public class MouldResourceContext {
      * @param availableMouldCodeList 物料有效关系模具
      * @param releasableMouldCodeSet 当前机台可交接的模具
      * @param resourceReferenceTime 本次资源时刻
+     * @param machineCode 本次实际领取机台
      * @return 本次不可分配的模具编码列表
      */
     private List<String> resolveOccupiedSkuMouldCodeList(List<String> availableMouldCodeList,
-                                                         Set<String> releasableMouldCodeSet, Date resourceReferenceTime) {
+                                                         Set<String> releasableMouldCodeSet, Date resourceReferenceTime, String machineCode) {
         if (CollectionUtils.isEmpty(availableMouldCodeList)) {
             return Collections.emptyList();
         }
         List<String> resultList = new ArrayList<String>(availableMouldCodeList.size());
         for (String mouldCode : availableMouldCodeList) {
-            if (this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime)
+            if (this.isUnavailableAtResourceTime(mouldCode, resourceReferenceTime, machineCode)
                     || (occupiedMouldCodeSet.contains(mouldCode)
                     && (CollectionUtils.isEmpty(releasableMouldCodeSet) || !releasableMouldCodeSet.contains(mouldCode)))) {
                 resultList.add(mouldCode);
@@ -888,9 +1113,20 @@ public class MouldResourceContext {
      *
      * @param mouldCode 模具编码
      * @param resourceReferenceTime 调用方明确的资源可用时刻
+     * @param machineCode 实际领取机台；普通空闲资源查询为空
      * @return 模具尚未释放或归属于其他待恢复来源时返回true
      */
-    private boolean isUnavailableAtResourceTime(String mouldCode, Date resourceReferenceTime) {
+    private boolean isUnavailableAtResourceTime(String mouldCode, Date resourceReferenceTime, String machineCode) {
+        SprayMouldCrossMachineTransfer transfer = scheduleContext.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferMoulds().get(mouldCode);
+        if (transfer != null) {
+            PreviousAlternatePlanReleaseEvent active = scheduleContext.getActivePreviousAlternateEvent();
+            if (!transfer.matchesActivePlan(active)
+                    || machineCode != null && !transfer.getTargetMoulds()
+                    .getOrDefault(machineCode, Collections.emptySet()).contains(mouldCode)) {
+                return true;
+            }
+        }
         Date releaseTime = HistoricalMouldCleaningTransferSupport.resolveMouldReleaseTime(scheduleContext, mouldCode);
         return ContinuationSandBlastRecoveryService.isReservedMould(scheduleContext, mouldCode)
                 || (Objects.nonNull(releaseTime) && resourceReferenceTime.before(releaseTime));

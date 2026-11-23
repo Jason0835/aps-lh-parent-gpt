@@ -2,6 +2,7 @@ package com.zlt.aps.lh.engine.template;
 
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.handler.ContinuousProductionHandler;
+import com.zlt.aps.lh.service.impl.StructureEndingContinuationService;
 import com.zlt.aps.lh.handler.DedicatedSupplyTransferHandler;
 import com.zlt.aps.lh.handler.StructureSwitchProductionHandler;
 import com.zlt.aps.lh.handler.StructureEndingContinuationHandler;
@@ -12,6 +13,7 @@ import com.zlt.aps.lh.handler.PreValidationHandler;
 import com.zlt.aps.lh.handler.ResultValidationHandler;
 import com.zlt.aps.lh.handler.ScheduleAdjustHandler;
 import com.zlt.aps.lh.handler.SpecialMaterialSubstitutionHandler;
+import com.zlt.aps.lh.handler.ShortageEndingExpansionHandler;
 import com.zlt.aps.lh.handler.TrialVirtualMachineProductionHandler;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -73,11 +75,33 @@ public class LhScheduleTemplateImpl extends AbsLhScheduleTemplate {
     @Resource
     private StructureEndingContinuationHandler structureEndingContinuationHandler;
 
+    /**
+     * 使用实际增机结果确认续作阶段的原机释放。
+     */
+    @Resource
+    private StructureEndingContinuationService structureEndingContinuationService;
+
     @Resource
     private DayPlanAdjustProductionHandler dayPlanAdjustProductionHandler;
 
     @Resource
     private SpecialMaterialSubstitutionHandler specialMaterialSubstitutionHandler;
+
+    /**
+     * 置换完成后的欠产增机入口。
+     */
+    @Resource
+    private ShortageEndingExpansionHandler shortageEndingExpansionHandler;
+
+    /**
+     * 将真实剩余资源交给余量收尾需求。
+     *
+     * @param context 置换后的排程上下文
+     */
+    @Override
+    protected void doShortageEndingExpansion(LhScheduleContext context) {
+        shortageEndingExpansionHandler.handle(context);
+    }
 
     @Resource
     private TrialVirtualMachineProductionHandler trialVirtualMachineProductionHandler;
@@ -108,6 +132,17 @@ public class LhScheduleTemplateImpl extends AbsLhScheduleTemplate {
     @Override
     protected void doAdjustAndGather(LhScheduleContext context) {
         scheduleAdjustHandler.handle(context);
+    }
+
+    /**
+     * 在持久化前联合确认原机释放与新增物理机台，未兑现时重算相关排程阶段。
+     *
+     * @param context 已完成需求归集的批次上下文
+     */
+    @Override
+    protected void doContinuationStages(LhScheduleContext context) {
+        continuousProductionHandler.prepareInputs(context);
+        structureEndingContinuationService.runConfirmedStages(context, () -> super.doContinuationStages(context));
     }
 
     @Override

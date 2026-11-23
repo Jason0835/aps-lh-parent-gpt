@@ -232,6 +232,11 @@ public class SkuScheduleDTO {
     /** 是否严格限制目标量（试制/收尾=true，正式/量试=false）。为true时禁止超出dayN补满班次 */
     private boolean strictTargetQty;
 
+    /**
+     * 当前收尾目标按硫化余量确定，供置换后复核实机增产资格。
+     */
+    private boolean curingSurplusEnding;
+
     /** 是否仅补本月欠产量，非收尾但必须严格目标量、不允许满班超排 */
     private boolean strictNewSpecShortageOnly;
 

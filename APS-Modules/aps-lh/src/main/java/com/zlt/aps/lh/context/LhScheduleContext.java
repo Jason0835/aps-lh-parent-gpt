@@ -11,6 +11,7 @@ import com.zlt.aps.lh.api.domain.dto.*;
 import com.zlt.aps.lh.api.domain.entity.*;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.SingleControlMachineModeEnum;
+import com.zlt.aps.lh.api.enums.ScheduleStepEnum;
 import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.StructureEarlyProductionAdmission;
@@ -20,6 +21,7 @@ import com.zlt.aps.lh.handler.LhSkuSurplusDataInfo;
 import com.zlt.aps.lh.handler.SkuMonthPlanCalculator;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.lh.util.SkuConstructionRefResolverUtil;
 import com.zlt.aps.mdm.api.domain.entity.*;
@@ -271,6 +273,11 @@ public class LhScheduleContext {
      */
     private Map<String, ILhDailyMouldCalcService.DailyMouldSummary> dailyMouldResultMap = new HashMap<>();
     /**
+     * 本批既有续作机台的保留上限，按物料状态和业务日隔离。
+     * 未命中日期继续使用原始日模具目标；该快照不参与数量消费与候选回滚。
+     */
+    private Map<String, Map<LocalDate, Integer>> shortageRequiredMachineCountMap = Collections.emptyMap();
+    /**
      * SKU日硫化产能Map, key=materialCode
      */
     private Map<String, MdmSkuLhCapacity> skuLhCapacityMap = new HashMap<>();
@@ -417,6 +424,16 @@ public class LhScheduleContext {
     private Map<String, StructureEndingContinuationState> structureEndingContinuationStates = new LinkedHashMap<>();
 
     /**
+     * 本批联合尝试未形成实际增机的物料状态键，阶段重算时走普通续作。
+     */
+    private Set<String> unfulfilledStructureEndingSkuKeys = new LinkedHashSet<>();
+
+    /**
+     * 本批续作的历史、胎胚和在机输入已完成初始化，重算只执行资源竞争阶段。
+     */
+    private boolean continuationInputsPrepared;
+
+    /**
      * 已接管历史关系按物理机台建立的只读索引，候选热循环不重复扫描全部历史计划。
      */
     private Map<String, List<LhMouldChangePlan>> structureEndingHistoricalMachinePlans = new LinkedHashMap<>();
@@ -477,6 +494,11 @@ public class LhScheduleContext {
      * 仅独立结构切换步骤执行期间生效，不授予指定交替或资源豁免。
      */
     private boolean structureSwitchScheduling;
+
+    /**
+     * 等结果历史指定次班已兑现时，联合试排首班替代机的准备下限，仅在同步试排作用域内有效。
+     */
+    private Date jointFirstShiftStart;
 
     /**
      * 仅历史指定承接编排期间允许消费已冻结的结构切换后料，不改变资源或数量校验。
@@ -910,20 +932,21 @@ public class LhScheduleContext {
      */
     public boolean isEligiblePreviousAlternateCombination(SkuScheduleDTO sku,
                                                           LhMouldChangePlan plan, String machineCode) {
-        return Objects.nonNull(sku) && Objects.nonNull(plan)
+        return Objects.nonNull(sku) && Objects.nonNull(plan) && !completedOverdueSurplusSkus.contains(sku)
                 && eligiblePreviousAlternatePlans.stream().anyMatch(eligible -> eligible == plan)
                 && StringUtils.equals(plan.getLhMachineCode(), machineCode)
                 && this.matchesPreviousAlternateAfterMaterial(plan, sku.getMaterialCode(), sku.getProductStatus());
     }
 
     /**
-     * 判断试制量试是否命中有效历史指定关系，用于实机优先承接及最终补余量对账。
+     * 判断试制量试来源能否按有效历史关系承接，已按前段欠产下机的来源仅参与虚拟补量。
      *
      * @param sku 待判断SKU
      * @return 是否属于本轮指定交替试制量试
      */
     public boolean hasPreviousAlternateTrialPlan(SkuScheduleDTO sku) {
         return PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)
+                && !completedOverdueSurplusSkus.contains(sku)
                 && eligiblePreviousAlternatePlans.stream().anyMatch(plan ->
                 this.matchesPreviousAlternateAfterMaterial(plan, sku.getMaterialCode(), sku.getProductStatus()));
     }
@@ -1118,6 +1141,15 @@ public class LhScheduleContext {
      * 也不持久化虚拟机台主数据。</p>
      */
     private List<SkuScheduleDTO> trialVirtualMachineCandidateList = new ArrayList<>();
+    /**
+     * 归集时的正余量试制量试来源，供实机全部结束后查找未获承接的需求，按月计划顺序保存。
+     */
+    private final List<SkuScheduleDTO> trialVirtualFallbackSources = new ArrayList<>();
+    /**
+     * S4.3 已按前段欠产下机出队的原始来源，按对象身份区分同物料状态的独立需求。
+     */
+    private final Set<SkuScheduleDTO> completedOverdueSurplusSkus =
+            Collections.newSetFromMap(new IdentityHashMap<>());
     /**
      * 本批前日有效历史关系，只提供指定组合资格，不授予普通新增开关豁免。
      */
@@ -1494,6 +1526,22 @@ public class LhScheduleContext {
     private MouldResourceContext mouldResourceContext;
 
     /**
+     * 当前候选的精确历史来源，由作用域恢复，不参与资源持久化。
+     */
+    private LhMouldChangePlan mouldSelectionSourcePlan;
+
+    /**
+     * 候选时间轴共用的各运行侧模具决定，由作用域安装并恢复。
+     */
+    private Map<String, MouldSelectionDecision> activeMouldSelections = Collections.emptyMap();
+
+    /**
+     * 固定文本偏好的批次内缓存，不缓存可变资源可用性。
+     */
+    private Map<List<String>, MouldSelectionPolicy.Preference> mouldSelectionPreferenceCache = new HashMap<>();
+
+
+    /**
      * 前置指定组合已提交的在机绑定；后续日驱动直接接续同一结果与需求对象。
      */
     private List<ActiveMachineBinding> preScheduledMachineBindingList = new ArrayList<ActiveMachineBinding>(16);
@@ -1822,6 +1870,21 @@ public class LhScheduleContext {
      * 当前执行步骤
      */
     private String currentStep;
+
+    /**
+     * 后置欠产增机当前单组合可消费的真实硫化余量，仅在预演及提交期间生效。
+     */
+    private int shortageEndingAttemptQty;
+
+    /**
+     * 本批置换后的欠产增机阶段已经完成，重复进入时沿用已提交结果。
+     */
+    private boolean shortageEndingExpansionCompleted;
+
+    /**
+     * 普通新增出队之前的需求引用，后置阶段只读取实时账本。
+     */
+    private List<SkuScheduleDTO> shortageExpansionSources = new ArrayList<>();
     /**
      * 校验错误信息集合
      */
@@ -1849,6 +1912,18 @@ public class LhScheduleContext {
      * <p>仅用于当前排程上下文内的过程日志编号，不参与候选过滤、选机排序和排产结果计算。</p>
      */
     private Map<String, Integer> newSpecMachineSelectionCountMap = new LinkedHashMap<String, Integer>(16);
+
+    /**
+     * 判断是否处于标准新增机台选料或其负荷预演，特殊指定、独立结构和班次9使用各自入口。
+     *
+     * @return 当前使用标准新增机台与SKU竞争时返回true
+     */
+    public boolean isOrdinaryMachineSkuSelection() {
+        return ScheduleStepEnum.S4_5_NEW_PRODUCTION.getCode().equals(this.currentStep)
+                && !this.isolatedNextShiftPlan && !this.structureSwitchScheduling
+                && !this.structureEndingContinuationScheduling && this.activePreviousAlternateEvent == null
+                && StringUtils.isBlank(this.specialMaterialSpecifiedMachineCode);
+    }
 
     /**
      * 判断当前 SKU 是否命中特殊材料指定机台排产指令。
@@ -2145,22 +2220,24 @@ public class LhScheduleContext {
         if (CollectionUtils.isEmpty(scheduleResultList) || CollectionUtils.isEmpty(shifts)) {
             return 0;
         }
+        // 每次重建只解析一次班次业务日，同一天有任一正量班次即可登记该机台。
+        Map<LocalDate, List<LhShiftConfigVO>> shiftsByDate = LhScheduleTimeUtil.groupByWorkDate(shifts);
         int recordDateCount = 0;
         for (LhScheduleResult result : scheduleResultList) {
             if (Objects.isNull(result) || StringUtils.isEmpty(result.getLhMachineCode())) {
                 continue;
             }
             Set<LocalDate> recordedDateSet = new LinkedHashSet<LocalDate>(3);
-            for (LhShiftConfigVO shift : shifts) {
-                if (Objects.isNull(shift) || Objects.isNull(shift.getShiftIndex())
-                        || Objects.isNull(shift.getWorkDate())) {
-                    continue;
-                }
-                Integer planQty = ShiftFieldUtil.getShiftPlanQty(
-                        result, shift.getShiftIndex());
-                if (Objects.nonNull(planQty) && planQty > 0) {
-                    recordedDateSet.add(
-                            SkuMonthPlanCalculator.getDate(shift.getWorkDate()));
+            for (Map.Entry<LocalDate, List<LhShiftConfigVO>> day : shiftsByDate.entrySet()) {
+                for (LhShiftConfigVO shift : day.getValue()) {
+                    if (shift.getShiftIndex() == null) {
+                        continue;
+                    }
+                    Integer planQty = ShiftFieldUtil.getShiftPlanQty(result, shift.getShiftIndex());
+                    if (planQty != null && planQty > 0) {
+                        recordedDateSet.add(day.getKey());
+                        break;
+                    }
                 }
             }
             if (!recordedDateSet.isEmpty()

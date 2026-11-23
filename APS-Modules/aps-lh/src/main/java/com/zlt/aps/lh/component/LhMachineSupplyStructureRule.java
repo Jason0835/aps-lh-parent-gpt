@@ -163,10 +163,21 @@ public class LhMachineSupplyStructureRule {
      * @return 匹配快照，无转产关系时返回null
      */
     public StructureDedicatedMachineContext getStructureContext(LhScheduleContext context, SkuScheduleDTO sku) {
+        return findStructureSnapshot(context, sku);
+    }
+
+    /**
+     * 定位专供和物流规则共同使用的年月版本结构快照。
+     *
+     * @param context 本批排程上下文
+     * @param sku 指定结构及月计划版本的候选物料
+     * @return 匹配快照，缺少转产关系时返回空
+     */
+    static StructureDedicatedMachineContext findStructureSnapshot(LhScheduleContext context, SkuScheduleDTO sku) {
         if (Objects.isNull(sku) || StringUtils.isEmpty(sku.getStructureName())) {
             return null;
         }
-        return this.getPlanStructureContexts(context, sku).get(sku.getStructureName().trim());
+        return getPlanStructureContexts(context, sku).get(sku.getStructureName().trim());
     }
 
     /**
@@ -175,7 +186,7 @@ public class LhMachineSupplyStructureRule {
      * @param sku 待排SKU
      * @return 当前范围内的结构快照；未加载该范围时为空
      */
-    private Map<String, StructureDedicatedMachineContext> getPlanStructureContexts(
+    private static Map<String, StructureDedicatedMachineContext> getPlanStructureContexts(
             LhScheduleContext context, SkuScheduleDTO sku) {
         if (Objects.isNull(sku)) {
             return Collections.emptyMap();
@@ -301,7 +312,7 @@ public class LhMachineSupplyStructureRule {
     public Set<String> getAllowedStructuresForMachine(
             LhScheduleContext context, String machineCode, SkuScheduleDTO sku) {
         String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
-        return this.getPlanStructureContexts(context, sku).values().stream()
+        return getPlanStructureContexts(context, sku).values().stream()
                 .filter(snapshot -> snapshot.getDedicatedVulcanizingMachines().contains(physicalMachineCode))
                 .map(StructureDedicatedMachineContext::getStructure)
                 .collect(Collectors.toCollection(LinkedHashSet::new));

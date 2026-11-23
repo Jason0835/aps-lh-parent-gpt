@@ -136,17 +136,24 @@ public class MouldValidationScopeResolver {
         boolean adjustedDemand = !continuation
                 && dayPlanAdjustRequireAssembler.isDayPlanAdjustOnlyDemand(context, plan);
         int currentMonthTotal = EarlyProductionQuantityCalculator.resolveCurrentMonthTotalQty(context, sku, startDate);
-        boolean historicalTrial = trial && !continuation && currentMonthTotal > 0
+        boolean historicalTrial = trial && !continuation && (currentMonthTotal > 0 || adjustedDemand)
                 && this.hasHistoricalAfterSource(context, plan);
         // 历史指定试验余量是独立需求，不读取或改写月计划日量，也不能遗漏其模具校验。
         if (historicalTrial && !windowPlan) {
             return scheduleAdjustHandler.calculatePlanSurplusQty(context, plan) > 0;
         }
-        // 试制量试只观察实际窗口；新增还受参与开关约束，MES续作沿用原豁免。
-        if (trial && ((!windowPlan && !adjustedDemand) || (!continuation
-                && !PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                && !historicalTrial))) {
+        // 仅走虚拟排产的正余量不依赖实机模具，已有在机和历史指定关系继续校验。
+        if (trial && !windowPlan && !adjustedDemand) {
             return false;
+        }
+        if (trial && !continuation && !historicalTrial) {
+            if (adjustedDemand) {
+                return false;
+            }
+            sku.setSurplusQty(scheduleAdjustHandler.calculatePlanSurplusQty(context, plan));
+            if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
+                return false;
+            }
         }
         if (continuation) {
             return true;

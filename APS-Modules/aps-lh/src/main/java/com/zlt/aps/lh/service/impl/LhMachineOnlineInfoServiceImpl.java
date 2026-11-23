@@ -1,22 +1,24 @@
 package com.zlt.aps.lh.service.impl;
 
 import cn.hutool.core.date.DateUtil;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.ruoyi.common.core.utils.SecurityUtils;
+import com.ruoyi.common.exception.ServiceException;
+import com.ruoyi.common.i18n.utils.I18nUtil;
 import com.zlt.aps.lh.api.domain.entity.LhMachineOnlineInfo;
 import com.zlt.aps.lh.mapper.LhMachineOnlineInfoMapper;
 import com.zlt.aps.lh.service.ILhMachineOnlineInfoService;
+import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.bill.common.service.AbstractDocService;
 import com.zlt.core.dao.basedao.BaseDao;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.ArrayList;
-import java.util.Date;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.stream.Collectors;
 
 /**
@@ -115,6 +117,46 @@ public class LhMachineOnlineInfoServiceImpl extends AbstractDocService<LhMachine
 
         log.info("硫化在机同步-先删后插完成：分组数={}，逻辑删除行数={}，插入数量={}", groupMap.size(), deleteCount, dedupList.size());
         return dedupList.size();
+    }
+
+    /**
+     * 更新在机模号（仅更新 IN_MACHINE_MOULD_CODE 及更新审计字段）
+     *
+     * @param entity 包含主键 id 与目标在机模号 inMachineMouldCode 的实体
+     */
+    @Override
+    public void updateInMachineMouldCode(LhMachineOnlineInfo entity) {
+        if (entity == null || entity.getId() == null) {
+            throw new ServiceException(I18nUtil.getMessage("ui.lh.machineOnlineInfo.idRequired"));
+        }
+        String normalizedMouldCode = normalizeInMachineMouldCode(entity.getInMachineMouldCode());
+        if (StringUtils.isBlank(normalizedMouldCode)) {
+            throw new ServiceException(I18nUtil.getMessage("ui.lh.machineOnlineInfo.inMachineMouldCodeRequired"));
+        }
+        LhMachineOnlineInfo existing = lhMachineOnlineInfoMapper.selectById(entity.getId());
+        if (existing == null) {
+            throw new ServiceException(I18nUtil.getMessage("ui.lh.machineOnlineInfo.recordNotFound"));
+        }
+
+        LambdaUpdateWrapper<LhMachineOnlineInfo> updateWrapper = new LambdaUpdateWrapper<>();
+        updateWrapper.set(LhMachineOnlineInfo::getInMachineMouldCode, normalizedMouldCode)
+                .set(LhMachineOnlineInfo::getUpdateBy, SecurityUtils.getUsername())
+                .set(LhMachineOnlineInfo::getUpdateTime, new Date())
+                .eq(LhMachineOnlineInfo::getId, entity.getId());
+        lhMachineOnlineInfoMapper.update(null, updateWrapper);
+    }
+
+    /**
+     * 基础格式归一化在机模号：中文逗号转英文逗号，按英文逗号拆分后逐段 trim 并去重保序拼接
+     */
+    private String normalizeInMachineMouldCode(String rawMouldCode) {
+        if (StringUtils.isBlank(rawMouldCode)) {
+            return "";
+        }
+        String replaced = rawMouldCode.replace('\uFF0C', ',');
+        LinkedHashSet<String> mouldCodeSet = LhMouldCodeUtil.splitMouldCode(replaced);
+        String joined = LhMouldCodeUtil.joinMouldCode(mouldCodeSet);
+        return joined == null ? "" : joined;
     }
 
     /**

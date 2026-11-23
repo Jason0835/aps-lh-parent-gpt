@@ -516,21 +516,84 @@ public final class ContinuationEndingMachineProfile {
         int remaining = quantity;
         for (int position = 0; position < capacities.length; position++) {
             int allocated = Math.min(remaining, capacities[position]);
-            int sideQty = allocated / originals.size();
-            int shiftIndex = shifts.get(position).getShiftIndex();
-            for (int side = 0; side < originals.size(); side++) {
-                Date start = sideQty > 0 ? ShiftFieldUtil.getShiftStartTime(rawProfiles.get(side), shiftIndex) : null;
-                Date end = sideQty > 0 ? this.sideEndTime(side, position, sideQty) : null;
-                if (sideQty > 0 && cleaningWindows.get(side).stream()
-                        .anyMatch(MachineCleaningWindowDTO::isOffMachineCleaning)) {
-                    start = ShiftCapacityResolverUtil.resolveSandBlastShiftPlanStartTime(deviceStops,
-                            cleaningWindows.get(side), maintenanceWindows.get(side),
-                            rawProfiles.get(side).getLhMachineCode(), start,
-                            shifts.get(position).getShiftEndDateTime(), end);
-                }
-                ShiftFieldUtil.setShiftPlanQty(proposed.get(side), shiftIndex, sideQty, start, end);
-            }
+            this.writeShiftPlan(proposed, position, allocated);
             remaining -= allocated;
+        }
+    }
+
+    /**
+     * 在单个空班中试算截至正式下机仍可交机的物理台合计量，保留整班容量及残班归整口径。
+     *
+     * @param position 真实班次位置
+     * @param budget 物料状态组尚未分配的数量
+     * @param node 正式下机节点
+     * @return 该班允许增加的数量
+     */
+    public int waitingShiftQuantity(int position, int budget, Date node) {
+        int capacity = capacities[position];
+        Date deadline = releaseDeadline != null && releaseDeadline.before(node) ? releaseDeadline : node;
+        if (budget <= 0 || capacity <= 0 || !shifts.get(position).getShiftStartDateTime().before(deadline)) {
+            return 0;
+        }
+        if (budget >= capacity && this.canFinishWaitingShift(position, capacity, deadline)) {
+            return capacity;
+        }
+        int low = 0;
+        int high = Math.min(budget, capacity) / multiple;
+        while (low < high) {
+            int units = low + (int) (((long) high - low + 1) / 2);
+            if (this.canFinishWaitingShift(position, units * multiple, deadline)) {
+                low = units;
+            } else {
+                high = units - 1;
+            }
+        }
+        return low * multiple;
+    }
+
+    /**
+     * 按两侧最晚完工和设备占用核对候选量的交接时刻。
+     *
+     * @param position 班次位置
+     * @param quantity 物理台合计排量
+     * @param deadline 生产及物理交接的最晚时刻
+     * @return 各侧均可在本班完工并按时交机时为真
+     */
+    private boolean canFinishWaitingShift(int position, int quantity, Date deadline) {
+        Date latest = null;
+        for (int side = 0; side < originals.size(); side++) {
+            Date end = this.sideEndTime(side, position, quantity / originals.size());
+            if (end == null || end.after(shifts.get(position).getShiftEndDateTime()) || end.after(deadline)) {
+                return false;
+            }
+            if (latest == null || end.after(latest)) {
+                latest = end;
+            }
+        }
+        return !this.physicalReadyTime(latest, deadline).after(deadline);
+    }
+
+    /**
+     * 将指定班次的物理机台合计量写入各侧结果，统一使用实际节拍及设备窗口反算完成时刻。
+     *
+     * @param proposed 与原机侧顺序一致的结果
+     * @param position 班次在窗口中的位置
+     * @param allocated 已按物理单位分配的班次数量
+     */
+    public void writeShiftPlan(List<LhScheduleResult> proposed, int position, int allocated) {
+        int sideQty = allocated / originals.size();
+        int shiftIndex = shifts.get(position).getShiftIndex();
+        for (int side = 0; side < originals.size(); side++) {
+            Date start = sideQty > 0 ? ShiftFieldUtil.getShiftStartTime(rawProfiles.get(side), shiftIndex) : null;
+            Date end = sideQty > 0 ? this.sideEndTime(side, position, sideQty) : null;
+            if (sideQty > 0 && cleaningWindows.get(side).stream()
+                    .anyMatch(MachineCleaningWindowDTO::isOffMachineCleaning)) {
+                start = ShiftCapacityResolverUtil.resolveSandBlastShiftPlanStartTime(deviceStops,
+                        cleaningWindows.get(side), maintenanceWindows.get(side),
+                        rawProfiles.get(side).getLhMachineCode(), start,
+                        shifts.get(position).getShiftEndDateTime(), end);
+            }
+            ShiftFieldUtil.setShiftPlanQty(proposed.get(side), shiftIndex, sideQty, start, end);
         }
     }
 

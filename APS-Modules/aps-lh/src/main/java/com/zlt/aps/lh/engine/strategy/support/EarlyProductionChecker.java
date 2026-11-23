@@ -8,6 +8,7 @@ import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.api.enums.SkuScheduleSourceTypeEnum;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
@@ -536,6 +537,41 @@ public final class EarlyProductionChecker {
                 ConstructionStageEnum.TRIAL.getCode(), sku.getConstructionStage())
                 && !StringUtils.equals(
                 ConstructionStageEnum.MASS_TRIAL.getCode(), sku.getConstructionStage());
+    }
+
+    /**
+     * 读取普通续作补偿提前开机时实际业务日的月计划物理机台上限。
+     *
+     * @param context 当前批次的基础目标及历史指定作用域
+     * @param sku 续作增机补偿来源
+     * @param productionDate 实际生产班次的业务日
+     * @return 当日基础目标，缺计划为零；未提前或独立指定、延期场景返回空
+     */
+    public static Integer resolveEarlyContinuationMachineCap(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate productionDate) {
+        if (!isEligibleContinuationAddMachineEarlyProduction(sku, productionDate) || sku.isEndingDeferredExpansion()) {
+            return null;
+        }
+        PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
+        if (event != null && context.isPreviousAlternateAction(sku, event.getMachineCode())) {
+            return null;
+        }
+        return ShortageMachineDemandCalculator.resolveBaseMachineCount(
+                context, sku.getMaterialCode(), sku.getProductStatus(), productionDate);
+    }
+
+    /**
+     * 在申请新机资源前按实际开产日复核已落实份数，单控双侧及有效前置绑定按物理机去重。
+     *
+     * @param context 当前排程上下文
+     * @param sku 待尝试的物料及产品状态
+     * @param productionDate 实际开产业务日
+     * @return 本次提前开机在该日没有剩余月计划机台名额时返回真
+     */
+    public static boolean isEarlyContinuationMachineCapReached(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate productionDate) {
+        Integer cap = resolveEarlyContinuationMachineCap(context, sku, productionDate);
+        return cap != null && DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, productionDate) >= cap;
     }
 
     /**

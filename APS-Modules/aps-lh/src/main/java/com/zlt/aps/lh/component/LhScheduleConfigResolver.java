@@ -61,10 +61,11 @@ public class LhScheduleConfigResolver {
                         .eq(LhParams::getIsDelete, DeleteFlagEnum.NORMAL.getCode()));
         if (paramsList != null) {
             for (LhParams param : paramsList) {
-                // 新首班参数必须保留明确空值，不能与“尚未配置、使用默认10条”混为一谈。
+                // 首班上限及物流配置允许显式清空，缺少参数行时才启用各自业务默认值。
                 if (StringUtils.isNotEmpty(param.getParamCode())
                         && (StringUtils.isNotEmpty(param.getParamValue())
-                        || LhScheduleParamConstant.FIRST_SHIFT_PLAN_QTY_LIMIT.equals(param.getParamCode()))) {
+                        || LhScheduleParamConstant.FIRST_SHIFT_PLAN_QTY_LIMIT.equals(param.getParamCode())
+                        || LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG.equals(param.getParamCode()))) {
                     lhParamsMap.put(param.getParamCode(), param.getParamValue());
                 }
             }
@@ -88,6 +89,9 @@ public class LhScheduleConfigResolver {
             resolvedParamMap.put(LhScheduleParamConstant.FIRST_SHIFT_PLAN_QTY_LIMIT,
                     lhParamsMap.get(LhScheduleParamConstant.FIRST_SHIFT_PLAN_QTY_LIMIT));
         }
+        resolvedParamMap.put(LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG,
+                lhParamsMap.getOrDefault(LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG,
+                        LhScheduleConstant.LIGHTWEIGHT_LOGISTICS_CONFIG));
 
         // 班次与时间窗口参数
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.NIGHT_START_HOUR, LhScheduleConstant.NIGHT_SHIFT_START_HOUR);
@@ -219,6 +223,10 @@ public class LhScheduleConfigResolver {
         putPositiveIntValue(resolvedParamMap, lhParamsMap,
                 LhScheduleParamConstant.PRECISION_PRE_INSERT_MAX_QTY,
                 LhScheduleConstant.PRECISION_PRE_INSERT_MAX_QTY);
+
+        // 精度计划与维修计划1天只能1台：默认是，沿用硫化参数统一加载机制。
+        putStringValue(resolvedParamMap, lhParamsMap,
+                LhScheduleParamConstant.PRECISION_REPAIR_DAILY_EXCLUSIVE, "1");
 
         // 排程窗口与设备约束参数
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.SCHEDULE_DAYS, LhScheduleConstant.SCHEDULE_DAYS, 1);

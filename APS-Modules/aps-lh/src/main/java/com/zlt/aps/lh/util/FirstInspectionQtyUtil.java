@@ -48,8 +48,10 @@ public final class FirstInspectionQtyUtil {
     /** 试制首检产能折算使用的标准班次时长（小时） */
     private static final int TRIAL_SHIFT_DURATION_HOURS = 8;
 
-    /** 试制首检固定占用中班时长（小时） */
-    private static final int TRIAL_FIRST_INSPECTION_HOURS = 2;
+    /**
+     * 试制首次上机的固定首检时长（小时）。
+     */
+    public static final int TRIAL_FIRST_INSPECTION_HOURS = 2;
 
     private FirstInspectionQtyUtil() {
     }
@@ -148,7 +150,7 @@ public final class FirstInspectionQtyUtil {
      * <p>默认仍按切换完成时间归属；当试制或量试 SKU 的切换完成归属早班时，
      * 首检与生产开产归属调整为同业务日中班。找不到同日中班时返回 null，
      * 由上游按无可归属班次处理，不构造兜底时间。
-     * 前日交替指定承接的后物料按正规排产方式解析，不做早班到中班的归属调整。</p>
+     * 指定试制实际切换仍归中班，指定量试沿用正规计件归属。</p>
      *
      * @param context 排程上下文
      * @param sku SKU 排程信息
@@ -190,7 +192,7 @@ public final class FirstInspectionQtyUtil {
      *
      * <p>试制、量试 SKU 早班切换完成时，首检资源从同业务日中班开始占用；
      * 其他 SKU 仍以切换完成时间作为首检资源占用起点。
-     * 前日交替指定承接的后物料按正规排产方式解析，首检资源占用起点保持切换完成时间。</p>
+     * 指定试制的首检资源同样受中班下限约束。</p>
      *
      * @param context 排程上下文
      * @param sku SKU 排程信息
@@ -220,8 +222,7 @@ public final class FirstInspectionQtyUtil {
      * 解析试制、量试 SKU 切换后的实际开产时间。
      *
      * <p>当试制或量试 SKU 的切换完成归属早班时，开产时间不得早于同业务日中班开始；
-     * 正规、小批量沿用传入的默认开产时间。前日交替指定承接的后物料按正规排产
-     * 方式解析，开产时间沿用传入的默认值，不做中班下限调整。</p>
+     * 正规、小批量沿用传入的默认开产时间。指定试制实际切换遵守相同下限，指定量试沿用默认开产时间。</p>
      *
      * @param context 排程上下文
      * @param sku SKU 排程信息
@@ -1489,8 +1490,9 @@ public final class FirstInspectionQtyUtil {
         if (Objects.isNull(sku) || Objects.isNull(defaultShift)) {
             return false;
         }
-        // 前日交替指定承接的后物料按正规排产方式解析，早班切换的首检与开产不再调整到中班。
-        if (Objects.nonNull(context) && context.isPreviousAlternateAfterMaterialSku(sku)) {
+        // 指定试制保留计件方式，实际换模和换活字块仍受中班下限约束。
+        if (!ConstructionStageEnum.TRIAL.getCode().equals(sku.getConstructionStage())
+                && Objects.nonNull(context) && context.isPreviousAlternateAfterMaterialSku(sku)) {
             return false;
         }
         if (!Objects.equals(ConstructionStageEnum.TRIAL.getCode(), sku.getConstructionStage())
@@ -1640,7 +1642,14 @@ public final class FirstInspectionQtyUtil {
                 ? plan.getInspectionEndTime() : productionStartTime;
     }
 
-    private static LhShiftConfigVO resolveAfternoonShiftOnSameWorkDate(List<LhShiftConfigVO> shifts,
+    /**
+     * 按工作日期查找同日中班，缺少该班次时返回空。
+     *
+     * @param shifts 当前可用班次
+     * @param morningShift 用于确定业务日期的班次
+     * @return 同业务日中班
+     */
+    static LhShiftConfigVO resolveAfternoonShiftOnSameWorkDate(List<LhShiftConfigVO> shifts,
                                                                        LhShiftConfigVO morningShift) {
         if (CollectionUtils.isEmpty(shifts) || Objects.isNull(morningShift)
                 || Objects.isNull(morningShift.getWorkDate())) {

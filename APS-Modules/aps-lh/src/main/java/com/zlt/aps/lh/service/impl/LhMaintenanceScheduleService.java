@@ -1357,7 +1357,10 @@ public class LhMaintenanceScheduleService {
                                             boolean forceDown,
                                             boolean preInsertAllowed,
                                             String triggerReason) {
-        // 最终挂窗前再次守住“只能提前、不能延后”边界。日期硬约束若导致候选日晚于计划日期，
+        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, planDate)) {
+            return false;
+        }
+        // 兼容旧挂窗入口仍遵守原计划日限制；维修延期由公共编排处理。
         // 本轮不得挂载精度窗口，也不得通过强制下机把历史计划延后到当前或未来日期执行。
         if (!isExecutionDateWithinPlanDate(plan, planDate)) {
             appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE,
@@ -1710,6 +1713,9 @@ public class LhMaintenanceScheduleService {
     private String resolveDateUnavailableReason(LhScheduleContext context,
                                                 Date targetDate,
                                                 String machineCode) {
+        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, targetDate)) {
+            return "计划性维修日期不允许精度";
+        }
         String dateKey = LhScheduleTimeUtil.formatDate(targetDate);
         int usedCount = resolveDailyMaintenanceCount(context, dateKey);
         if (usedCount >= DAILY_MAINTENANCE_LIMIT) {
@@ -1826,9 +1832,8 @@ public class LhMaintenanceScheduleService {
     /**
      * 判断精度计划日期是否具备本轮触发资格。
      *
-     * <p>精度计划允许从T日起提前到计划日前执行，但计划日期一旦早于T日即视为已经错过本轮可执行窗口，
-     * 不得把历史未完成计划延后到本轮执行。DAYS_TO_DUE仍只负责30天预警和3天强制分级，不能替代
-     * PLAN_DATE >= T这一日期准入条件。</p>
+     * <p>精度允许提前执行，原计划日早于窗口T日时始终不参与，维修延期日志不提供例外。
+     * DAYS_TO_DUE继续负责预警和强制分级，不受延期改变。</p>
      *
      * @param context 排程上下文
      * @param plan 精度计划
@@ -2669,6 +2674,10 @@ public class LhMaintenanceScheduleService {
                     precisionStart, reason, "本次停机机会不安排精度，保留原业务，不顺延预约");
             return rejected;
         }
+        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, executeDate)) {
+            LhPrecisionDatePolicy.recordDeferred(context, plan, executeDate);
+            return rejected;
+        }
         return this.buildSuccessJudgeDTO(context, machine, plan, executeDate, false, null,
                 triggerReason);
     }
@@ -2704,7 +2713,7 @@ public class LhMaintenanceScheduleService {
                     null, "未找到未完成的年度精度计划或距到期天数为空", "不能做精度，返回0");
             return judgeDTO;
         }
-        // 超期舍去：计划日期早于排程T日的计划视为已错过可执行窗口，精度只能提前不能延后。
+        // 原计划日已过时仍舍去；跨窗口仅在原计划日期内参与。
         if (!this.isPlanDateEligible(context, plan)) {
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
                     null, "计划日期早于排程T日或计划日期为空", "超期舍去，返回0");
@@ -2791,7 +2800,7 @@ public class LhMaintenanceScheduleService {
      * 从候选日开始逐日搜索第一个满足判定约束的精度执行日。
      *
      * <p>按紧急度分配后的后续机台在额度不足时向后搜索，不能抢占前序机台的精度时段。
-     * 周日、盘点日和节假日继续按既有日历规则跳过，搜索上限仍是计划日期。
+     * 周日、盘点日和节假日继续按既有日历规则跳过，搜索上限始终为原计划日，维修延期日志不改变该上限。
      * 与换模、清洗、停机的重叠由排程主流程判断。</p>
      *
      * @param context 排程上下文
@@ -2817,7 +2826,10 @@ public class LhMaintenanceScheduleService {
             String unavailableReason = StringUtils.isNotEmpty(quotaReason) ? quotaReason
                     : this.resolveJudgeCalendarUnavailableReason(context, cursorDate);
             if (StringUtils.isEmpty(unavailableReason)) {
-                return cursorDate;
+                if (LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, cursorDate)) {
+                    return cursorDate;
+                }
+                LhPrecisionDatePolicy.recordDeferred(context, plan, cursorDate);
             }
             cursorDate = LhScheduleTimeUtil.addDays(cursorDate, 1);
         }
@@ -2893,6 +2905,9 @@ public class LhMaintenanceScheduleService {
      * @return 每日最大保养台数（至少1台）
      */
     private int resolveMaintenanceDailyLimit(LhScheduleContext context) {
+        if (LhPrecisionDatePolicy.isEnabled(context)) {
+            return 1;
+        }
         return Math.max(1, this.getParamInt(context, LhScheduleParamConstant.MAINTENANCE_DAILY_LIMIT,
                 LhScheduleConstant.MAINTENANCE_DAILY_LIMIT));
     }

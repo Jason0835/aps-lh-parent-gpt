@@ -27,6 +27,7 @@ import com.zlt.aps.lh.engine.strategy.IProductionStrategy;
 import com.zlt.aps.lh.engine.strategy.ITypeBlockProductionStrategy;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceAllocationResult;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
+import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
 import com.zlt.aps.lh.engine.strategy.support.SpecialMaterialSubstitutionRecord;
 import com.zlt.aps.lh.engine.strategy.support.SpecifiedMachineScheduleResult;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
@@ -230,6 +231,10 @@ public class SpecialMaterialMachineSubstitutionService {
         if (Objects.isNull(sku)) {
             log.warn("特殊材料置换跳过，未找到SKU排程信息, materialCode: {}, productStatus: {}",
                     unscheduled.getMaterialCode(), unscheduled.getProductStatus());
+            return false;
+        }
+        // 后置置换也会占用非指定实机，试制量试按原需求交虚拟阶段结算。
+        if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
             return false;
         }
         int remainingTargetQty = targetScheduleQtyResolver.resolveProductionRemainingQty(context, sku);

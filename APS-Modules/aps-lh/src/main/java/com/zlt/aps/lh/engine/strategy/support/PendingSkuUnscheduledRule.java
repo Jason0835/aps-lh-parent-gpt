@@ -65,6 +65,30 @@ public final class PendingSkuUnscheduledRule {
     }
 
     /**
+     * 将普通收尾物料已确认的下机证据和真实余量登记为小余量未排。
+     *
+     * @param context 本批准入与参数快照
+     * @param sku 已通过收尾、余量阈值及比例检查的物料
+     * @param onlineEvidence 最近在机日及全部原机台来源侧的后续换料记录
+     * @return 使用现有小余量原因编码的真实未排结果
+     */
+    public static LhUnscheduledResult buildOfflineSmallEndingResult(
+            LhScheduleContext context, SkuScheduleDTO sku, String onlineEvidence) {
+        String reason = "收尾小余量且MES确认原机台已换料，本次不再上机";
+        String detail = String.format("factoryCode=%s,batchNo=%s,scheduleDate=%s,materialCode=%s,"
+                        + "productStatus=%s,surplusQty=%d,toleranceQty=%d,originalMonthPlanTotalQty=%d,"
+                        + "keepRatioPercent=%d,%s", context.getFactoryCode(), context.getBatchNo(),
+                LhScheduleTimeUtil.formatDate(context.getScheduleTargetDate()), sku.getMaterialCode(),
+                sku.getProductStatus(), sku.getSurplusQty(), SmallEndingSurplusSkipRule.resolveToleranceQty(context),
+                sku.getOriginalMonthPlanTotalQty(), SmallEndingSurplusSkipRule.resolveKeepRatioPercent(context),
+                onlineEvidence);
+        log.info("{}, {}", reason, detail);
+        PriorityTraceLogHelper.appendProcessLog(context, reason, detail);
+        return buildUnscheduledResult(context, sku, sku.getSurplusQty(), reason,
+                UnscheduledReasonEnum.SMALL_ENDING_SURPLUS, detail);
+    }
+
+    /**
      * 根据已冻结的MES下机证据登记前段欠产净余量未排。
      * 未来计划不能恢复已完成前段的生产资格，原始余量和资源事实保持不变。
      *
@@ -459,40 +483,45 @@ public final class PendingSkuUnscheduledRule {
     }
 
     /**
-     * 评估硫化参数SYS0311004=0时，新增排产链路的试制、量试SKU是否直接进入未排。
-     * <p>该参数仅控制新增排产：参数=0时施工阶段为试制（01）、量试（02）的SKU不得通过
-     * 换活字块和普通新增选机排产；有效前日指定交替由物料资格服务单独校验组合并豁免本项；
-     * 续作排产不受该参数影响，续作试制量试及同物料多状态续作切换照常参与。</p>
-     * <p>续作加机台补偿SKU由S4.4从已排续作SKU复制生成，属于续作衍生的产能承接，
-     * 不视为新增排产试制量试，本方法对其放行。</p>
-     * <p>本方法只负责判断和构造未排结果，不修改SKU目标量、排产集合、胎胚库存或日计划账本。</p>
+     * 判断试制量试能否参加普通新增实机竞争。正硫化余量仅由续作链或精确指定的历史组合在实机承接。
      *
-     * @param context 排程上下文，提供硫化参数配置
-     * @param sku 待评估的新增待排SKU
-     * @return 命中拦截时返回未排结果；参数=1、非试制量试或续作补偿SKU返回null
+     * @param context 本批开关配置
+     * @param sku 当前普通新增来源
+     * @return 普通实机应跳过该来源时返回 true
+     */
+    public static boolean blocksOrdinaryTrialProduction(LhScheduleContext context, SkuScheduleDTO sku) {
+        return isTrialOrMassTrialSku(sku) && !sku.isContinuousCompensationSku()
+                && (sku.getSurplusQty() > 0 || !isTrialMassTrialSchedulingEnabled(context));
+    }
+
+    /**
+     * 生成普通新增试制量试的准入诊断，指定交替由调用方按机台和状态单独校验。
+     *
+     * @param context 本批排程上下文
+     * @param sku 普通新增来源
+     * @return 命中时返回未排记录，其他来源返回 null
      */
     public static LhUnscheduledResult evaluateNewSpecTrialExclusion(LhScheduleContext context,
                                                                     SkuScheduleDTO sku) {
-        if (Objects.isNull(context) || Objects.isNull(sku)
-                || isTrialMassTrialSchedulingEnabled(context)
-                || sku.isContinuousCompensationSku()
-                || !isTrialOrMassTrialSku(sku)) {
+        if (Objects.isNull(context) || !blocksOrdinaryTrialProduction(context, sku)) {
             return null;
         }
+        String reason = isTrialMassTrialSchedulingEnabled(context)
+                ? UnscheduledReasonEnum.TRIAL_MASS_TRIAL_BLOCKED.getSummary() : NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON;
         String detail = String.format("工厂: %s, 批次: %s, 物料: %s, 产品状态: %s, 施工阶段: %s, "
                         + "排程类型: %s, 窗口原始计划量: %d, 原因: %s",
                 context.getFactoryCode(), context.getBatchNo(), sku.getMaterialCode(), sku.getProductStatus(),
                 sku.getConstructionStage(), sku.getScheduleType(), sku.getOriginalWindowPlanQty(),
-                NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON);
-        log.info("新增排产试制量试SKU参数拦截, factoryCode: {}, batchNo: {}, materialCode: {}, "
+                reason);
+        log.info("试制量试退出普通新增实机竞争, factoryCode: {}, batchNo: {}, materialCode: {}, "
                         + "productStatus: {}, constructionStage: {}, scheduleType: {}, "
                         + "originalWindowPlanQty: {}, reason: {}",
                 context.getFactoryCode(), context.getBatchNo(), sku.getMaterialCode(), sku.getProductStatus(),
                 sku.getConstructionStage(), sku.getScheduleType(), sku.getOriginalWindowPlanQty(),
-                NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON);
+                reason);
         PriorityTraceLogHelper.appendProcessLog(context, "新增排产试制量试不排产", detail);
         LhUnscheduledResult unscheduledResult = buildUnscheduledResult(
-                context, sku, 0, NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON,
+                context, sku, 0, reason,
                 UnscheduledReasonEnum.TRIAL_MASS_TRIAL_BLOCKED, detail);
         unscheduledResult.setMonthPlanVersion(sku.getMonthPlanVersion());
         unscheduledResult.setProductionVersion(sku.getProductionVersion());
@@ -504,7 +533,7 @@ public final class PendingSkuUnscheduledRule {
      * <p>参数配置或上下文缺失时按默认值0（关闭）处理，与参数解析默认口径保持一致。</p>
      *
      * @param context 排程上下文
-     * @return true-开关开启，新增排产允许试制量试按日计划准入参与；false-开关关闭，新增排产拦截试制量试
+     * @return 配置值为 1 时返回 true
      */
     public static boolean isTrialMassTrialSchedulingEnabled(LhScheduleContext context) {
         return Objects.nonNull(context)

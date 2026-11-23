@@ -15,6 +15,7 @@ import com.zlt.aps.lh.engine.strategy.IFirstInspectionBalanceStrategy;
 import com.zlt.aps.lh.engine.strategy.IMachineMatchStrategy;
 import com.zlt.aps.lh.engine.strategy.IMouldChangeBalanceStrategy;
 import com.zlt.aps.lh.engine.strategy.IProductionStrategy;
+import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -69,8 +70,15 @@ public class DayPlanAdjustProductionHandler extends AbsScheduleStepHandler {
         List<SkuScheduleDTO> pendingSkuList = dayPlanAdjustSkuList.stream()
                 .filter(sku -> targetScheduleQtyResolver.resolveProductionRemainingQty(context, sku) > 0)
                 .collect(Collectors.toList());
-        pendingSkuList.forEach(sku -> sku.setRemainingScheduleQty(
-                targetScheduleQtyResolver.resolveProductionRemainingQty(context, sku)));
+        // 指定承接后的独立调整余额继续按原来源结算，试制量试直接交给虚拟机。
+        pendingSkuList.removeIf(sku -> {
+            sku.setRemainingScheduleQty(targetScheduleQtyResolver.resolveProductionRemainingQty(context, sku));
+            if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
+                context.registerTrialVirtualMachineCandidate(sku);
+                return true;
+            }
+            return false;
+        });
         if (CollectionUtils.isEmpty(pendingSkuList)) {
             this.logDayPlanAdjustSummary(context, dayPlanAdjustSkuList);
             return;

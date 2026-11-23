@@ -10,6 +10,7 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
+import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
 
 import java.time.LocalDate;
@@ -215,11 +216,14 @@ public final class StructureEndingContinuationPolicy {
         if (productionDate.isBefore(state.getFirstExpansionDate())) {
             return false;
         }
+        int allowed = state.getOrdinaryAdditionalByDate().getOrDefault(productionDate, 0);
+        if (allowed <= 0) {
+            return false;
+        }
         return state.isDeferredExpansion()
                 ? SkuEndingDeferredExpansionPolicy.isFirstDayAllowed(context, sku, productionDate)
                     && SkuEndingDeferredExpansionPolicy.evaluate(context, sku, productionDate).needsExpansion()
-                : state.getAddedPhysicalMachines().size() < state.getOrdinaryAdditionalByDate().getOrDefault(
-                        productionDate, 0);
+                : state.getAddedPhysicalMachines().size() < allowed;
     }
 
     /**
@@ -288,6 +292,69 @@ public final class StructureEndingContinuationPolicy {
     }
 
     /**
+     * 保存回补专用结构判断的首个排除原因或正式收尾班次。
+     *
+     * @author Codex
+     * @date 2026/11/19
+     */
+    @Getter
+    public static final class ContinuationEndingDecision {
+        /**
+         * 命中的非收尾原因，通过时为空。
+         */
+        private final String skipReason;
+        /**
+         * 关联前结构的最晚收尾时间，在窗口外时也保留供诊断。
+         */
+        private final Date endingTime;
+        /**
+         * 正式窗口内的收尾班次，排除时为空。
+         */
+        private final LhShiftConfigVO endingShift;
+
+        /**
+         * 记录本次判定实际取得的证据。
+         *
+         * @param skipReason 首个非收尾原因
+         * @param endingTime 已解析的前结构收尾时间
+         * @param endingShift 收尾所在的正式班次
+         */
+        private ContinuationEndingDecision(String skipReason, Date endingTime, LhShiftConfigVO endingShift) {
+            this.skipReason = skipReason;
+            this.endingTime = endingTime;
+            this.endingShift = endingShift;
+        }
+    }
+
+    /**
+     * 按后结构存在、物料自身前结构存在、非转产及正式窗口判断续作回补的结构资格。
+     *
+     * @param context 本轮已合并的有效成型快照和正式窗口
+     * @param structureName 物料自身的结构名称
+     * @return 首个排除原因，或通过时的前结构收尾时间与正式班次
+     */
+    public static ContinuationEndingDecision evaluateContinuationEnding(LhScheduleContext context,
+            String structureName) {
+        if (StringUtils.isEmpty(structureName)
+                || !context.getStructureContinuationPreviousStructureMap().containsKey(structureName)) {
+            return new ContinuationEndingDecision("后结构不存在", null, null);
+        }
+        // 自身作为前结构出现即可，其时间允许为空；实际收尾时间从关联的前结构取。
+        if (!context.getStructureContinuationEndingTimeMap().containsKey(structureName)) {
+            return new ContinuationEndingDecision("物料自身结构未出现在前结构列", null, null);
+        }
+        if (StructureTransferExemptionPolicy.isTransferStructure(context, structureName)) {
+            return new ContinuationEndingDecision("后结构标记转产", null, null);
+        }
+        Date endingTime = latestPreviousEndingTime(context, structureName);
+        if (endingTime == null) {
+            return new ContinuationEndingDecision("关联前结构无有效收尾时间", null, null);
+        }
+        LhShiftConfigVO shift = resolveEndingShift(context, endingTime);
+        return new ContinuationEndingDecision(shift == null ? "最晚收尾时间在正式窗口外" : null, endingTime, shift);
+    }
+
+    /**
      * 优先排除转产，再按物料后结构反查全部前结构并取最晚收尾时间。
      *
      * @param context 有效成型批次的前后结构关系及收尾快照
@@ -299,6 +366,17 @@ public final class StructureEndingContinuationPolicy {
                 || StructureTransferExemptionPolicy.isTransferStructure(context, structureName)) {
             return null;
         }
+        return latestPreviousEndingTime(context, structureName);
+    }
+
+    /**
+     * 汇总指定后结构所关联的全部前结构的收尾时间。
+     *
+     * @param context 本轮有效成型快照
+     * @param structureName 后结构名称
+     * @return 最晚的有效收尾时间，无有效时间时为空
+     */
+    private static Date latestPreviousEndingTime(LhScheduleContext context, String structureName) {
         // 先取全部前结构的最晚时间，再判断窗口，不能用窗口内较早记录替代真实最晚收尾。
         return context.getStructureContinuationPreviousStructureMap()
                 .getOrDefault(structureName, Collections.emptySet()).stream()

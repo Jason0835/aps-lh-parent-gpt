@@ -29,6 +29,31 @@ import java.util.TreeSet;
  */
 public final class LhMouldCodeUtil {
 
+    /**
+     * 指定模具编码边界，兼容备注、组套和花纹块展示，不匹配其他编码中的 HM 子串。
+     */
+    private static final java.util.regex.Pattern SPECIFIED_MOULD_CODE_PATTERN =
+            java.util.regex.Pattern.compile("(?<![A-Za-z0-9_-])HM[A-Za-z0-9_-]*[A-Za-z0-9]");
+
+    /**
+     * 从前日交替文本或月计划备注中提取指定模具，保持出现顺序。
+     * 只解析编码身份，不据此认定物料适配、状态或占用合法。
+     *
+     * @param text 指定模具文本，可含中英文逗号、组套斜杠和说明文字
+     * @return 去空去重且保序的 HM 模具号
+     */
+    public static LinkedHashSet<String> parseSpecifiedMouldCodes(String text) {
+        LinkedHashSet<String> codes = new LinkedHashSet<>();
+        if (StringUtils.isBlank(text)) {
+            return codes;
+        }
+        java.util.regex.Matcher matcher = SPECIFIED_MOULD_CODE_PATTERN.matcher(text);
+        while (matcher.find()) {
+            codes.add(matcher.group());
+        }
+        return codes;
+    }
+
     private static final String MOULD_CODE_SEPARATOR = ",";
 
     /** 同一套模具内模具号分隔符。 */

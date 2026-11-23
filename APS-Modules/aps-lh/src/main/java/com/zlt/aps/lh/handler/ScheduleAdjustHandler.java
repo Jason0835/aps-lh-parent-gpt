@@ -24,6 +24,7 @@ import com.zlt.aps.lh.engine.strategy.support.ContinuationSkuMatcher;
 import com.zlt.aps.lh.engine.strategy.support.DailyMachineExpansionPlanner;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
+import com.zlt.aps.lh.engine.strategy.support.SmallEndingSurplusSkipRule;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.service.impl.HistoricalBeforeMaterialContinuationService;
 import com.zlt.aps.lh.service.impl.PreviousAlternateTrialDemandService;
@@ -206,14 +207,16 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
          * 和未来原始日计划重新建立，并由 S4.5 持续使用至整个三天窗口结束。
          */
         context.clearEarlyProductionRuntimePlans();
+        context.getTrialVirtualFallbackSources().clear();
         context.setInactiveFutureDemandQtySnapshotMap(Collections.emptyMap());
 
         // S4.3.2 按产品结构归集SKU，计算硫化余量
         historicalBeforeMaterialContinuationService.prepareCandidates(context);
-        gatherSkuByStructure(context);
+        Map<String, String> offlineEvidence = this.gatherSkuByStructure(context);
 
         // S4.3.3 标注收尾SKU（3天内可收尾）
         markEndingSkus(context);
+        this.filterOfflineSmallEndingSkus(context, offlineEvidence);
         /*
          * S4.3.4 区分续作SKU和新增SKU。完成MES在机续作识别后，分类方法统一执行共用胎胚
          * 混合余量门禁，覆盖续作与新增零余量SKU；全零余量组继续复用续作库存承接规则。
@@ -280,12 +283,13 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
      * </p>
      *
      * @param context 排程上下文
+     * @return 截至本轮 T 日的物料下机证据，供收尾准入复用
      */
-    private void gatherSkuByStructure(LhScheduleContext context) {
+    private Map<String, String> gatherSkuByStructure(LhScheduleContext context) {
         List<FactoryMonthPlanProductionFinalResult> monthPlanList = context.getMonthPlanList();
         if (monthPlanList == null || monthPlanList.isEmpty()) {
             log.warn("月生产计划为空，无法归集SKU");
-            return;
+            return Collections.emptyMap();
         }
 
         // 按结构归集SKU（key=结构名称，value=该结构下的SKU排程DTO列表）
@@ -345,6 +349,10 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
                         context.getFactoryCode(), context.getBatchNo(), dto.getMaterialCode(),
                         dto.getProductStatus(), safeInt(plan.getTotalQty()), Math.max(0, dto.getSurplusQty()));
                 continue;
+            }
+            // 只保留原需求引用。实机准入与历史指定索引不能从这份清单恢复被过滤的来源。
+            if (PendingSkuUnscheduledRule.isTrialOrMassTrialSku(dto) && dto.getSurplusQty() > 0) {
+                context.getTrialVirtualFallbackSources().add(dto);
             }
             if (!exactOnlineContinuation && EarlyProductionQuantityCalculator.applyCurrentMonthTotalRoute(
                     context, dto, scheduleStartDate, getTargetScheduleQtyResolver())) {
@@ -421,46 +429,138 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         }
 
         // 胎胚活跃集合和历史前料激活之前统一出队，防止已结束前段借未来计划再次上机。
-        this.filterCompletedOverdueSurplusSkus(context, validScheduleSkuList, structureSkuMap);
+        Map<String, String> offlineEvidence =
+                this.filterCompletedOverdueSurplusSkus(context, validScheduleSkuList, structureSkuMap);
         context.setMaterialSharedEmbryoMap(buildMaterialSharedEmbryoMap(validScheduleSkuList));
         context.setActiveEmbryoSkuMap(buildActiveEmbryoSkuMap(context, validScheduleSkuList));
         context.setStructureSkuMap(structureSkuMap);
         int totalSkuCount = structureSkuMap.values().stream().mapToInt(List::size).sum();
         log.info("SKU按结构归集完成, 结构数量: {}, SKU总数: {}", structureSkuMap.size(), totalSkuCount);
+        return offlineEvidence;
     }
 
     /**
      * 批量剔除窗口无计划且全部原机台已更新的前段欠产候选。
-     * 清理仅影响候选与提前生产视图，保留原始余量、未排需求快照及MES和模具事实。
+     * 清理实机候选与提前生产视图，保留有硫化余量的试制量试来源供虚拟机补量。
      *
      * @param context       当前批次及运行态
      * @param validSkus     尚未建立共享胎胚分配的有效候选
      * @param structureSkus 本次归集的结构候选集合
+     * @return 同次批量查询取得的原机台下机证据
      */
-    private void filterCompletedOverdueSurplusSkus(LhScheduleContext context,
-                                                   List<SkuScheduleDTO> validSkus,
-                                                   Map<String, List<SkuScheduleDTO>> structureSkus) {
+    private Map<String, String> filterCompletedOverdueSurplusSkus(
+            LhScheduleContext context, List<SkuScheduleDTO> validSkus,
+            Map<String, List<SkuScheduleDTO>> structureSkus) {
         Map<String, String> completedEvidence =
                 overdueSurplusAdmissionPolicy.findCompletedStageEvidence(context, validSkus);
         if (completedEvidence.isEmpty()) {
-            return;
+            return completedEvidence;
         }
-        Set<SkuScheduleDTO> blockedSkus = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<SkuScheduleDTO> blockedSkus = context.getCompletedOverdueSurplusSkus();
         for (SkuScheduleDTO sku : validSkus) {
             LhUnscheduledResult result = PendingSkuUnscheduledRule.evaluateCompletedOverdueSurplus(
                     context, sku, completedEvidence.get(sku.getMaterialCode()));
             if (Objects.isNull(result)) {
                 continue;
             }
+            // 先标记实机出队，防止虚拟候选登记或后续历史交替索引恢复其指定实机资格。
+            blockedSkus.add(sku);
+            this.preserveNoDailyPlanTrialVirtualCandidate(context, sku);
             unscheduledResultCollector.addOrReplace(context, sku, result);
             context.removeEarlyProductionRuntimePlan(sku);
             sku.setTargetScheduleQty(0);
             sku.setRemainingScheduleQty(0);
-            blockedSkus.add(sku);
         }
         validSkus.removeIf(blockedSkus::contains);
         structureSkus.values().forEach(skus -> skus.removeIf(blockedSkus::contains));
         structureSkus.entrySet().removeIf(entry -> entry.getValue().isEmpty());
+        return completedEvidence;
+    }
+
+    /**
+     * 在历史前料激活和选机前剔除已经下机的普通收尾小余量，保留可原机续作的库存承接来源。
+     *
+     * @param context 已建立结构池和活跃胎胚关系的排程上下文
+     * @param offlineEvidence 截至 T 日已确认全部原机台来源侧更新的物料证据
+     */
+    private void filterOfflineSmallEndingSkus(LhScheduleContext context, Map<String, String> offlineEvidence) {
+        if (offlineEvidence.isEmpty()) {
+            return;
+        }
+        List<SkuScheduleDTO> blocked = new ArrayList<>();
+        Set<String> stockEndingEmbryos = new LinkedHashSet<>();
+        Map<String, SkuScheduleDTO> originalContinuations = null;
+        for (SkuScheduleDTO sku : this.collectStructureSkus(context)) {
+            if (!offlineEvidence.containsKey(sku.getMaterialCode())
+                    || !SmallEndingSurplusSkipRule.needsOfflineEvidence(context, sku)) {
+                continue;
+            }
+            String embryoCode = sku.getEmbryoCode();
+            boolean stockEnding = this.getTargetScheduleQtyResolver().isEmbryoStockEndingFlagYes(context, embryoCode);
+            if (stockEnding) {
+                // 仅在库存有真实原机承接来源时收窄胎胚收尾豁免，避免尚未分配的库存失去生产者。
+                if (context.getEmbryoRealtimeStockMap().getOrDefault(embryoCode, 0) <= 0
+                        || !this.getTargetScheduleQtyResolver().isSharedEmbryoInWindow(context, sku)) {
+                    continue;
+                }
+                if (Objects.isNull(originalContinuations)) {
+                    originalContinuations = ContinuationSkuMatcher.resolve(
+                            context, context.getMachineOnlineInfoMap()::get);
+                }
+                if (!this.hasOnMachineStockConsumer(context, sku, offlineEvidence, originalContinuations)) {
+                    continue;
+                }
+            }
+            if (!endingJudgmentStrategy.isCurrentWindowEnding(context, sku)
+                    && !DailyMachineExpansionPlanner.isForceEndingByNoFuturePlan(context, sku)) {
+                continue;
+            }
+            blocked.add(sku);
+            if (stockEnding) {
+                stockEndingEmbryos.add(embryoCode);
+            }
+        }
+        // 先使用同一份候选与胎胚关系判定全部物料，再一次清理，避免遍历顺序影响收尾判定。
+        for (SkuScheduleDTO sku : blocked) {
+            LhUnscheduledResult result = PendingSkuUnscheduledRule.buildOfflineSmallEndingResult(
+                    context, sku, offlineEvidence.get(sku.getMaterialCode()));
+            unscheduledResultCollector.addOrReplace(context, sku, result);
+            context.removeEarlyProductionRuntimePlan(sku);
+            this.cleanupBlockedSku(context, sku, result.getUnscheduledReason());
+        }
+        if (!blocked.isEmpty()) {
+            List<SkuScheduleDTO> remainingSkus = this.collectStructureSkus(context);
+            context.setMaterialSharedEmbryoMap(this.buildMaterialSharedEmbryoMap(remainingSkus));
+            context.setActiveEmbryoSkuMap(this.buildActiveEmbryoSkuMap(context, remainingSkus));
+            // 续作匹配会生成机台副本，先为唯一承接者建立库存目标，副本再继承同一份需求。
+            this.normalizeDynamicSingleEmbryoEndingSkus(context, stockEndingEmbryos, remainingSkus);
+        }
+    }
+
+    /**
+     * 判断同胎胚是否存在可承接库存的原机续作来源。
+     *
+     * @param context 本轮归集后、库存分摊前的排程上下文
+     * @param offlineSku 已有下机证据的小余量物料
+     * @param offlineEvidence 截至T日的MES下机证据
+     * @param originalContinuations 不含历史派生身份的原机匹配结果
+     * @return 存在状态精确匹配且有实机窗口产能的同胎胚续作来源时返回true
+     */
+    private boolean hasOnMachineStockConsumer(LhScheduleContext context, SkuScheduleDTO offlineSku,
+                                              Map<String, String> offlineEvidence,
+                                              Map<String, SkuScheduleDTO> originalContinuations) {
+        return originalContinuations.entrySet().stream().anyMatch(entry -> {
+            SkuScheduleDTO candidate = entry.getValue();
+            LhMachineOnlineInfo online = context.getMachineOnlineInfoMap().get(entry.getKey());
+            return StringUtils.equals(offlineSku.getEmbryoCode(), candidate.getEmbryoCode())
+                    && !offlineEvidence.containsKey(candidate.getMaterialCode())
+                    && StringUtils.equals(this.normalizeOnlineProductStatus(online.getProductStatus()),
+                            candidate.getProductStatus())
+                    && !context.isFutureOnlyEarlyProductionCandidate(candidate)
+                    && !skuDecrementChecker.isDecrementHit(context, candidate)
+                    && Objects.isNull(PendingSkuUnscheduledRule.evaluateContinuousTrialDailyPlanAdmission(context, candidate))
+                    && this.getTargetScheduleQtyResolver().hasContinuationWindowCapacity(context, candidate, entry.getKey());
+        });
     }
 
     /**

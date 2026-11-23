@@ -405,6 +405,10 @@ public final class LhScheduleParamConstant {
      */
     public static final String MOULD_CHANGE_PLAN_LOOKBACK_DAYS = "SYS0302012";
     /**
+     * 模具交替计划发布允许历史排程日期开关（false-不允许，true-临时放开，供MES验证历史数据下发）
+     */
+    public static final String MOULD_CHANGE_PLAN_ISSUE_ALLOW_HISTORY = "SYS0302013";
+    /**
      * 局部搜索开关（0-关闭，1-开启）
      */
     public static final String ENABLE_LOCAL_SEARCH = "SYS0304010";
@@ -525,7 +529,16 @@ public final class LhScheduleParamConstant {
      */
     public static final String SKU_MAX_DISCONTINUE_DAYS = "SYS0304038";
     /**
+     * 轻量化物流配置（减少EMS小车输送时间）。
+     */
+    public static final String LIGHTWEIGHT_LOGISTICS_CONFIG = "SYS0304039";
+    /**
      * 结构切换非等结果首班物理机台数上限。
      */
     public static final String STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT = "SYS0303008";
+
+    /**
+     * 精度计划与维修计划1天只能1台；1为是，0为否，默认是。
+     */
+    public static final String PRECISION_REPAIR_DAILY_EXCLUSIVE = "SYS0307012";
 }

@@ -1,7 +1,6 @@
 package com.zlt.aps.lh.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
-
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
@@ -9,29 +8,41 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.component.StructureEndingAlignmentService;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.impl.NewSpecProductionStrategy;
+import com.zlt.aps.lh.engine.strategy.support.ActiveMachineBinding;
 import com.zlt.aps.lh.engine.strategy.support.DailySchedulePhase;
+import com.zlt.aps.lh.engine.strategy.support.DayScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.EarlyProductionRuntimePlan;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
 import com.zlt.aps.lh.engine.strategy.support.SkuEndingDeferredExpansionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureMachineLimitAdmissionService;
 import com.zlt.aps.lh.engine.strategy.support.StructureMachineLimitDecision;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchEarlyMachineReservation;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchPlan;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchSchedulingPolicy;
+import com.zlt.aps.lh.engine.strategy.support.ShortageEndingExpansionPolicy;
+import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
-
 import lombok.extern.slf4j.Slf4j;
-
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
-import javax.annotation.Resource;
-
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.IntSupplier;
+import java.util.stream.Collectors;
+import javax.annotation.Resource;
 
 /**
  * S4.5 新增排产提案一次性提交服务。
@@ -45,6 +56,13 @@ import java.util.function.IntSupplier;
 @Slf4j
 @Component
 public class NewSpecScheduleCommitService {
+
+    /**
+     * 延迟取得原绑定续排内核，仅在提前占机与后续正常计划可能冲突时试算。
+     */
+    @Lazy
+    @Resource
+    private NewSpecProductionStrategy newSpecProductionStrategy;
 
     /** 失败恢复后重建结构×班次物理机台索引 */
     @Resource
@@ -80,6 +98,9 @@ public class NewSpecScheduleCommitService {
         try {
             int scheduledCount = commitAction.getAsInt();
             String switchFailure = StructureSwitchSchedulingPolicy.validateCommittedResults(context, beforeResultCount);
+            if (StringUtils.isEmpty(switchFailure)) {
+                switchFailure = this.validateEarlyReservations(context, beforeResultCount);
+            }
             if (StringUtils.isEmpty(switchFailure)) {
                 switchFailure = this.validateInspectionOnlyStructureReservation(context, beforeResultCount);
             }
@@ -142,7 +163,13 @@ public class NewSpecScheduleCommitService {
             int scheduledCount = attemptAction.getAsInt();
             String switchFailure = StructureSwitchSchedulingPolicy.validateCommittedResults(context, beforeResultCount);
             if (StringUtils.isEmpty(switchFailure)) {
+                switchFailure = this.validateEarlyReservations(context, beforeResultCount);
+            }
+            if (StringUtils.isEmpty(switchFailure)) {
                 switchFailure = this.validateInspectionOnlyStructureReservation(context, beforeResultCount);
+            }
+            if (StringUtils.isEmpty(switchFailure) && context.getShortageEndingAttemptQty() > 0) {
+                switchFailure = ShortageEndingExpansionPolicy.validateCommit(context, beforeResultCount);
             }
             success = scheduledCount > 0 && StringUtils.isEmpty(switchFailure)
                     && StructureEndingContinuationPolicy.withinDeadlines(context)
@@ -164,6 +191,115 @@ public class NewSpecScheduleCommitService {
                 });
                 this.rebuildStructureInMachineIndex(context);
             }
+        }
+    }
+
+    /**
+     * 对本次提前新增结果逐班复核。尚未落量的未来班次先检查是否存在争用，
+     * 只有存在争用且绑定会继续时才按原续排内核试算其真实占用。
+     *
+     * @param context 本次提交后的运行态
+     * @param beforeCount 提交前的结果数量
+     * @return 首个实际冲突的原因，通过时为空
+     */
+    private String validateEarlyReservations(LhScheduleContext context, int beforeCount) {
+        for (int index = beforeCount; index < context.getScheduleResultList().size(); index++) {
+            LhScheduleResult row = context.getScheduleResultList().get(index);
+            StructureSwitchPlan plan = context.getStructureSwitchResultPlanMap().get(row);
+            SkuScheduleDTO sku = context.getScheduleResultSourceSkuMap().get(row);
+            if (plan == null || sku == null || !"1".equals(row.getIsEarlyProduction())
+                    || context.getPreviousAlternateResultPlanMap().containsKey(row)) {
+                continue;
+            }
+            EarlyProductionRuntimePlan runtime = context.getEarlyProductionRuntimePlan(sku);
+            if (runtime == null || !runtime.isActive()) {
+                continue;
+            }
+            List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
+            StructureMachineLimitDecision risk = StructureSwitchEarlyMachineReservation.evaluate(
+                    context, plan, sku, row.getLhMachineCode(), runtime.getFuturePlanDate(), shifts);
+            if (risk == null) {
+                continue;
+            }
+            List<LhShiftConfigVO> occupied = shifts.stream().filter(shift ->
+                    FirstInspectionQtyUtil.hasProductionOccupation(context, row, shift.getShiftIndex()))
+                    .collect(Collectors.toList());
+            StructureMachineLimitDecision actual = StructureSwitchEarlyMachineReservation.evaluate(
+                    context, plan, sku, row.getLhMachineCode(), runtime.getFuturePlanDate(), occupied);
+            if (actual != null) {
+                return actual.getReason();
+            }
+            List<ActiveMachineBinding> bindings = context.getPreScheduledMachineBindingList().stream()
+                    .filter(binding -> binding.isStructureSwitchBinding()
+                            && sku.getStructureName().equals(binding.getSku().getStructureName()))
+                    .collect(Collectors.toList());
+            if (!occupied.isEmpty() && bindings.stream().anyMatch(binding -> binding.getScheduleResult() == row
+                    || binding.getPairScheduleResult() == row)) {
+                String reason = this.previewEarlyContinuation(context, bindings, sku, row, plan,
+                        runtime.getFuturePlanDate(), occupied.get(occupied.size() - 1));
+                if (reason != null) {
+                    return reason;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在提交快照内临时推进同结构原机绑定。仅实际续排有量的班次占用正常计划名额，
+     * 数量耗尽或受资源阻断时允许较早班独立完成，退出后恢复所有试算消耗。
+     *
+     * @param context 暂存当前候选的上下文
+     * @param bindings 本结构已有续排绑定，顺序与正式续排相同
+     * @param sku 提前生产物料
+     * @param row 待复核的提前结果
+     * @param plan 冻结切换提案
+     * @param futureDate 原始计划首日
+     * @param lastOccupied 已实际提交的最后占用班次
+     * @return 首个后续正量班次的冲突原因，通过时为空
+     */
+    private String previewEarlyContinuation(LhScheduleContext context, List<ActiveMachineBinding> bindings,
+            SkuScheduleDTO sku, LhScheduleResult row, StructureSwitchPlan plan, LocalDate futureDate,
+            LhShiftConfigVO lastOccupied) {
+        TimedMachineOffPreviewSnapshot snapshot = new TimedMachineOffPreviewSnapshot(context,
+                bindings.stream().map(ActiveMachineBinding::getSku).collect(Collectors.toList()));
+        Map<String, MachineScheduleDTO> machines = new LinkedHashMap<>(context.getMachineScheduleMap());
+        Map<LocalDate, List<LhShiftConfigVO>> days = LhScheduleTimeUtil.groupByWorkDate(context.getScheduleWindowShifts());
+        LocalDate firstDate = days.keySet().iterator().next();
+        List<LhShiftConfigVO> window = context.getScheduleWindowShifts();
+        LocalDate lastDate = window.get(window.size() - 1).getWorkDate().toInstant()
+                .atZone(ZoneId.systemDefault()).toLocalDate();
+        try {
+            for (Map.Entry<LocalDate, List<LhShiftConfigVO>> entry : days.entrySet()) {
+                LocalDate date = entry.getKey();
+                if (!date.isBefore(futureDate)) {
+                    break;
+                }
+                DayScheduleContext day = new DayScheduleContext(date, entry.getValue(),
+                        date.equals(firstDate), date.equals(lastDate));
+                context.setCurrentScheduleDate(entry.getValue().get(0).getWorkDate());
+                for (LhShiftConfigVO shift : entry.getValue()) {
+                    if (shift.getShiftIndex() <= lastOccupied.getShiftIndex()) {
+                        continue;
+                    }
+                    newSpecProductionStrategy.continueStructureSwitchShift(context, day, shift, bindings);
+                    if (FirstInspectionQtyUtil.hasProductionOccupation(context, row, shift.getShiftIndex())) {
+                        StructureMachineLimitDecision decision = StructureSwitchEarlyMachineReservation.evaluate(
+                                context, plan, sku, row.getLhMachineCode(), futureDate, Collections.singletonList(shift));
+                        if (decision != null) {
+                            return decision.getReason();
+                        }
+                    }
+                }
+            }
+            return null;
+        } finally {
+            snapshot.restore(context);
+            // 上层选机持有原机台对象，回滚后保持该对象与上下文的身份一致。
+            machines.forEach((code, original) -> {
+                BeanUtil.copyProperties(context.getMachineScheduleMap().get(code), original);
+                context.getMachineScheduleMap().put(code, original);
+            });
         }
     }
 

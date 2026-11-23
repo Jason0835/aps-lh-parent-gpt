@@ -1,5 +1,8 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionDecision;
+import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
+
 import cn.hutool.core.bean.BeanUtil;
 import com.zlt.aps.cx.entity.config.CxEmbryoLhTime;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
@@ -30,6 +33,14 @@ import java.util.Set;
  */
 final class TimedMachineOffPreviewSnapshot {
     /** 通用数量、模具、首检、机台及结果快照，只在整批预演开始时捕获一次。 */
+    /**
+     * 进入预演前的历史模具来源身份。
+     */
+    private final LhMouldChangePlan mouldSourcePlan;
+    /**
+     * 进入预演前的候选完整组合，内容不可变。
+     */
+    private final Map<String, MouldSelectionDecision> mouldSelections;
     private final ScheduleSubstitutionAttemptSnapshot resources;
     /** 原历史事件身份和字段，恢复时继续使用原对象。 */
     private final Map<String, PreviousAlternatePlanReleaseEvent> events;
@@ -116,6 +127,8 @@ final class TimedMachineOffPreviewSnapshot {
         groupReleaseDates = new LinkedHashMap<>(context.getReducedContinuationGroupLastReleaseDateMap());
         continuousSkus = new ArrayList<>(context.getContinuousSkuList());
         trialCandidates = new ArrayList<>(context.getTrialVirtualMachineCandidateList());
+        mouldSourcePlan = context.getMouldSelectionSourcePlan();
+        mouldSelections = context.getActiveMouldSelections();
         plannedMoulds = new LinkedHashMap<>();
         context.getPreviousAlternatePlannedMouldMap().forEach((machine, moulds) ->
                 plannedMoulds.put(machine, new ArrayList<>(moulds)));
@@ -160,6 +173,8 @@ final class TimedMachineOffPreviewSnapshot {
         context.setContinuousSkuList(new ArrayList<>(continuousSkus));
         context.setTrialVirtualMachineCandidateList(new ArrayList<>(trialCandidates));
         context.setPreviousAlternatePlannedMouldMap(new LinkedHashMap<>(plannedMoulds));
+        context.setMouldSelectionSourcePlan(mouldSourcePlan);
+        context.setActiveMouldSelections(mouldSelections);
         Set<LhScheduleResult> restoredEndingResults = Collections.newSetFromMap(new IdentityHashMap<>());
         restoredEndingResults.addAll(endingResults);
         context.setContinuationSurplusEndingAllocatedResults(restoredEndingResults);

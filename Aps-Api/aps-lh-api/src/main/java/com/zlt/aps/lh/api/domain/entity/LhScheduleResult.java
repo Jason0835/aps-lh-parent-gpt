@@ -1188,10 +1188,9 @@ public class LhScheduleResult extends BaseEntity implements Serializable {
     private String skuScheduledMachineCountRange;
 
     /**
-     * 物料排产窗口内每日获取的硫化机台数，格式 {@code T=2,T+1=2,T+2=3}。
-     * <p>取值来源于排程上下文中按物料和产品状态保存的窗口逐日目标机台数。</p>
+     * 本轮月计划中该物料和产品状态的逐日原始目标物理机台数，格式 {@code T=2,T+1=2,T+2=3}。
      */
-    @ApiModelProperty(value = "物料每日硫化机台数", name = "dailyLhMachineCountRange")
+    @ApiModelProperty(value = "物料每日月计划原始目标机台数", name = "dailyLhMachineCountRange")
     @TableField(value = "DAILY_LH_MACHINE_COUNT_RANGE")
     private String dailyLhMachineCountRange;
 

@@ -3,6 +3,10 @@
  */
 package com.zlt.aps.lh.engine.strategy.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionPolicy;
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionDecision;
+import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
+
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 
 import com.ruoyi.common.i18n.utils.I18nUtil;
@@ -3433,8 +3437,8 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
             // 保持既有数据校验边界：无任何模具关系时不在候选初筛提前改变结果，由正式分配链路记录基础数据问题。
             return true;
         }
-        MouldResourceAllocationResult previewResult = mouldResourceContext.previewAllocate(
-                sku.getMaterialCode(), machine.getMachineCode(), this.resolveMouldReferenceTime(context, sku, machine));
+        MouldResourceAllocationResult previewResult = mouldResourceContext.previewPreferredAllocation(
+                sku, machine, this.resolveMouldReferenceTime(context, sku, machine));
         context.getShiftRemarkRuntime().recordMould(context, sku, previewResult, "MACHINE_MATCH_MOULD_PRECHECK");
         return previewResult.isAllowed();
     }
@@ -3832,8 +3836,8 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
         if (!mouldResourceContext.hasMouldResourceDefinition(sku.getMaterialCode())) {
             return targetMouldCodeSet;
         }
-        MouldResourceAllocationResult previewResult = mouldResourceContext.previewAllocate(
-                sku.getMaterialCode(), machine.getMachineCode(), this.resolveMouldReferenceTime(context, sku, machine));
+        MouldResourceAllocationResult previewResult = mouldResourceContext.previewPreferredAllocation(
+                sku, machine, this.resolveMouldReferenceTime(context, sku, machine));
         if (previewResult.isAllowed()
                 && !CollectionUtils.isEmpty(previewResult.getAllocatedMouldCodeList())) {
             targetMouldCodeSet.addAll(previewResult.getAllocatedMouldCodeList());
@@ -4776,14 +4780,22 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
      * @param context 排程上下文
      * @param sku 待排 SKU
      * @param machine 候选机台
-     * @return 本次切换标准耗时，单位小时
+     * @return 合法方案的最短准备耗时，仅用于粗筛，单位小时
      */
     private int resolveCandidateSwitchDurationHours(LhScheduleContext context,
                                                     SkuScheduleDTO sku,
                                                     MachineScheduleDTO machine) {
-        return TypeBlockRelationUtil.canChangeTypeBlock(context, machine, sku)
-                ? LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context)
-                : LhScheduleTimeUtil.getMouldChangeTotalHours(context);
+        Date resourceDate = context.getCurrentScheduleDate() == null ? context.getScheduleDate() : context.getCurrentScheduleDate();
+        if (resourceDate == null) {
+            return LhScheduleTimeUtil.getMouldChangeTotalHours(context);
+        }
+        Date resourceTime = LhScheduleTimeUtil.resolveDayResourceReferenceTime(context, resourceDate, machine);
+        List<MouldSelectionDecision> decisions = MouldSelectionPolicy.candidates(context, sku, machine, resourceTime);
+        // 粗筛采用合法方案的最短准备耗时，避免指定01超窗时提前淘汰仍可02承接的机台。
+        // 正式候选仍按指定优先级逐完整时间轴评估，不用这个乐观值提交或扣账。
+        return decisions.stream().mapToInt(decision -> MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(decision.getActionType())
+                        ? LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context) : LhScheduleTimeUtil.getMouldChangeTotalHours(context))
+                .min().orElse(LhScheduleTimeUtil.getMouldChangeTotalHours(context));
     }
 
     /**

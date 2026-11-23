@@ -22,6 +22,67 @@ import java.util.Objects;
  */
 public class NewSpecMachineAvailabilityPlan {
 
+    /**
+     * 与本候选时间轴共同冻结的各运行侧实际模具决定。
+     */
+    private final Map<String, MouldSelectionDecision> mouldSelections;
+
+    /**
+     * 附加本次候选已确定的完整模具组合，不改变时间轴。
+     *
+     * @param selections 各运行侧模具决定
+     * @return 携带同一时间轴的新候选计划
+     */
+    public NewSpecMachineAvailabilityPlan withMouldSelections(Map<String, MouldSelectionDecision> selections) {
+        return new NewSpecMachineAvailabilityPlan(this, selections);
+    }
+
+    /**
+     * 读取与本时间轴一致的精确分配决定。
+     *
+     * @return 不可变的运行侧决定映射
+     */
+    public Map<String, MouldSelectionDecision> getMouldSelections() {
+        return mouldSelections;
+    }
+
+    /**
+     * 复制全部冻结时间轴字段，仅替换不可变模具决定附件。
+     *
+     * @param source 原候选计划
+     * @param selections 精确模具决定
+     */
+    private NewSpecMachineAvailabilityPlan(NewSpecMachineAvailabilityPlan source,
+            Map<String, MouldSelectionDecision> selections) {
+        this.mouldSelections = Collections.unmodifiableMap(new LinkedHashMap<>(selections));
+        this.machine = source.machine;
+        this.available = source.available;
+        this.unavailableReason = source.unavailableReason;
+        this.occupationEndTime = source.occupationEndTime;
+        this.machineReadyTime = source.machineReadyTime;
+        this.changeoverStartTime = source.changeoverStartTime;
+        this.changeoverEndTime = source.changeoverEndTime;
+        this.traceChangeoverEndTime = source.traceChangeoverEndTime;
+        this.productionNotBeforeTime = source.productionNotBeforeTime;
+        this.candidateProductionNotBeforeTime = source.candidateProductionNotBeforeTime;
+        this.candidateAvailableProductionTime = source.candidateAvailableProductionTime;
+        this.targetShift = source.targetShift;
+        this.formalAvailableProductionTime = source.formalAvailableProductionTime;
+        this.formalTargetShift = source.formalTargetShift;
+        this.sourceDayResourceShift = source.sourceDayResourceShift;
+        this.sourceDayCrossDayPreparation = source.sourceDayCrossDayPreparation;
+        this.currentDayResourceShift = source.currentDayResourceShift;
+        this.preparationAvailableTime = source.preparationAvailableTime;
+        this.preparationTargetShift = source.preparationTargetShift;
+        this.preparationAvailable = source.preparationAvailable;
+        this.firstInspectionPlan = source.firstInspectionPlan;
+        this.firstInspectionTimelinePlan = source.firstInspectionTimelinePlan;
+        this.historicalResidualCapacityInfo = source.historicalResidualCapacityInfo;
+        this.firstInspectionDeferredByClassTotalLimit = source.firstInspectionDeferredByClassTotalLimit;
+        this.skuSelectionStartTime = source.skuSelectionStartTime;
+        this.delayEvidence = source.delayEvidence;
+    }
+
     /** 候选机台。 */
     private final MachineScheduleDTO machine;
 
@@ -485,6 +546,7 @@ public class NewSpecMachineAvailabilityPlan {
             LhShiftConfigVO currentDayResourceShift,
             Date skuSelectionStartTime,
             List<LhShiftDelayEvidence> delayEvidence) {
+        this.mouldSelections = Collections.emptyMap();
         this.machine = machine;
         this.available = available;
         this.unavailableReason = unavailableReason;
@@ -531,7 +593,7 @@ public class NewSpecMachineAvailabilityPlan {
                 formalTargetShift, residualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -556,7 +618,7 @@ public class NewSpecMachineAvailabilityPlan {
                 reuseStartTime, reuseShift,
                 Objects.nonNull(reuseStartTime) && Objects.nonNull(reuseShift),
                 reuseStartTime, reuseShift, historicalResidualCapacityInfo, false)
-                .withSkuSelectionStartTime(skuSelectionStartTime);
+                .withSkuSelectionStartTime(skuSelectionStartTime).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -576,7 +638,7 @@ public class NewSpecMachineAvailabilityPlan {
                 formalTargetShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, timelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -621,7 +683,7 @@ public class NewSpecMachineAvailabilityPlan {
                 committedProductionShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, committedTimeline,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -640,7 +702,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, true,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -663,7 +725,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationAvailable, formalAvailableProductionTime, formalTargetShift,
                 historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 resourceShift, crossDayAvailable, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -694,7 +756,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit, sourceDayResourceShift,
-                sourceDayCrossDayPreparation, firstInspectionTimelinePlan, formalTargetShift, skuSelectionStartTime, delayEvidence);
+                sourceDayCrossDayPreparation, firstInspectionTimelinePlan, formalTargetShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -712,7 +774,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, selectionStartTime, delayEvidence);
+                currentDayResourceShift, selectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
     }
 
     /**
@@ -733,7 +795,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, LhShiftRemarkRuntime.merge(delayEvidence, evidence));
+                currentDayResourceShift, skuSelectionStartTime, LhShiftRemarkRuntime.merge(delayEvidence, evidence)).withMouldSelections(mouldSelections);
     }
 
     /**

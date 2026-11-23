@@ -6,6 +6,7 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.ScheduleStepEnum;
 import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.api.enums.UnscheduledReasonEnum;
+import com.zlt.aps.lh.component.LightweightLogisticsMatchService;
 import com.zlt.aps.lh.component.UnscheduledResultCollector;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.IMachineMatchStrategy;
@@ -136,12 +137,53 @@ public class NewSpecMachineSkuCompetitionService {
             Predicate<DailyNewSpecCandidate> candidateScope,
             NewSpecProposalRoundCache roundCache,
             boolean standardDynamicCompetition) {
+        return this.findBestSkuForMachine(context, dayContext, shift, machineResource, orderedPoolDates,
+                candidatePoolMap, machineMatch, failedAssignmentKeySet, availabilityResolver, actualAvailableTimeMode,
+                pendingSkuIdentitySet, candidateScope, roundCache, standardDynamicCompetition, false);
+    }
+
+    /**
+     * 按指定竞争口径为当前机台查找最佳可排 SKU。
+     *
+     * @param context 排程上下文
+     * @param dayContext 当前业务日
+     * @param shift 当前机台资源竞争班次
+     * @param machineResource 当前机台资源
+     * @param orderedPoolDates 有序日期池
+     * @param candidatePoolMap 日期候选池
+     * @param machineMatch 反向硬匹配策略
+     * @param failedAssignmentKeySet 当前运行态下已提交失败组合
+     * @param availabilityResolver 真实时间轴解析器
+     * @param actualAvailableTimeMode 是否按真实可开产时间归班
+     * @param pendingSkuIdentitySet 当前仍待排 SKU 对象身份集合
+     * @param candidateScope 当前扫描作用域
+     * @param roundCache 当前阶段轻量统计缓存
+     * @param standardDynamicCompetition true-标准S4.5完整适配竞争；false-辅助入口保持原竞争口径
+     * @param logisticsCompetition 是否允许当前作用域的完整提案参加轻量化物流竞争
+     * @return 当前机台最佳可提交提案；无可排 SKU 时返回 null
+     */
+    public NewSpecScheduleProposal findBestSkuForMachine(
+            LhScheduleContext context,
+            DayScheduleContext dayContext,
+            LhShiftConfigVO shift,
+            MachineResource machineResource,
+            List<LocalDate> orderedPoolDates,
+            Map<LocalDate, List<DailyNewSpecCandidate>> candidatePoolMap,
+            IMachineMatchStrategy machineMatch,
+            Set<String> failedAssignmentKeySet,
+            NewSpecMachineAvailabilityResolver availabilityResolver,
+            boolean actualAvailableTimeMode,
+            Set<SkuScheduleDTO> pendingSkuIdentitySet,
+            Predicate<DailyNewSpecCandidate> candidateScope,
+            NewSpecProposalRoundCache roundCache,
+            boolean standardDynamicCompetition,
+            boolean logisticsCompetition) {
         if (standardDynamicCompetition) {
             return this.findProposalBucketsForMachine(
                     context, dayContext, shift, machineResource, orderedPoolDates,
                     candidatePoolMap, machineMatch, failedAssignmentKeySet,
                     availabilityResolver, actualAvailableTimeMode, pendingSkuIdentitySet,
-                    candidateScope, roundCache, true).resolvePreferredProposal();
+                    candidateScope, roundCache, true, logisticsCompetition).resolvePreferredProposal();
         }
         return this.findLegacyBestProposalForMachine(
                 context, dayContext, shift, machineResource, orderedPoolDates,
@@ -189,6 +231,52 @@ public class NewSpecMachineSkuCompetitionService {
             Predicate<DailyNewSpecCandidate> candidateScope,
             NewSpecProposalRoundCache roundCache,
             boolean standardDynamicCompetition) {
+        return this.findProposalBucketsForMachine(context, dayContext, shift, machineResource, orderedPoolDates,
+                candidatePoolMap, machineMatch, failedAssignmentKeySet, availabilityResolver, actualAvailableTimeMode,
+                pendingSkuIdentitySet, candidateScope, roundCache, standardDynamicCompetition, false);
+    }
+
+    /**
+     * 按普通/跨日准备双桶扫描当前机台的日期池和候选SKU。
+     *
+     * <p>普通提案和目标日跨日准备提案分别保留最早合法日期池中的最佳结果。较早日期池
+     * 只有跨日提案时，仍会继续扫描后续日期池中的普通提案；普通提案桶内和跨日提案桶内
+     * 分别沿用历史来源、完整适配指标等既有比较规则。本方法只保存两个桶的最佳
+     * 提案，不保留 Machine×SKU 矩阵。</p>
+     *
+     * @param context 排程上下文
+     * @param dayContext 当前业务日
+     * @param shift 当前机台资源竞争班次
+     * @param machineResource 当前机台资源
+     * @param orderedPoolDates 有序日期池
+     * @param candidatePoolMap 日期候选池
+     * @param machineMatch 反向硬匹配策略
+     * @param failedAssignmentKeySet 当前运行态下已提交失败组合
+     * @param availabilityResolver 真实时间轴解析器
+     * @param actualAvailableTimeMode 是否按真实可开产时间归班
+     * @param pendingSkuIdentitySet 当前仍待排 SKU 对象身份集合
+     * @param candidateScope 当前扫描作用域
+     * @param roundCache 当前阶段轻量统计缓存
+     * @param standardDynamicCompetition true-标准S4.5双桶扫描；false-共享顺序入口双桶诊断
+     * @param logisticsCompetition 是否允许当前作用域的完整提案参加轻量化物流竞争
+     * @return 普通和跨日准备双桶；无可排 SKU 时两个桶均为空
+     */
+    public NewSpecMachineProposalBuckets findProposalBucketsForMachine(
+            LhScheduleContext context,
+            DayScheduleContext dayContext,
+            LhShiftConfigVO shift,
+            MachineResource machineResource,
+            List<LocalDate> orderedPoolDates,
+            Map<LocalDate, List<DailyNewSpecCandidate>> candidatePoolMap,
+            IMachineMatchStrategy machineMatch,
+            Set<String> failedAssignmentKeySet,
+            NewSpecMachineAvailabilityResolver availabilityResolver,
+            boolean actualAvailableTimeMode,
+            Set<SkuScheduleDTO> pendingSkuIdentitySet,
+            Predicate<DailyNewSpecCandidate> candidateScope,
+            NewSpecProposalRoundCache roundCache,
+            boolean standardDynamicCompetition,
+            boolean logisticsCompetition) {
         if (Objects.isNull(context) || Objects.isNull(dayContext) || Objects.isNull(shift)
                 || Objects.isNull(machineResource) || CollectionUtils.isEmpty(orderedPoolDates)
                 || CollectionUtils.isEmpty(candidatePoolMap) || Objects.isNull(machineMatch)
@@ -208,6 +296,8 @@ public class NewSpecMachineSkuCompetitionService {
                 .filter(Objects::nonNull).map(DailyNewSpecCandidate::getSku).filter(Objects::nonNull)
                 .anyMatch(sku -> context.getStructureSwitchRuntimeMap().containsKey(sku.getStructureName())
                         && Objects.nonNull(StructureSwitchSchedulingPolicy.resolveSource(context, sku)));
+        // 关闭物流时不建立额外容器。启用时每个实际时间层只保留一条物流提案。
+        List<NewSpecScheduleProposal> matchedProposals = logisticsCompetition ? new ArrayList<>() : null;
         NewSpecScheduleProposal bestOrdinaryProposal = null;
         NewSpecScheduleProposal bestCrossDayProposal = null;
         for (LocalDate poolDate : orderedPoolDates) {
@@ -332,6 +422,11 @@ public class NewSpecMachineSkuCompetitionService {
                             poolDate, candidate, "TIMELINE", timelineFailure);
                     continue;
                 }
+                if (logisticsCompetition && standardDynamicCompetition && !context.isIsolatedNextShiftPlan()) {
+                    LightweightLogisticsMatchService.Match match = LightweightLogisticsMatchService.match(
+                            context, machineResource.getPhysicalMachineCode(), candidate.getSku());
+                    proposal = proposal.withLogisticsMatch(match);
+                }
                 this.traceMachineSkuDecision(
                         context, dayContext, shift, machineResource,
                         poolDate, candidate, "PROPOSAL_GENERATED", "已形成完整可执行提案");
@@ -342,14 +437,18 @@ public class NewSpecMachineSkuCompetitionService {
                 boolean crossDayPreparation = Objects.nonNull(proposal.getAvailabilityPlan())
                         && proposal.getAvailabilityPlan().isSourceDayCrossDayPreparation();
                 if (crossDayPreparation) {
-                    if (Objects.isNull(crossDayProposalOfDate)
-                            || this.compareCandidateProposal(
+                    if (bestCrossDayProposal == null) {
+                        this.retainMachineLogisticsProposal(context, matchedProposals, proposal);
+                    }
+                    if (crossDayProposalOfDate == null || this.compareCandidateProposal(
                             context, proposal, crossDayProposalOfDate, standardDynamicCompetition) < 0) {
                         crossDayProposalOfDate = proposal;
                     }
                 } else {
-                    if (Objects.isNull(ordinaryProposalOfDate)
-                            || this.compareCandidateProposal(
+                    if (bestOrdinaryProposal == null) {
+                        this.retainMachineLogisticsProposal(context, matchedProposals, proposal);
+                    }
+                    if (ordinaryProposalOfDate == null || this.compareCandidateProposal(
                             context, proposal, ordinaryProposalOfDate, standardDynamicCompetition) < 0) {
                         ordinaryProposalOfDate = proposal;
                     }
@@ -373,33 +472,18 @@ public class NewSpecMachineSkuCompetitionService {
         }
         // 组内先选同SKU/同胎胚，组间继续使用原日期池和适配顺序。
         for (NewSpecScheduleProposal proposal : switchExpansionProposals.values()) {
+            this.retainMachineLogisticsProposal(context, matchedProposals, proposal);
             if (proposal.getAvailabilityPlan().isSourceDayCrossDayPreparation()) {
-                if (this.isPreferredWithinOriginalPool(context, proposal, bestCrossDayProposal, standardDynamicCompetition)) {
-                    bestCrossDayProposal = proposal;
-                }
-            } else if (this.isPreferredWithinOriginalPool(context, proposal, bestOrdinaryProposal, standardDynamicCompetition)) {
-                bestOrdinaryProposal = proposal;
+                bestCrossDayProposal = this.selectMachineSkuProposal(
+                        context, bestCrossDayProposal, proposal, standardDynamicCompetition);
+            } else {
+                bestOrdinaryProposal = this.selectMachineSkuProposal(
+                        context, bestOrdinaryProposal, proposal, standardDynamicCompetition);
             }
         }
-        return NewSpecMachineProposalBuckets.of(bestOrdinaryProposal, bestCrossDayProposal);
-    }
-
-    /**
-     * 切换组选择完毕后按原日期池及同层级规则并回原提案桶。
-     * @param context 排程上下文
-     * @param candidate 当前切换组提案
-     * @param previous 原桶最佳提案
-     * @param standardDynamicCompetition 原排序模式
-     * @return 当前提案是否更优
-     */
-    private boolean isPreferredWithinOriginalPool(LhScheduleContext context, NewSpecScheduleProposal candidate,
-            NewSpecScheduleProposal previous, boolean standardDynamicCompetition) {
-        if (Objects.isNull(previous)) {
-            return true;
-        }
-        int poolComparison = candidate.getPoolDate().compareTo(previous.getPoolDate());
-        return poolComparison < 0 || (poolComparison == 0
-                && this.compareCandidateProposal(context, candidate, previous, standardDynamicCompetition) < 0);
+        return NewSpecMachineProposalBuckets.of(
+                this.preferMachineLogisticsProposal(bestOrdinaryProposal, matchedProposals),
+                this.preferMachineLogisticsProposal(bestCrossDayProposal, matchedProposals));
     }
 
     /**
@@ -696,6 +780,78 @@ public class NewSpecMachineSkuCompetitionService {
     }
 
     /**
+     * 在本组原胜者的来源日期、班次、开产桶和历史优先层内优先物流名次。
+     *
+     * @param context 标准新增排产上下文
+     * @param proposals 当前同一机台组内通过完整预演的提案
+     * @param roundCache 本轮竞争统计
+     * @return 唯一胜者，无可行提案时返回空
+     */
+    public NewSpecScheduleProposal selectLogisticsRoundWinner(LhScheduleContext context,
+            List<NewSpecScheduleProposal> proposals, NewSpecProposalRoundCache roundCache) {
+        if (CollectionUtils.isEmpty(proposals)
+                || proposals.stream().noneMatch(proposal -> proposal.getLogisticsMatch() != null)) {
+            return this.selectRoundWinner(context, proposals, roundCache);
+        }
+        List<NewSpecScheduleProposal> originalProposals = new ArrayList<>(proposals.size());
+        for (NewSpecScheduleProposal proposal : proposals) {
+            originalProposals.add(proposal.getOriginalProposal());
+        }
+        NewSpecScheduleProposal anchor = this.selectRoundWinner(context, originalProposals, roundCache);
+        return anchor == null ? null
+                : this.selectLogisticsWithinScope(context, anchor, proposals, false, proposal -> true);
+    }
+
+    /**
+     * 在首组原胜者的业务层内选择当前尺寸组物流名次最高的提案。
+     *
+     * @param context 标准新增排产上下文
+     * @param winner 同组原胜者或先前尺寸组的当前胜者
+     * @param proposals 当前尺寸组完整可行的机台提案
+     * @param requireBetterRank 跨尺寸替换时要求名次严格优于当前胜者
+     * @param machineScope 允许竞争的机台范围，跨尺寸时继续保护原专供层
+     * @return 满足优先条件的物流胜者，无改善时沿用当前结果
+     */
+    NewSpecScheduleProposal selectLogisticsWithinScope(LhScheduleContext context, NewSpecScheduleProposal winner,
+            List<NewSpecScheduleProposal> proposals, boolean requireBetterRank,
+            Predicate<NewSpecScheduleProposal> machineScope) {
+        NewSpecScheduleProposal anchor = winner.getOriginalProposal();
+        List<NewSpecScheduleProposal> priorityProposals = new ArrayList<>();
+        int incumbentRank = winner.getLogisticsRank();
+        int bestRank = incumbentRank;
+        boolean protectTrial = this.isSingleControlTrialOrMassTrialProposal(context, anchor);
+        // 先保留切换S1业务等级，再锁定原胜者的所有时间层，避免引入非传递的条件比较器。
+        List<NewSpecScheduleProposal> expansionScope = proposals;
+        if (!context.getStructureSwitchRuntimeMap().isEmpty()) {
+            // 后组的低级S1候选不能替换先前组的同结构高级候选；原候选也要进入等级判断。
+            expansionScope = new ArrayList<>(proposals);
+            expansionScope.add(anchor);
+            for (NewSpecScheduleProposal proposal : proposals) {
+                if (proposal.getOriginalProposal() != proposal) {
+                    expansionScope.add(proposal.getOriginalProposal());
+                }
+            }
+            expansionScope = StructureSwitchSchedulingPolicy.retainExpansionPriority(context, expansionScope);
+        }
+        for (NewSpecScheduleProposal proposal : expansionScope) {
+            int rank = proposal.getLogisticsRank();
+            if (rank == Integer.MAX_VALUE || rank > bestRank || (requireBetterRank && rank >= incumbentRank)
+                    || !machineScope.test(proposal) || !this.isSameLogisticsScope(anchor, proposal)
+                    || (protectTrial && !this.isSingleControlTrialOrMassTrialProposal(context, proposal))) {
+                continue;
+            }
+            if (rank < bestRank) {
+                priorityProposals.clear();
+                bestRank = rank;
+            }
+            priorityProposals.add(proposal);
+        }
+        // 同一名次继续原有物理资源去重、SKU身份竞争和收尾决胜；跨尺寸时同名次不抢占先到的组。
+        return priorityProposals.isEmpty() ? winner
+                : this.selectRoundWinner(context, priorityProposals, null).withOriginalProposal(anchor);
+    }
+
+    /**
      * 每个物理机台资源只保留一个最佳提案，避免正规单控 L/R 重复形成整机提案。
      *
      * @param context 排程上下文
@@ -799,6 +955,101 @@ public class NewSpecMachineSkuCompetitionService {
         return Comparator.nullsLast(String::compareTo).compare(
                 left.getMatchResult().getMachine().getMachineCode(),
                 right.getMatchResult().getMachine().getMachineCode());
+    }
+
+    /**
+     * 将已完成切换组内筛选的候选按最早日期与原软匹配顺序并回桶内。
+     *
+     * @param context 排程上下文
+     * @param previous 原桶内胜者
+     * @param candidate 已通过组内筛选的候选
+     * @param standardDynamicCompetition 是否使用标准动态比较链
+     * @return 原规则胜者
+     */
+    private NewSpecScheduleProposal selectMachineSkuProposal(LhScheduleContext context,
+            NewSpecScheduleProposal previous, NewSpecScheduleProposal candidate, boolean standardDynamicCompetition) {
+        if (previous == null) {
+            return candidate;
+        }
+        int dateComparison = candidate.getPoolDate().compareTo(previous.getPoolDate());
+        if (dateComparison != 0) {
+            return dateComparison < 0 ? candidate : previous;
+        }
+        return this.compareCandidateProposal(context, candidate, previous, standardDynamicCompetition) < 0
+                ? candidate : previous;
+    }
+
+    /**
+     * 保留每个实际开产时间层的最佳物流候选，避免原胜者随扫描改变班次时漏掉已试排的候选。
+     *
+     * @param context 排程上下文
+     * @param matches 本机本轮的物流提案，关闭规则时为空
+     * @param proposal 完成全部硬约束和结构切换分组筛选的提案
+     */
+    private void retainMachineLogisticsProposal(LhScheduleContext context, List<NewSpecScheduleProposal> matches,
+            NewSpecScheduleProposal proposal) {
+        if (matches == null || proposal.getLogisticsMatch() == null) {
+            return;
+        }
+        for (int index = 0; index < matches.size(); index++) {
+            NewSpecScheduleProposal previous = matches.get(index);
+            if (this.isSameLogisticsScope(previous, proposal)) {
+                // 同台设备的物流名次相同，其余指标继续沿用该机原软匹配链。
+                if (this.compareCandidateProposal(context, proposal, previous, true) < 0) {
+                    matches.set(index, proposal);
+                }
+                return;
+            }
+        }
+        matches.add(proposal);
+    }
+
+    /**
+     * 按原胜者的实际时间层取得本机物流优选，并向跨机比较传递原胜者。
+     *
+     * @param anchor 本机原规则选出的桶内胜者
+     * @param matches 各时间层已保留的物流提案
+     * @return 最终同层提案，无命中时返回原胜者
+     */
+    private NewSpecScheduleProposal preferMachineLogisticsProposal(NewSpecScheduleProposal anchor,
+            List<NewSpecScheduleProposal> matches) {
+        if (anchor != null && matches != null) {
+            for (NewSpecScheduleProposal proposal : matches) {
+                if (this.isSameLogisticsScope(anchor, proposal)) {
+                    return proposal.withOriginalProposal(anchor);
+                }
+            }
+        }
+        return anchor;
+    }
+
+    /**
+     * 检查来源日期池、资源班次、实际生产占用与开产班次、开产桶和历史优先层是否相同。
+     *
+     * @param anchor 当前竞争作用域的原顺序胜者
+     * @param candidate 拟优先选择的同层物流提案
+     * @return 已有业务层级全部相同时返回真
+     */
+    private boolean isSameLogisticsScope(NewSpecScheduleProposal anchor, NewSpecScheduleProposal candidate) {
+        return Objects.equals(anchor.getPoolDate(), candidate.getPoolDate())
+                && Objects.equals(anchor.getAssignmentPlan().getTargetShiftIndex(),
+                        candidate.getAssignmentPlan().getTargetShiftIndex())
+                && Objects.equals(this.shiftIndex(anchor.getAvailabilityPlan().getProductionOccupationShift()),
+                        this.shiftIndex(candidate.getAvailabilityPlan().getProductionOccupationShift()))
+                && Objects.equals(this.shiftIndex(anchor.getAvailabilityPlan().getFormalTargetShift()),
+                        this.shiftIndex(candidate.getAvailabilityPlan().getFormalTargetShift()))
+                && this.compareSourceDayCrossDayPreparation(anchor, candidate, true) == 0
+                && this.compareHistoricalSourceShift(anchor, candidate) == 0;
+    }
+
+    /**
+     * 读取真实时间轴班次的窗口索引。
+     *
+     * @param shift 已冻结的占用或正式开产班次
+     * @return 窗口班次索引，缺少该班次时为空
+     */
+    private Integer shiftIndex(LhShiftConfigVO shift) {
+        return shift == null ? null : shift.getShiftIndex();
     }
 
     /**

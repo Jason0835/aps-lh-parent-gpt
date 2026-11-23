@@ -52,6 +52,14 @@ public final class TimedMachineOffReleaseResolver {
             }
         }
         Date available = Objects.nonNull(completed) ? completed : zeroQuantityAvailableTime;
+        if (request.isReductionProductionAllocated() && !request.isReleasedOnCompletion()) {
+            // 停产后的空闲不能提前使用换模名额，无可用节点时保留至窗口末。
+            Date handoff = Objects.nonNull(ruleDecision.getRuleOffMachineTime())
+                    ? ruleDecision.getRuleOffMachineTime() : ruleDecision.getOccupancyEndTime();
+            if (handoff.after(available)) {
+                available = handoff;
+            }
+        }
         Date released = request.getProfile().physicalReadyTime(available, ruleDecision.getRuleOffMachineTime());
         OffMachineDecision resolved = BeanUtil.copyProperties(ruleDecision, OffMachineDecision.class);
         resolved.setScheduledQty(totalQuantity);

@@ -249,7 +249,7 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
      */
     @Override
     public void validate(C workspace) {
-        if (!new ScheduleTwoPhaseInvariant().validAssignments(workspace.getTaskDraftList())) {
+        if (!new ScheduleTwoPhaseInvariant().validAssignments(workspace)) {
             throw new IllegalStateException(I18nUtil.getMessage("ui.schedule.extraCreate.invalidWorkspace"));
         }
         workspace.getTaskDraftList().stream().filter(Objects::nonNull)

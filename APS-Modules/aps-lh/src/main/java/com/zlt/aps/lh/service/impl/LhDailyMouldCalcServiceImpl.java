@@ -5,6 +5,7 @@ import org.springframework.beans.BeanUtils;
 import com.zlt.aps.enums.YesOrNoEnum;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.util.MonthPlanDayQtyUtil;
@@ -26,6 +27,7 @@ import org.springframework.util.CollectionUtils;
 import javax.annotation.Resource;
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -73,6 +75,9 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
             MonthPlanEnums.CHANGE_TYPE_BLOCK_QTY.getCode(),
             MonthPlanEnums.CHANGE_TYPE_BLOCK_MAX_QTY.getCode()
     };
+
+    /** 目标机台数明细日志的日期标签格式（全SKU复用一份预格式化结果，降低拼接开销） */
+    private static final DateTimeFormatter DAY_LABEL_FORMATTER = DateTimeFormatter.ofPattern("MM-dd");
 
     @Override
     public void loadDailyCapacityLimitMap(LhScheduleContext context, int year, int month) {
@@ -348,6 +353,8 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
             summaryMap.put(cacheKey, summary);
         }
         context.setDailyMouldResultMap(Collections.unmodifiableMap(summaryMap));
+        // 原机保留参考值独立冻结，普通开新机只读取月计划目标。
+        ShortageMachineDemandCalculator.initialize(context);
 
         // 4. 输出统一Map的完整日期边界和T日汇总，供后续过程日志按同一数据快照对账。
         LocalDate tDate = this.toLocalDate(scheduleDate);
@@ -358,8 +365,62 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
                         + "计算结束日: {}, SKU状态数: {}, T日总机台数: {}",
                 context.getFactoryCode(), context.getBatchNo(), tDate, calculationStartDate,
                 calculationEndDate, summaryMap.size(), tDayMachineQtyTotal);
+
+        this.logDailyMouldSummaryDetail(context, summaryMap, calculationDates);
     }
 
+    /**
+     * 每个物料状态输出一条明细，逐日并列月计划原始目标与排程采用的有效目标。
+     * 日期维度缺失时用短横线标识，以便与明确的零目标区分。
+     *
+     * @param context          排程上下文
+     * @param summaryMap       物料+产品状态维度的逐日机台数汇总
+     * @param calculationDates 预计算日期范围（升序）
+     */
+    private void logDailyMouldSummaryDetail(LhScheduleContext context,
+                                            Map<String, DailyMouldSummary> summaryMap,
+                                            List<LocalDate> calculationDates) {
+        if (!log.isInfoEnabled() || summaryMap.isEmpty()) {
+            return;
+        }
+        // 日期标签全SKU共用，避免逐SKU重复格式化
+        String[] dayLabels = new String[calculationDates.size()];
+        for (int i = 0; i < calculationDates.size(); i++) {
+            dayLabels[i] = (i == 0 ? "" : ",") + calculationDates.get(i).format(DAY_LABEL_FORMATTER) + "=";
+        }
+        for (DailyMouldSummary summary : summaryMap.values()) {
+            StringBuilder baseSequence = new StringBuilder(calculationDates.size() * 8);
+            StringBuilder effectiveSequence = new StringBuilder(calculationDates.size() * 8);
+            for (int i = 0; i < calculationDates.size(); i++) {
+                LocalDate date = calculationDates.get(i);
+                baseSequence.append(dayLabels[i]);
+                effectiveSequence.append(dayLabels[i]);
+                if (Objects.isNull(summary.getDayMould(date))) {
+                    baseSequence.append('-');
+                    effectiveSequence.append('-');
+                } else {
+                    baseSequence.append(summary.getDayMachineQty(date));
+                    effectiveSequence.append(ShortageMachineDemandCalculator.resolveRetentionMachineCount(context, summary, date));
+                }
+            }
+            log.info("目标机台数明细, 工厂: {}, 批次: {}, 物料: {}, 产品状态: {}, 结构: {}, "
+                            + "日期范围: {}~{}, 逐日原始月计划目标机台数: [{}], 逐日原机保留参考上限: [{}]",
+                    context.getFactoryCode(), context.getBatchNo(), summary.getMaterialCode(),
+                    summary.getProductStatus(), summary.getStructureName(),
+                    calculationDates.get(0), calculationDates.get(calculationDates.size() - 1),
+                    baseSequence, effectiveSequence);
+        }
+    }
+
+    /**
+     * 从统一入口读取普通开机的月计划基础目标，缺少基础维度时维持原缺失语义。
+     *
+     * @param context 本轮排程上下文
+     * @param materialCode 物料编码
+     * @param productStatus 产品状态
+     * @param productionDate 目标业务日
+     * @return 有效物理机台目标，基础维度缺失时为零
+     */
     @Override
     public int getRequiredMachineCount(LhScheduleContext context,
                                        String materialCode,

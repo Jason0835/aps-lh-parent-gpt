@@ -4,6 +4,8 @@ import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
+import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
+import com.zlt.aps.lh.api.enums.TrialStatusEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
@@ -103,6 +105,24 @@ public final class SmallEndingSurplusSkipRule {
                 previousPlannedQty, previousSurplusQty, previousPlanCompleted, skipSchedule);
         // 比较的是前次余量；本轮余量只决定阈值与未排数量，不能替代历史完成依据。
         return skipSchedule;
+    }
+
+    /**
+     * 筛选需要核对 MES 下机历史的普通正余量候选。窗口收尾和库存承接资格在归集完成后确认。
+     *
+     * @param context 本批模式、提前生产视图及小余量参数
+     * @param sku 月计划原始需求
+     * @return 正规需求处于允许舍弃的余量和比例范围时返回真
+     */
+    public static boolean needsOfflineEvidence(LhScheduleContext context, SkuScheduleDTO sku) {
+        return Objects.nonNull(context) && !context.isStopProductionMode() && Objects.nonNull(sku)
+                && StringUtils.isNotBlank(sku.getMaterialCode())
+                && ConstructionStageEnum.FORMAL.getCode().equals(sku.getConstructionStage())
+                && TrialStatusEnum.FORMAL.getCode().equals(sku.getProductStatus())
+                && !context.isFutureOnlyEarlyProductionCandidate(sku)
+                && sku.getSurplusQty() > 0 && sku.getSurplusQty() <= resolveToleranceQty(context)
+                && !isKeepScheduleBySurplusRatio(sku.getSurplusQty(), sku.getOriginalMonthPlanTotalQty(),
+                        resolveKeepRatioPercent(context));
     }
 
     /**

@@ -43,6 +43,7 @@ import com.zlt.aps.lh.component.OrderNoGenerator;
 import com.zlt.aps.lh.mapper.LhMouldChangePlanEntityMapper;
 import com.zlt.aps.lh.mapper.LhSharedMouldPatEntityMapper;
 import com.zlt.aps.lh.service.ILhMouldChangePlanService;
+import com.zlt.aps.lh.service.ILhParamsService;
 import com.zlt.aps.lh.util.LhMouldChangePlanImportReader;
 import com.zlt.aps.utils.AppUtils;
 import com.zlt.bill.common.controller.AbstractDocBizController;
@@ -112,6 +113,12 @@ public class LhMouldChangePlanController extends AbstractDocBizController<LhMoul
 
     @Autowired
     private LhSharedMouldPatEntityMapper lhSharedMouldPatEntityMapper;
+
+    /**
+     * 硫化参数服务，用于读取模具交替计划发布相关开关（SYS0302013）
+     */
+    @Autowired
+    private ILhParamsService lhParamsService;
 
     /**
      * 中心计划日期使用的Excel字体颜色。
@@ -1093,8 +1100,10 @@ public class LhMouldChangePlanController extends AbstractDocBizController<LhMoul
         }
 
         // 校验排程日期是否为历史日期
+        // SYS0302013开关打开时临时放开历史日期发布（供MES验证历史数据下发），开关关闭或未配置时仍拦截
         Date today = DateUtil.beginOfDay(new Date());
-        if (queryVO.getScheduleDate() != null && queryVO.getScheduleDate().before(today)) {
+        if (queryVO.getScheduleDate() != null && queryVO.getScheduleDate().before(today)
+                && !lhParamsService.isMouldChangeIssueAllowHistory(queryVO.getFactoryCode())) {
             return AjaxResult.error(I18nUtil.getMessage("ui.data.alert.lhMouldChangePlan.hasHistoryDataByQuery"));
         }
 

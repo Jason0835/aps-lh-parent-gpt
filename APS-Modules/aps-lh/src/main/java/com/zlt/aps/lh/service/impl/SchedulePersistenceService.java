@@ -1104,10 +1104,7 @@ public class SchedulePersistenceService {
     }
 
     /**
-     * 按月计划日模具计算结果拼接物料排产窗口内每日硫化机台数。
-     *
-     * <p>该字段取统一目标机台数 Map，而不是结果已经使用的机台数 Map，保证落库值与
-     * 排程窗口内每日获取的物料机台数来源一致。</p>
+     * 按本轮月计划原始目标拼接物料窗口内逐日物理机台数，汇总或日期缺失时该日记零。
      *
      * @param context 排程上下文
      * @param dates T/T+1/T+2 三天 LocalDate
@@ -1124,7 +1121,7 @@ public class SchedulePersistenceService {
                 context, materialCode, productStatus);
         for (int offset = 0; offset < dates.length; offset++) {
             appendDayKey(sb, offset);
-            int machineCount = Objects.isNull(summary) ? 0 : summary.getDayMachineQty(dates[offset]);
+            int machineCount = summary == null ? 0 : summary.getDayMachineQty(dates[offset]);
             sb.append('=').append(machineCount);
         }
         return sb.toString();

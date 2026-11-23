@@ -38,6 +38,10 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
     /** 本次排程批次号。 */
     protected String batchNo;
     /**
+     * 本次排程的重算范围，默认整批重算（起始班为 1）。
+     */
+    protected ScheduleRecalcScope recalcScope = ScheduleRecalcScope.full();
+    /**
      * 内部流水线模式；仅自动排程入口显式启用，人工和滚动默认关闭。
      */
     protected boolean twoPhaseEnabled;
@@ -222,6 +226,11 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
      */
     protected Map<String, NavigableMap<Integer, String>> productMachineBindingHistoryMap = new LinkedHashMap<>();
     /**
+     * 同日单机停机换机凭证映射，键为产品编码，内层键为发生换机的班次序号。
+     */
+    protected Map<String, NavigableMap<Integer, ScheduleShutdownHandoverRecord>> shutdownMachineHandoverMap =
+            new LinkedHashMap<>();
+    /**
      * 排序重放快照轮次序号；只存在于本次运行上下文，不落库。
      */
     protected long sortSnapshotRoundSequence;
@@ -380,8 +389,11 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
                 ScheduleWorkspaceCopyUtils.copyMap(this.previousDayProductMachineBindingMap));
         target.setProductMachineBindingHistoryMap(ScheduleWorkspaceCopyUtils.copyMapValues(
                 this.productMachineBindingHistoryMap, value -> new TreeMap<>(value)));
+        target.setShutdownMachineHandoverMap(ScheduleWorkspaceCopyUtils.copyMapValues(
+                this.shutdownMachineHandoverMap, value -> new TreeMap<>(value)));
         target.setPostTailCloseOutStateMap(ScheduleWorkspaceCopyUtils.copyMapValues(this.postTailCloseOutStateMap,
                 value -> ScheduleWorkspaceCopyUtils.copyBean(value, value.getClass())));
+        target.setRecalcScope(this.getRecalcScope());
         target.setProcessTraceBuffer(this.getOrCreateProcessTraceBuffer().copy());
     }
 
@@ -432,6 +444,25 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
         return (phase == null ? "UNKNOWN" : phase) + "#"
                 + (shiftOrder == null ? "ALL" : shiftOrder) + "#"
                 + this.sortSnapshotRoundSequence;
+    }
+
+    /**
+     * 获取本次排程的重算范围配置；为空时兜底返回整批重算范围。
+     *
+     * @return 重算范围
+     */
+    @Override
+    public ScheduleRecalcScope getRecalcScope() {
+        return this.recalcScope == null ? ScheduleRecalcScope.full() : this.recalcScope;
+    }
+
+    /**
+     * 设置本次排程的重算范围配置；传入空值时恢复整批重算范围。
+     *
+     * @param recalcScope 重算范围
+     */
+    public void setRecalcScope(ScheduleRecalcScope recalcScope) {
+        this.recalcScope = recalcScope == null ? ScheduleRecalcScope.full() : recalcScope;
     }
 
     /**
@@ -497,6 +528,9 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
     /**
      * 解析产品在目标班次的最近机台绑定。
      *
+     * <p>两阶段与非两阶段统一按 {@code floorEntry(shiftOrder)} 递进解析不晚于目标班次的最近绑定机台，
+     * 从而在发生单机停机换机后由后续班次自动接力新机台且不回跳原机台。</p>
+     *
      * @param processCode 产品或工序代码
      * @param shiftOrder  目标班次；为空时取本次运行内最后一次成功绑定
      * @return 绑定机台编码；没有绑定时返回 {@code null}
@@ -505,28 +539,37 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
         if (StrUtil.isBlank(processCode)) {
             return null;
         }
-        String normalizedProcessCode = processCode.trim();
-        if (this.twoPhaseEnabled) {
-            NavigableMap<Integer, String> dailyHistory = this.productMachineBindingHistoryMap.get(normalizedProcessCode);
-            if (dailyHistory != null && !dailyHistory.isEmpty()) {
-                return dailyHistory.firstEntry().getValue();
-            }
+        String currentDayMachine = this.resolveCurrentDayProductMachineBinding(processCode, shiftOrder);
+        return currentDayMachine != null
+                ? currentDayMachine
+                : this.previousDayProductMachineBindingMap.get(processCode.trim());
+    }
+
+    /**
+     * 仅从当日运行绑定历史中解析不晚于目标班次的最近绑定机台（不回退昨日绑定）。
+     *
+     * @param processCode 产品或工序代码
+     * @param shiftOrder  目标班次；为空时取最后一次绑定
+     * @return 当日最近绑定机台编码；当日尚未绑定时返回 {@code null}
+     */
+    public String resolveCurrentDayProductMachineBinding(String processCode, Integer shiftOrder) {
+        if (StrUtil.isBlank(processCode)) {
+            return null;
         }
-        NavigableMap<Integer, String> bindingHistory = this.productMachineBindingHistoryMap
-                .get(normalizedProcessCode);
-        if (bindingHistory != null && !bindingHistory.isEmpty()) {
-            Map.Entry<Integer, String> bindingEntry = shiftOrder == null
-                    ? bindingHistory.lastEntry()
-                    : bindingHistory.floorEntry(shiftOrder);
-            if (bindingEntry != null && StrUtil.isNotBlank(bindingEntry.getValue())) {
-                return bindingEntry.getValue();
-            }
+        NavigableMap<Integer, String> bindingHistory = this.productMachineBindingHistoryMap.get(processCode.trim());
+        if (bindingHistory == null || bindingHistory.isEmpty()) {
+            return null;
         }
-        return this.previousDayProductMachineBindingMap.get(normalizedProcessCode);
+        Map.Entry<Integer, String> bindingEntry = shiftOrder == null
+                ? bindingHistory.lastEntry()
+                : bindingHistory.floorEntry(shiftOrder);
+        return bindingEntry == null || StrUtil.isBlank(bindingEntry.getValue()) ? null : bindingEntry.getValue();
     }
 
     /**
      * 记录产品一次成功排产后的机台绑定。
+     *
+     * <p>同一班次禁止将同一物料绑定到两台不同机台；两阶段模式下跨班变更机台必须先登记停机换机凭证。</p>
      *
      * @param processCode 产品或工序代码
      * @param shiftOrder  实际成功排产班次
@@ -536,17 +579,128 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
         if (StrUtil.isBlank(processCode) || StrUtil.isBlank(machineCode)) {
             return;
         }
+        String normalizedProcessCode = processCode.trim();
+        String normalizedMachineCode = machineCode.trim();
         int bindingShiftOrder = shiftOrder == null ? Integer.MAX_VALUE : shiftOrder;
-        if (this.twoPhaseEnabled) {
-            NavigableMap<Integer, String> dailyHistory = this.productMachineBindingHistoryMap.get(processCode.trim());
-            if (dailyHistory != null && dailyHistory.values().stream()
-                    .anyMatch(boundMachine -> !Objects.equals(boundMachine, machineCode.trim()))) {
-                throw new IllegalStateException("Two-phase daily material binding cannot move to another machine");
+        NavigableMap<Integer, String> dailyHistory = this.productMachineBindingHistoryMap.get(normalizedProcessCode);
+        if (dailyHistory != null) {
+            String sameShiftMachine = dailyHistory.get(bindingShiftOrder);
+            if (StrUtil.isNotBlank(sameShiftMachine) && !Objects.equals(sameShiftMachine, normalizedMachineCode)) {
+                throw new IllegalStateException("Same-shift material binding cannot move to another machine");
+            }
+            if (this.twoPhaseEnabled && shiftOrder != null) {
+                Map.Entry<Integer, String> previousEntry = dailyHistory.lowerEntry(bindingShiftOrder);
+                if (previousEntry != null && StrUtil.isNotBlank(previousEntry.getValue())
+                        && !Objects.equals(previousEntry.getValue(), normalizedMachineCode)
+                        && !this.hasShutdownMachineHandover(normalizedProcessCode, bindingShiftOrder,
+                        previousEntry.getValue(), normalizedMachineCode)) {
+                    throw new IllegalStateException(
+                            "Two-phase daily material binding cannot move to another machine without shutdown handover");
+                }
             }
         }
         this.productMachineBindingHistoryMap
-                .computeIfAbsent(processCode.trim(), key -> new TreeMap<>())
-                .put(bindingShiftOrder, machineCode.trim());
+                .computeIfAbsent(normalizedProcessCode, key -> new TreeMap<>())
+                .put(bindingShiftOrder, normalizedMachineCode);
+    }
+
+    /**
+     * 登记同日单机停机换机凭证，并将目标班次绑定更新为新承接机台。
+     *
+     * @param processCode     产品或工序编码
+     * @param shiftOrder      发生停机换机的目标班次序号
+     * @param fromMachineCode 原绑定停机机台编码
+     * @param toMachineCode   新承接机台编码
+     * @param reasonCode      停机换机原因码
+     * @return 已登记的停机换机凭证
+     */
+    public ScheduleShutdownHandoverRecord recordShutdownMachineHandover(String processCode,
+                                                                        Integer shiftOrder,
+                                                                        String fromMachineCode,
+                                                                        String toMachineCode,
+                                                                        String reasonCode) {
+        if (shiftOrder == null) {
+            throw new IllegalArgumentException("停机换机的班次序号不能为空");
+        }
+        ScheduleShutdownHandoverRecord record = ScheduleShutdownHandoverRecord.of(
+                processCode, shiftOrder, fromMachineCode, toMachineCode, reasonCode);
+        NavigableMap<Integer, String> dailyHistory = this.productMachineBindingHistoryMap.get(record.getProcessCode());
+        if (dailyHistory != null) {
+            String sameShiftMachine = dailyHistory.get(record.getShiftOrder());
+            if (StrUtil.isNotBlank(sameShiftMachine) && !Objects.equals(sameShiftMachine, record.getToMachineCode())) {
+                throw new IllegalStateException("Same-shift material binding cannot move to another machine");
+            }
+        }
+        this.shutdownMachineHandoverMap
+                .computeIfAbsent(record.getProcessCode(), key -> new TreeMap<>())
+                .put(record.getShiftOrder(), record);
+        this.productMachineBindingHistoryMap
+                .computeIfAbsent(record.getProcessCode(), key -> new TreeMap<>())
+                .put(record.getShiftOrder(), record.getToMachineCode());
+        return record;
+    }
+
+    /**
+     * 查询指定物料在指定班次的停机换机凭证。
+     *
+     * @param processCode 产品或工序编码
+     * @param shiftOrder  班次序号
+     * @return 停机换机凭证；不存在时返回 {@code null}
+     */
+    public ScheduleShutdownHandoverRecord getShutdownMachineHandover(String processCode, Integer shiftOrder) {
+        if (StrUtil.isBlank(processCode) || shiftOrder == null) {
+            return null;
+        }
+        NavigableMap<Integer, ScheduleShutdownHandoverRecord> handoverMap =
+                this.shutdownMachineHandoverMap.get(processCode.trim());
+        return handoverMap == null ? null : handoverMap.get(shiftOrder);
+    }
+
+    /**
+     * 判断目标班次任务链中是否已存在同一物料的其他正计划量节点（用于同班禁拆单判定）。
+     *
+     * @param processCode        产品或工序编码
+     * @param shiftOrder         班次序号
+     * @param excludeBusinessKey 需要排除的当前任务业务键，可为空
+     * @return 存在其他正计划量节点时返回 {@code true}
+     */
+    public boolean hasOtherPositiveMaterialAssignmentInShift(String processCode,
+                                                             int shiftOrder,
+                                                             String excludeBusinessKey) {
+        if (StrUtil.isBlank(processCode) || this.taskChainGroup == null) {
+            return false;
+        }
+        String normalizedCode = processCode.trim();
+        return this.taskChainGroup.values().stream()
+                .filter(Objects::nonNull)
+                .flatMap(chain -> chain.toList().stream())
+                .filter(Objects::nonNull)
+                .filter(node -> Objects.equals(shiftOrder, node.getShiftOrder()))
+                .filter(node -> !Objects.equals(excludeBusinessKey, node.getTaskId()))
+                .filter(node -> node.getTask() != null
+                        && Objects.equals(normalizedCode, StrUtil.trim(node.getTask().getProcessCode())))
+                .anyMatch(node -> node.getPlanQty() != null && node.getPlanQty().signum() > 0);
+    }
+
+    /**
+     * 判断是否存在与原机台、新机台完全匹配的停机换机凭证。
+     *
+     * @param processCode     产品或工序编码
+     * @param shiftOrder      班次序号
+     * @param fromMachineCode 原绑定机台编码
+     * @param toMachineCode   新承接机台编码
+     * @return 存在匹配凭证返回 {@code true}
+     */
+    public boolean hasShutdownMachineHandover(String processCode,
+                                              Integer shiftOrder,
+                                              String fromMachineCode,
+                                              String toMachineCode) {
+        ScheduleShutdownHandoverRecord record = this.getShutdownMachineHandover(processCode, shiftOrder);
+        if (record == null || StrUtil.isBlank(fromMachineCode) || StrUtil.isBlank(toMachineCode)) {
+            return false;
+        }
+        return Objects.equals(record.getFromMachineCode(), fromMachineCode.trim())
+                && Objects.equals(record.getToMachineCode(), toMachineCode.trim());
     }
 
     /**
@@ -1246,6 +1400,25 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
                 return;
             }
             this.productMachineBindingHistoryMap.put(processCode.trim(), new TreeMap<>(bindingHistory));
+        });
+    }
+
+    /**
+     * 设置同日单机停机换机凭证映射。
+     *
+     * @param shutdownMachineHandoverMap 产品编码到班次换机凭证映射
+     */
+    public void setShutdownMachineHandoverMap(
+            Map<String, NavigableMap<Integer, ScheduleShutdownHandoverRecord>> shutdownMachineHandoverMap) {
+        this.shutdownMachineHandoverMap = new LinkedHashMap<>();
+        if (shutdownMachineHandoverMap == null) {
+            return;
+        }
+        shutdownMachineHandoverMap.forEach((processCode, handoverMap) -> {
+            if (StrUtil.isBlank(processCode) || handoverMap == null) {
+                return;
+            }
+            this.shutdownMachineHandoverMap.put(processCode.trim(), new TreeMap<>(handoverMap));
         });
     }
 

@@ -27,6 +27,10 @@ public final class RepairPlanRuntimeState {
      */
     private final Map<Long, MdmDevicePlanShut> sourcePlanMap = new LinkedHashMap<>();
     /**
+     * 精度日期互斥专用维修来源，可包含跨入窗口的历史来源，不扩充原维修执行及回填来源。
+     */
+    private final Map<Long, MdmDevicePlanShut> precisionRepairSources = new LinkedHashMap<>();
+    /**
      * 正式扣账前已经通过08:00判断的来源证明，只保存不可变身份及毫秒值。
      * 结果变化后必须重新核验，不能在维修影响排量后临时推导新的取消决定。
      */
@@ -55,6 +59,15 @@ public final class RepairPlanRuntimeState {
      * 当前归一化输入指纹，包含预热参数、排程日期及班次边界。
      */
     private String capacityInputKey;
+    /**
+     * 全厂计划性维修覆盖日期与来源主键索引，不随维修执行视图取消。
+     */
+    private final Map<String, List<Long>> precisionBlockedDates = new LinkedHashMap<>();
+    /**
+     * 本轮精度维修阻断诊断去重键及首次阻断日，不参与排程资格判断。
+     */
+    private final Map<Long, Date> precisionDeferredDates = new LinkedHashMap<>();
+
     /**
      * 当前批次约束版本，来源、列表或容量输入变化时递增。
      */
@@ -133,11 +146,15 @@ public final class RepairPlanRuntimeState {
     public RepairPlanRuntimeState copy() {
         RepairPlanRuntimeState target = new RepairPlanRuntimeState();
         sourcePlanMap.forEach((planId, source) -> target.sourcePlanMap.put(planId, copySource(source)));
+        precisionRepairSources.forEach((planId, source) -> target.precisionRepairSources.put(planId, copySource(source)));
         faultWindowMap.forEach((planId, fault) -> target.faultWindowMap.put(planId, copyFault(fault)));
         transferEventMap.forEach((machineCode, event) -> target.transferEventMap.put(machineCode, copyEvent(event)));
         // 证明元素仅含不可变值，复制列表容器避免隔离上下文共享集合。
         admissionProofMap.forEach((planId, proof) -> target.admissionProofMap.put(planId,
                 java.util.Collections.unmodifiableList(new ArrayList<>(proof))));
+        precisionBlockedDates.forEach((date, ids) -> target.precisionBlockedDates.put(date,
+                new ArrayList<>(ids)));
+        precisionDeferredDates.forEach((planId, date) -> target.precisionDeferredDates.put(planId, copyDate(date)));
         target.constraintVersion = constraintVersion;
         target.scopedStopPlans = scopedStopPlans == null ? null : scopedStopPlans.stream()
                 .map(RepairPlanRuntimeState::copySource).collect(java.util.stream.Collectors.toList());

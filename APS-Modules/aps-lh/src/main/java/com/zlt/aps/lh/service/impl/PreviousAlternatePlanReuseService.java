@@ -1,5 +1,9 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionPolicy;
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionDecision;
+import com.zlt.aps.lh.engine.strategy.support.SprayMouldCrossMachineTransfer;
+
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateAdditionalMachinePolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationState;
@@ -52,6 +56,9 @@ import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateActionPlan;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateExecutionPlan;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchSchedulingPolicy;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchFirstShiftDecision;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchFirstShiftPolicy;
+import com.zlt.aps.lh.api.enums.TrialStatusEnum;
 import com.zlt.aps.lh.engine.strategy.support.EmbryoSupplyNewMachineLimitPolicy;
 import com.zlt.aps.cx.entity.config.CxEmbryoLhTime;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateAdditionalMachineDemand;
@@ -89,6 +96,13 @@ import java.util.stream.Collectors;
 @Slf4j
 @Service
 public class PreviousAlternatePlanReuseService {
+
+    /**
+     * 复用结构步骤的单机完整提案，以实际首班生产占用比较历史交替。
+     */
+    @Lazy
+    @Resource
+    private StructureSwitchSchedulingService structureSwitchSchedulingService;
 
     /**
      * 最终零产量前料的较早早班完整承接及原子恢复。
@@ -289,8 +303,21 @@ public class PreviousAlternatePlanReuseService {
                 resources.refreshAvailability(context);
                 Set<String> freeMoulds = new LinkedHashSet<>(resources.resolveFreeValidMouldCodes(
                         plan.getAfterMaterialCode(), Collections.emptySet(), resourceTime));
-                MouldResourceAllocationResult allocation = resources.tryAllocate(
-                        plan.getAfterMaterialCode(), plan.getLhMachineCode(), resourceTime);
+                SkuScheduleDTO reservedSku = context.getAllSkuScheduleDtoMap().get(
+                        MonthPlanDateResolver.buildMaterialStatusKey(plan.getAfterMaterialCode(), plan.getProductStatus()));
+                if (reservedSku == null) {
+                    // 尚未建立规范SKU来源时仍可读取前日指定，但不得用历史动作日期猜测月计划月份。
+                    reservedSku = new SkuScheduleDTO();
+                    reservedSku.setMaterialCode(plan.getAfterMaterialCode());
+                    reservedSku.setProductStatus(plan.getProductStatus());
+                }
+                MouldResourceAllocationResult allocation;
+                try (MouldSelectionPolicy.Scope sourceScope = MouldSelectionPolicy.sourceScope(context, plan)) {
+                    MouldResourceAllocationResult preview = resources.previewPreferredAllocation(reservedSku,
+                            context.getMachineScheduleMap().get(plan.getLhMachineCode()), resourceTime);
+                    allocation = preview.isAllowed() ? resources.tryAllocateExact(plan.getAfterMaterialCode(),
+                            plan.getLhMachineCode(), preview.getAllocatedMouldCodeList(), resourceTime) : preview;
+                }
                 if (!allocation.isAllowed()) {
                     continue;
                 }
@@ -1197,7 +1224,7 @@ public class PreviousAlternatePlanReuseService {
             try {
                 context.setPreviousAlternateGroupPreview(true);
                 for (PreviousAlternatePlanReleaseEvent event : events) {
-                    this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+                    this.reuseWithEarlierFirstShift(context, day, event, completed);
                 }
             } finally {
                 context.setPreviousAlternateGroupPreview(originalPreview);
@@ -1216,7 +1243,7 @@ public class PreviousAlternatePlanReuseService {
         try {
             context.setPreviousAlternateGroupPreview(true);
             for (PreviousAlternatePlanReleaseEvent event : events) {
-                this.tryReuseReleasedMachineAcrossDays(context, day, event, previewCompleted);
+                this.reuseWithEarlierFirstShift(context, day, event, previewCompleted);
             }
             context.getPreviousAlternateResultPlanMap().forEach((result, plan) -> {
                 if (!completed.contains(result.getLhMachineCode())) {
@@ -1240,7 +1267,7 @@ public class PreviousAlternatePlanReuseService {
                 if (chosenExecutions.containsKey(event.getPlan())) {
                     event.setExecutionPlan(chosenExecutions.get(event.getPlan()));
                 }
-                this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+                this.reuseWithEarlierFirstShift(context, day, event, completed);
             }
         } finally {
             context.getPreviousAlternatePlannedMouldMap().clear();
@@ -1251,6 +1278,155 @@ public class PreviousAlternatePlanReuseService {
                 }
             }
         }
+    }
+
+    /**
+     * 在等结果结构的指定交替只占次班时，回到相同资源时点比较首班组合。
+     * 两台必须分别兑现首班和原指定班次，任一失败恢复原方案。
+     *
+     * @param context 当前资源与数量账本
+     * @param day 指定交替的准备日
+     * @param event 原历史交替事件
+     * @param completed 已完成的运行机台
+     */
+    private void reuseWithEarlierFirstShift(LhScheduleContext context, DayScheduleContext day,
+            PreviousAlternatePlanReleaseEvent event, Set<String> completed) {
+        String key = MonthPlanDateResolver.buildMaterialStatusKey(event.getPlan().getAfterMaterialCode(),
+                event.getPlan().getProductStatus());
+        SkuScheduleDTO sku = context.getStructureSwitchCandidateSkuMap().get(key);
+        CxEmbryoLhTime source = context.getStructureSwitchCandidateSourceMap().get(key);
+        StructureSwitchFirstShiftDecision decision = source != null && Objects.equals(1, source.getIsWaitNotify())
+                ? StructureSwitchFirstShiftPolicy.resolve(context, source, sku, event.getMachineCode()) : null;
+        LhShiftConfigVO first = decision == null ? null : decision.getFirstShift();
+        if (first == null || day.getDayShifts().stream().noneMatch(shift -> shift.getShiftIndex().equals(first.getShiftIndex())) || completed.contains(event.getMachineCode())
+                || context.getScheduleResultList().stream().anyMatch(row ->
+                Objects.equals(row.getStructureName(), sku.getStructureName())
+                        && hasShiftQuantity(row, first))) {
+            this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+            return;
+        }
+        LhShiftConfigVO next = StructureSwitchSchedulingPolicy.nextShift(context, first.getShiftStartDateTime());
+        if (next == null) {
+            this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+            return;
+        }
+        List<SkuScheduleDTO> sources = new ArrayList<>(context.getPreviousAlternateNewSpecCandidates());
+        sources.addAll(context.getContinuousSkuList());
+        sources.add(sku);
+        Set<String> originalCompleted = new LinkedHashSet<>(completed);
+        TimedMachineOffPreviewSnapshot before = new TimedMachineOffPreviewSnapshot(context, sources);
+        this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+        if (!completed.contains(event.getMachineCode()) || !this.hasDesignatedQuantity(context, event, next)
+                || this.hasDesignatedQuantity(context, event, first)) {
+            return;
+        }
+        TimedMachineOffPreviewSnapshot baseline = new TimedMachineOffPreviewSnapshot(context, sources);
+        Set<String> baselineCompleted = new LinkedHashSet<>(completed);
+        boolean firstDayPair = day.isFirstScheduleDay() && day.contains(next.getShiftStartDateTime());
+        boolean accepted = false;
+        try {
+            Set<String> attempted = new LinkedHashSet<>();
+            int previousCount;
+            do {
+                previousCount = attempted.size();
+                before.restore(context);
+                completed.clear();
+                completed.addAll(originalCompleted);
+                String earlier = structureSwitchSchedulingService.commitEarlierFirstShift(
+                        context, day, first, sku, event, attempted);
+                if (earlier != null) {
+                    this.tryReuseReleasedMachineAcrossDays(context, day, event, completed);
+                    accepted = completed.contains(event.getMachineCode()) && this.hasDesignatedQuantity(context, event, next)
+                            && (!firstDayPair || (this.hasJointQuantity(context, key, earlier, first)
+                            && this.hasJointQuantity(context, key, earlier, next)));
+                    if (accepted) {
+                        this.traceAlternate(context, "结构首班与指定次班联合承接", String.format(
+                                "批次=%s, 来源=%s, 物料=%s, 首班=%s, 首台=%s, 指定机台=%s, 计划ID=%s",
+                                context.getBatchNo(), source.getId(), key, first.getShiftIndex(), earlier,
+                                event.getMachineCode(), event.getPlan().getId()));
+                    }
+                }
+                if (!accepted) {
+                    log.info("结构切换首班联合试排未兑现, batchNo={}, sku={}, firstShift={}, designated={}, "
+                                    + "attempted={}, reason={}", context.getBatchNo(), key, first.getShiftIndex(),
+                            event.getMachineCode(), attempted, earlier != null ? "复核未同时兑现替代机首、次班及原指定机次班正量"
+                                    : context.getStructureSwitchFailureReasonMap().getOrDefault(key, "无其他可参加首班试排的物理机"));
+                }
+            } while (firstDayPair && !accepted && attempted.size() > previousCount);
+        } finally {
+            if (!accepted) {
+                baseline.restore(context);
+                completed.clear();
+                completed.addAll(baselineCompleted);
+                log.info("结构首班联合承接未兑现，恢复指定方案, 批次={}, 物料={}, 指定机台={}",
+                        context.getBatchNo(), key, event.getMachineCode());
+            }
+        }
+    }
+
+    /**
+     * 核对联合替代机在指定班次实际保留的同物料状态正量。
+     *
+     * @param context 指定机重试后的完整结果
+     * @param skuKey 物料状态业务键
+     * @param machineCode 替代机台
+     * @param shift 待兑现的班次
+     * @return 实际保留正量时为真
+     */
+    private boolean hasJointQuantity(LhScheduleContext context, String skuKey, String machineCode,
+            LhShiftConfigVO shift) {
+        return context.getScheduleResultList().stream().anyMatch(row -> machineCode.equals(row.getLhMachineCode())
+                && skuKey.equals(MonthPlanDateResolver.buildMaterialStatusKey(row.getMaterialCode(), row.getProductStatus()))
+                && hasShiftQuantity(row, shift));
+    }
+
+    /**
+     * 判断原指定来源在目标班是否具有实际计划量。
+     *
+     * @param context 本轮结果与来源
+     * @param event 精确交替事件
+     * @param shift 需要兑现的班次
+     * @return 原机原计划是否已兑现
+     */
+    private boolean hasDesignatedQuantity(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event,
+            LhShiftConfigVO shift) {
+        return context.getScheduleResultList().stream().anyMatch(row ->
+                context.getPreviousAlternateResultPlanMap().get(row) == event.getPlan()
+                        && event.getMachineCode().equals(row.getLhMachineCode()) && hasShiftQuantity(row, shift));
+    }
+
+    /**
+     * 判断班次是否存在含首检在内的正量。
+     *
+     * @param row 实际排程结果
+     * @param shift 待核实班次
+     * @return 班次计划量是否为正
+     */
+    private static boolean hasShiftQuantity(LhScheduleResult row, LhShiftConfigVO shift) {
+        Integer quantity = ShiftFieldUtil.getShiftPlanQty(row, shift.getShiftIndex());
+        return quantity != null && quantity > 0;
+    }
+
+    /**
+     * 为已完成试制前料的同机正规后段恢复精确历史来源。
+     *
+     * @param context 当前前段的结果及共享目标
+     * @param plan 候选历史后段
+     * @return 合法局部释放事件，无衔接关系时为空
+     */
+    PreviousAlternatePlanReleaseEvent completedTrialHandoff(LhScheduleContext context, LhMouldChangePlan plan) {
+        if (!TrialStatusEnum.FORMAL.getCode().equals(plan.getProductStatus())) {
+            return null;
+        }
+        LhScheduleResult previous = context.getScheduleResultList().stream()
+                .filter(row -> plan.getLhMachineCode().equals(row.getLhMachineCode())
+                        && row.getSpecEndTime() != null && ShiftFieldUtil.resolveScheduledQty(row) > 0)
+                .max(Comparator.comparing(LhScheduleResult::getSpecEndTime)).orElse(null);
+        LhMouldChangePlan prior = context.getPreviousAlternateResultPlanMap().get(previous);
+        return prior != null && previous.getMaterialCode().equals(plan.getBeforeMaterialCode())
+                && PreviousAlternatePlanEligibilityService.planOrder().compare(prior, plan) < 0
+                && this.isTrialChainPredecessorCompleted(context, previous)
+                ? this.createFormalChainEvent(context, plan, previous) : null;
     }
 
     /**
@@ -1394,12 +1570,35 @@ public class PreviousAlternatePlanReuseService {
                         LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode()))))
                 .forEach(result -> {
                     context.getPreviousAlternateResultPlanMap().put(result, plan);
+                    this.freezeCommittedMouldAction(context, plan, result);
                     StructureEndingContinuationPolicy.recordHistoricalCommit(context, plan, result);
                     ScheduleResultSceneTypeSupport.assign(result, LhScheduleSceneTypeEnum.PREVIOUS_ALTERNATE);
                     PreviousAlternateStructureLimitExemptionPolicy.logCommittedStatistics(context, plan, result);
                 });
         this.bindPairedBeforeMaterialSources(context, plan, beforeResults);
         this.bindPairedTrialResults(context, plan, beforeResults);
+        this.bindCrossMachineTransferResults(context, plan, beforeResults);
+    }
+
+    /**
+     * 在正量结果已正式关联后冻结真实动作，防止重放沿用时间轴回退前的旧类型。
+     *
+     * @param context 当前上下文
+     * @param plan 实际来源历史计划
+     * @param result 本次新提交结果
+     */
+    private void freezeCommittedMouldAction(LhScheduleContext context, LhMouldChangePlan plan, LhScheduleResult result) {
+        PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
+        if (event == null || event.getPlan() != plan || !StringUtils.equals(event.getMachineCode(), result.getLhMachineCode())
+                || result.getMouldChangeStartTime() == null || ShiftFieldUtil.resolveScheduledQty(result) <= 0) {
+            return;
+        }
+        String actionType = "1".equals(result.getIsTypeBlock())
+                ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
+        PreviousAlternateActionPlan action = PreviousAlternateActionPlan.resolve(context, event)
+                .withActionType(actionType, "本次完整时间轴及实际模具确认动作");
+        event.setExecutionPlan(new PreviousAlternateExecutionPlan(action,
+                new ArrayList<>(LhMouldCodeUtil.splitMouldCode(result.getMouldCode())), result.getMouldChangeStartTime().getTime()));
     }
 
     /**
@@ -1415,7 +1614,8 @@ public class PreviousAlternatePlanReuseService {
      */
     private boolean executeHistoricalCombination(LhScheduleContext context, DayScheduleContext day,
             DailyNewSpecCandidate candidate, MachineScheduleDTO machine, LhMouldChangePlan plan) {
-        try (LhShiftRemarkRuntime.Scope remarkScope = context.getShiftRemarkRuntime().openScope(
+        try (MouldSelectionPolicy.Scope mouldSourceScope = MouldSelectionPolicy.sourceScope(context, plan);
+             LhShiftRemarkRuntime.Scope remarkScope = context.getShiftRemarkRuntime().openScope(
                 candidate.getSku(), machine.getMachineCode());
                 PreviousAlternateStructureLimitExemptionPolicy.Scope scope =
                      PreviousAlternateStructureLimitExemptionPolicy.openScope(
@@ -1425,6 +1625,37 @@ public class PreviousAlternatePlanReuseService {
                     strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy());
             context.getShiftRemarkRuntime().retainHistorical(plan, remarkScope.freeze());
             return success;
+        }
+    }
+
+    /**
+     * 为原模跨机整机承接的配对侧登记本侧历史来源，普通正规整机也必须完整对账。
+     * 只接受本次实际新增的正量和精确原模组，不补造结果或放宽配对排产约束。
+     *
+     * @param context 本次正式提交后的上下文
+     * @param plan 触发整机动作的历史计划
+     * @param beforeResults 提交前已有结果身份
+     */
+    private void bindCrossMachineTransferResults(LhScheduleContext context, LhMouldChangePlan plan,
+            Set<LhScheduleResult> beforeResults) {
+        SprayMouldCrossMachineTransfer transfer = context.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferTargets().get(plan.getLhMachineCode());
+        if (transfer == null || transfer.getTargets().get(plan.getLhMachineCode()) != plan) {
+            return;
+        }
+        for (LhScheduleResult result : context.getScheduleResultList()) {
+            LhMouldChangePlan sidePlan = transfer.getTargets().get(result.getLhMachineCode());
+            if (sidePlan == null || beforeResults.contains(result) || ShiftFieldUtil.resolveScheduledQty(result) <= 0
+                    || !context.matchesPreviousAlternateAfterMaterial(sidePlan, result.getMaterialCode(), result.getProductStatus())
+                    || !transfer.getTargetMoulds().get(result.getLhMachineCode()).equals(
+                    LhMouldCodeUtil.splitMouldCode(result.getMouldCode()))
+                    || context.getPreviousAlternateResultPlanMap().get(result) == sidePlan) {
+                continue;
+            }
+            context.getPreviousAlternateResultPlanMap().put(result, sidePlan);
+            this.freezeCommittedMouldAction(context, sidePlan, result);
+            StructureEndingContinuationPolicy.recordHistoricalCommit(context, sidePlan, result);
+            ScheduleResultSceneTypeSupport.assign(result, LhScheduleSceneTypeEnum.PREVIOUS_ALTERNATE);
         }
     }
 
@@ -1703,6 +1934,14 @@ public class PreviousAlternatePlanReuseService {
                 LhConstraintTimeDecision mouldResourceDecision = this.resolvePreviousAlternateMouldResourceDecision(
                         context, day, source, machine, resourceTime);
                 resourceTime = mouldResourceDecision.getStartTime();
+                List<MouldSelectionDecision> mouldChoices =
+                        MouldSelectionPolicy.candidates(context, source, machine, resourceTime);
+                if (!mouldChoices.isEmpty()) {
+                    MouldSelectionDecision selected = mouldChoices.get(0);
+                    event.setExecutionPlan(new PreviousAlternateExecutionPlan(
+                            PreviousAlternateActionPlan.resolve(context, event).withActionType(
+                                    selected.getActionType(), selected.getReason()), selected.getMouldCodes(), resourceTime.getTime()));
+                }
                 boolean retainingContinuation =
                         this.prepareAdditionalMachineDemand(context, day, event, source, demand);
                 if (retainingContinuation) {
@@ -1754,7 +1993,7 @@ public class PreviousAlternatePlanReuseService {
                         candidateSku.getMaterialCode(), LhScheduleTimeUtil.formatDateTime(event.getOfflineTime()),
                         LhScheduleTimeUtil.formatDateTime(resourceTime));
                 MouldResourceAllocationResult allocation = context.getMouldResourceContext()
-                        .previewAllocate(candidateSku.getMaterialCode(), event.getMachineCode(), resourceTime);
+                        .previewPreferredAllocation(candidateSku, machine, resourceTime);
                 reason = this.resolveRejection(context, candidate, allocation, event.getPlan(),
                         mouldResourceDecision.getDelayEvidence());
                 if (StringUtils.isNotEmpty(reason)) {
@@ -1989,7 +2228,7 @@ public class PreviousAlternatePlanReuseService {
         PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
         boolean historicalAction = context.isPreviousAlternateAction(sku, machine.getMachineCode());
         MouldResourceAllocationResult initialAllocation = historicalAction
-                ? context.getMouldResourceContext().previewHistoricalAllocation(event, initialResourceTime)
+                ? context.getMouldResourceContext().previewPreferredAllocation(sku, machine, initialResourceTime)
                 : context.getMouldResourceContext().previewAllocate(
                         sku.getMaterialCode(), machine.getMachineCode(), initialResourceTime);
         if (initialAllocation.isAllowed()
@@ -2004,7 +2243,7 @@ public class PreviousAlternatePlanReuseService {
                 sku.getMaterialCode(), initialResourceTime, deadline);
         for (Date releaseTime : releaseTimeList) {
             MouldResourceAllocationResult allocation = historicalAction
-                    ? context.getMouldResourceContext().previewHistoricalAllocation(event, releaseTime)
+                    ? context.getMouldResourceContext().previewPreferredAllocation(sku, machine, releaseTime)
                     : context.getMouldResourceContext().previewAllocate(
                             sku.getMaterialCode(), machine.getMachineCode(), releaseTime);
             if (!allocation.isAllowed()) {

@@ -560,7 +560,7 @@ public class LhCleaningPlanFinalizer {
         }
         // 喷砂发生在离机原模具上，原机只执行实际换料，不能再计入机台清洗计划。
         plan.setCleanType("");
-        plan.setMouldCode("");
+        // 离线清洗属于旧模来源；原机01/02仍保留本次换入后的完整实际组。
         String existingRemark = plan.getRemark();
         if (!StringUtils.contains(existingRemark, MOULD_CHANGE_AND_SAND_BLAST_REMARK)) {
             plan.setRemark(StringUtils.isNotEmpty(existingRemark)
@@ -570,10 +570,10 @@ public class LhCleaningPlanFinalizer {
     }
 
     /**
-     * 识别已保存的离机喷砂原机换料展示，供无运行态事件的刷新入口保留原备注及空模具号。
+     * 识别已保存的离机喷砂原机换料展示，供无运行态事件的刷新入口保护来源备注，不依赖模具号空值。
      *
      * @param plan 待刷新计划
-     * @return 实际换料、模具号为空且带组合备注时返回 true
+     * @return 实际换料、无机台清洗类型且带来源组合备注时返回 true
      */
     public static boolean isOnlySandBlastSourcePresentation(LhMouldChangePlan plan) {
         return Objects.nonNull(plan)
@@ -582,7 +582,7 @@ public class LhCleaningPlanFinalizer {
                 && StringUtils.isNotBlank(plan.getBeforeMaterialCode())
                 && StringUtils.isNotBlank(plan.getAfterMaterialCode())
                 && !StringUtils.equals(plan.getBeforeMaterialCode(), plan.getAfterMaterialCode())
-                && StringUtils.isBlank(plan.getMouldCode())
+                && StringUtils.isBlank(plan.getCleanType())
                 && StringUtils.contains(plan.getRemark(), MOULD_CHANGE_AND_SAND_BLAST_REMARK);
     }
 

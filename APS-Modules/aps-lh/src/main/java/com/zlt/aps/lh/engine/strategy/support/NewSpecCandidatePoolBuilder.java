@@ -184,6 +184,16 @@ public class NewSpecCandidatePoolBuilder {
         }
         requiredMachineCount = SkuEndingDeferredExpansionPolicy.resolveTargetMachineCount(
                 context, sku, currentDate, requiredMachineCount);
+        // 未来需求、续作补偿和严格收尾可以提供候选，但提前开新机必须还有当日月计划名额。
+        Integer actualDayCap = EarlyProductionChecker.resolveEarlyContinuationMachineCap(context, sku, currentDate);
+        if (actualDayCap != null && requiredMachineCount > actualDayCap) {
+            log.debug("续作提前增机按实际开产日限台, 工厂={}, 批次={}, 物料={}, 状态={}, 业务日={}, "
+                            + "需求日={}, 原目标={}, 当日目标={}, 当日已落实={}",
+                    context.getFactoryCode(), context.getBatchNo(), sku.getMaterialCode(), sku.getProductStatus(),
+                    currentDate, sku.getFirstAddMachineProductionDate(), requiredMachineCount, actualDayCap,
+                    scheduledMachineCount);
+            requiredMachineCount = actualDayCap;
+        }
         candidate.setTargetMachineCount(requiredMachineCount);
         candidate.setScheduledMachineCount(scheduledMachineCount);
         candidate.reconcileRemainingMachineCount(

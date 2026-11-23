@@ -3,6 +3,7 @@ package com.zlt.aps.lh.context;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
 import com.zlt.aps.lh.api.enums.ScheduleTargetModeEnum;
+import com.zlt.aps.lh.component.LightweightLogisticsMatchService;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
@@ -33,12 +34,19 @@ public class LhScheduleConfig {
     private final Set<String> priorityContinuationMachinePrefixSet;
 
     /**
+     * 本批次已解析的物流配置和结构匹配缓存，供同一排程的选料及预演使用。
+     */
+    private final LightweightLogisticsMatchService lightweightLogistics;
+
+    /**
      * 构造配置快照
      *
      * @param resolvedParamMap 已解析参数
      */
     public LhScheduleConfig(Map<String, String> resolvedParamMap) {
         this.resolvedParamMap = new HashMap<>(resolvedParamMap);
+        this.lightweightLogistics = LightweightLogisticsMatchService.parse(this.resolvedParamMap.getOrDefault(
+                LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG, LhScheduleConstant.LIGHTWEIGHT_LOGISTICS_CONFIG));
         this.firstShiftPlanQtyLimit = this.parseFirstShiftPlanQtyLimit();
         this.dailyStandardCapacityStructureSet = parseDailyStandardCapacityStructureSet(
                 this.resolvedParamMap.get(LhScheduleParamConstant.DAILY_STANDARD_CAPACITY_STRUCTURE_LIST));
@@ -56,6 +64,15 @@ public class LhScheduleConfig {
      */
     public Map<String, String> getResolvedParamMap() {
         return Collections.unmodifiableMap(resolvedParamMap);
+    }
+
+    /**
+     * 取得已按本批配置初始化的轻量化物流匹配服务。
+     *
+     * @return 本批次匹配服务
+     */
+    public LightweightLogisticsMatchService getLightweightLogistics() {
+        return this.lightweightLogistics;
     }
 
     /**
@@ -1017,5 +1034,13 @@ public class LhScheduleConfig {
         int value = this.getParamIntValue(LhScheduleParamConstant.STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT,
                 LhScheduleConstant.STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT);
         return value > 0 ? value : LhScheduleConstant.STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT;
+    }
+    /**
+     * 读取“精度计划与维修计划1天只能1台”参数，默认是，仅显式零关闭。
+     *
+     * @return 是否禁止维修日安排精度
+     */
+    public boolean isPrecisionRepairDailyExclusive() {
+        return !"0".equals(StringUtils.trim(getParamValue(LhScheduleParamConstant.PRECISION_REPAIR_DAILY_EXCLUSIVE, "1")));
     }
 }

@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.ruoyi.common.constant.UserConstants;
+import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
 import com.zlt.aps.lh.api.domain.entity.LhParams;
 import com.zlt.aps.lh.mapper.LhParamsEntityMapper;
 import com.zlt.aps.lh.service.ILhParamsService;
@@ -132,5 +133,28 @@ public class LhParamsServiceImpl extends AbstractDocService<LhParams> implements
         LambdaQueryWrapper<LhParams> wrapper = Wrappers.lambdaQuery();
         wrapper.eq(LhParams::getParamCode, paramCode);
         return lhParamsEntityMapper.selectList(wrapper);
+    }
+
+    /**
+     * 判断指定分厂是否开启"模具交替计划发布允许历史排程日期"开关（SYS0302013）
+     * 开关未配置、分厂编码为空或读取异常时一律视为关闭（默认拦截历史日期发布）
+     *
+     * @param factoryCode 分厂编码
+     * @return true-允许发布历史排程日期（临时放开），false-不允许
+     */
+    @Override
+    public boolean isMouldChangeIssueAllowHistory(String factoryCode) {
+        // 分厂编码为空时不放开，避免误匹配其他分厂的参数配置
+        if (StringUtils.isBlank(factoryCode)) {
+            return false;
+        }
+        try {
+            LhParams param = selectOneByParamCode(LhScheduleParamConstant.MOULD_CHANGE_PLAN_ISSUE_ALLOW_HISTORY, factoryCode);
+            return param != null && PubUtil.isTrue(param.getParamValue());
+        } catch (Exception e) {
+            log.warn("读取模具交替计划历史日期发布开关失败: factoryCode={}, paramCode={}, error={}",
+                    factoryCode, LhScheduleParamConstant.MOULD_CHANGE_PLAN_ISSUE_ALLOW_HISTORY, e.getMessage());
+            return false;
+        }
     }
 }

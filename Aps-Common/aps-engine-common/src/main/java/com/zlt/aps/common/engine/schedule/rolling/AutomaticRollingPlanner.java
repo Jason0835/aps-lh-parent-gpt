@@ -15,6 +15,7 @@ import java.util.stream.Collectors;
 /**
  * 定时自动滚动纯规划器：米数账本、整卷让位、候选沙箱和目标班时间链。
  */
+@Deprecated
 public class AutomaticRollingPlanner {
     private static final Logger LOG = LoggerFactory.getLogger(AutomaticRollingPlanner.class);
     private static final BigDecimal HUNDRED = new BigDecimal("100");

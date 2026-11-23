@@ -155,7 +155,7 @@ public final class StructureSwitchSchedulingPolicy {
      * 判断当前候选是否应跳过普通结构班次机台数门禁。
      *
      * <p>结构切换一旦取得有效来源，即使时间轴已从提前生产推进到正常资源竞争，仍由
-     * S0/S1 专用逐班名额约束接管，不能重新叠加普通结构机台数门禁。结构收尾提前生产
+     * 切换策略按规则班序接管，首两班执行专用名额，后续班校验实际日结构上限。结构收尾提前生产
      * 继续沿用既有专用准入，其他普通新增和普通提前生产保持原门禁不变。</p>
      *
      * @param context 排程上下文
@@ -659,6 +659,23 @@ public final class StructureSwitchSchedulingPolicy {
      */
     public static StructureMachineLimitDecision evaluate(LhScheduleContext context, StructureSwitchPlan plan,
             SkuScheduleDTO sku, String machineCode, Map<Integer, Integer> actualQuantities) {
+        return evaluate(context, plan, sku, machineCode, actualQuantities, true);
+    }
+
+    /**
+     * 核对专用班次及当前动作的后续班次上限。回看历史行时只核对专用名额，
+     * 避免后提交的豁免机台反向否决已成功的普通动作。
+     *
+     * @param context 当前排程上下文
+     * @param plan 冻结提案
+     * @param sku 候选物料身份
+     * @param machineCode 机台编号
+     * @param actualQuantities 当前动作实际占用班量，预演时为空
+     * @param checkDailyLimit 是否复核本次动作的普通日上限
+     * @return 拒绝明细，通过时为空
+     */
+    private static StructureMachineLimitDecision evaluate(LhScheduleContext context, StructureSwitchPlan plan,
+            SkuScheduleDTO sku, String machineCode, Map<Integer, Integer> actualQuantities, boolean checkDailyLimit) {
         if (!isEnabled(context)) {
             return null;
         }
@@ -686,7 +703,9 @@ public final class StructureSwitchSchedulingPolicy {
         boolean hasActualQuantity = Objects.nonNull(actualQuantities)
                 && actualQuantities.values().stream().anyMatch(quantity -> quantity > 0);
         FirstInspectionAllocationPlan inspection = plan.getInspectionPlan();
-        for (LhShiftConfigVO shift : orderedShifts(context)) {
+        List<LhShiftConfigVO> shifts = orderedShifts(context);
+        LhShiftConfigVO formalShift = LhScheduleTimeUtil.resolveShiftByTime(shifts, plan.getProductionStart());
+        for (LhShiftConfigVO shift : shifts) {
             boolean occupies = Objects.nonNull(actualQuantities)
                     ? actualQuantities.getOrDefault(shift.getShiftIndex(), 0) > 0
                     || (hasActualQuantity && Objects.nonNull(inspection) && inspection.isSingleShiftQuantity()
@@ -704,8 +723,34 @@ public final class StructureSwitchSchedulingPolicy {
                 offset = FIRST_SHIFT_LIMIT;
             }
             int limit = shiftLimit(context, plan.getSource().getIsWaitNotify(), offset);
-            if (!occupies || limit == Integer.MAX_VALUE) {
+            if (!occupies) {
                 continue;
+            }
+            boolean ordinaryLimit = limit == Integer.MAX_VALUE;
+            if (ordinaryLimit) {
+                // 预演只核对首检和开产实际占用，续排和提交以本次正量补核后续班。
+                if (!checkDailyLimit || context.isIsolatedNextShiftPlan() || sku == null
+                        || (actualQuantities == null && !Objects.equals(shift, formalShift)
+                        && (inspection == null || !inspection.hasActualOccupation(shift.getShiftIndex())))
+                        || PreviousAlternateStructureLimitExemptionPolicy.resolvePlan(context, sku, machineCode) != null
+                        || PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)) {
+                    continue;
+                }
+                LocalDate date = shift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+                limit = context.getStructurePlanMachineCount(date, structure);
+                if (limit <= 0) {
+                    EarlyProductionRuntimePlan runtime = context.getEarlyProductionRuntimePlan(sku);
+                    LocalDate sourceDate = runtime != null ? runtime.getFuturePlanDate()
+                            : EarlyProductionChecker.resolveFirstFuturePlanDate(context, sku, date);
+                    limit = EarlyProductionChecker.resolveEffectiveStructurePlanMachineCount(context, sku, date, sourceDate);
+                    if (limit <= 0) {
+                        return new StructureMachineLimitDecision(true, false, DailySchedulePhase.NORMAL_RESOURCE_COMPETITION,
+                                date, shift.getShiftIndex(), shift.getShiftStartDateTime(), shift.getShiftEndDateTime(),
+                                machineCode, physical, sku.getMaterialCode(), structure, sourceDate,
+                                java.util.Collections.emptySet(), java.util.Collections.emptySet(), 0, limit,
+                                "结构切换后续班无有效结构计划机台数", StructureLimitRejectionCode.NO_STRUCTURE_PLAN);
+                    }
+                }
             }
             Set<String> machines = resolveOccupiedPhysicalMachines(context, structure, shift);
             int scheduledCount = machines.size();
@@ -734,8 +779,9 @@ public final class StructureSwitchSchedulingPolicy {
                     }
                     Date rejectedStart = later(occupationStart, shift.getShiftStartDateTime());
                     context.getShiftRemarkRuntime().record(
-                            LhShiftDelayReason.forStructureSwitch(plan.getSource().getIsWaitNotify()),
-                            "STRUCTURE_SWITCH_MACHINE_QUOTA", machineCode, sku, rejectedStart,
+                            ordinaryLimit ? LhShiftDelayReason.STRUCTURE_MACHINE_QUOTA
+                                    : LhShiftDelayReason.forStructureSwitch(plan.getSource().getIsWaitNotify()),
+                            ordinaryLimit ? "NORMAL_STRUCTURE_MACHINE_QUOTA" : "STRUCTURE_SWITCH_MACHINE_QUOTA", machineCode, sku, rejectedStart,
                             shift.getShiftEndDateTime(), "count=" + machines.size() + ",limit=" + limit);
                 }
                 String reason = new StringBuilder(SHIFT_LIMIT_REJECTION_PREFIX).append("，结构=").append(structure)
@@ -808,9 +854,11 @@ public final class StructureSwitchSchedulingPolicy {
      * @return 是否有首检或批量计划
      */
     private static boolean occupies(StructureSwitchPlan plan, LhShiftConfigVO shift) {
-        if (Objects.nonNull(plan.getInspectionPlan()) && plan.getInspectionPlan().getShiftAllocations().stream()
-                .anyMatch(item -> item.getQuantity() > 0
-                        && Objects.equals(item.getShift().getShiftIndex(), shift.getShiftIndex()))) {
+        FirstInspectionAllocationPlan inspection = plan.getInspectionPlan();
+        if (inspection != null && ((inspection.isSingleShiftQuantity() && inspection.getInspectionQty() > 0
+                && inspection.hasActualOccupation(shift.getShiftIndex()))
+                || inspection.getShiftAllocations().stream().anyMatch(item -> item.getQuantity() > 0
+                && Objects.equals(item.getShift().getShiftIndex(), shift.getShiftIndex())))) {
             return true;
         }
         return Objects.nonNull(plan.getProductionStart())
@@ -1254,17 +1302,21 @@ public final class StructureSwitchSchedulingPolicy {
             }
             boolean firstStructureResult = validatedStructures.add(plan.getSource().getNextStructureName());
             // 每行独立核对规则首班下限，不能因同结构已校验过另一行而漏掉回裁后的提前量。
-            SkuScheduleDTO resultSku = new SkuScheduleDTO();
-            resultSku.setMaterialCode(result.getMaterialCode());
-            resultSku.setProductStatus(result.getProductStatus());
-            resultSku.setEmbryoCode(result.getEmbryoCode());
-            resultSku.setStructureName(result.getStructureName());
-            // 同结构首行可能豁免，新增非豁免行仍须按自己的身份复核数量，不能借用首行结论。
-            String failure = Objects.nonNull(plan.getFirstShiftDecision()) || firstStructureResult
-                    || (newResult && !context.getCxEmbryoEndingShiftIndex().isEmpty())
-                    ? validate(context, plan, resultSku, result.getLhMachineCode(), quantities) : null;
-            if (StringUtils.isNotEmpty(failure)) {
-                return failure;
+            SkuScheduleDTO resultSku = context.getScheduleResultSourceSkuMap().get(result);
+            if (resultSku == null) {
+                resultSku = new SkuScheduleDTO();
+                resultSku.setMaterialCode(result.getMaterialCode());
+                resultSku.setProductStatus(result.getProductStatus());
+                resultSku.setEmbryoCode(result.getEmbryoCode());
+                resultSku.setStructureName(result.getStructureName());
+                resultSku.setConstructionStage(result.getConstructionStage());
+            }
+            if (plan.getFirstShiftDecision() != null || firstStructureResult || newResult) {
+                StructureMachineLimitDecision denied = evaluate(context, plan, resultSku, result.getLhMachineCode(),
+                        quantities, newResult && !context.getPreviousAlternateResultPlanMap().containsKey(result));
+                if (denied != null) {
+                    return denied.getReason();
+                }
             }
             if (!newResult) {
                 continue;

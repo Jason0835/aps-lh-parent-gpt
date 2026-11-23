@@ -12,6 +12,14 @@ public class TimedMachineOffRequest {
     private SkuScheduleDTO sourceSku;
     /** 原选机规则确定的最早下机业务日。 */
     private LocalDate startDate;
+    /**
+     * 已分配日末降模前缀与保留机预算，正式节点确定后仅以剩余预算补空班。
+     */
+    private boolean reductionProductionAllocated;
+    /**
+     * 最后一台已经清完组内余量，按实际完工时刻办理释放。
+     */
+    private boolean releasedOnCompletion;
     /** 清零前构造的真实物理机台产能画像，双模单控包含两侧。 */
     private ContinuationEndingMachineProfile profile;
 }

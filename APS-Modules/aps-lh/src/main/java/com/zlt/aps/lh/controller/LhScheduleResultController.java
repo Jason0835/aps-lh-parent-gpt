@@ -1281,10 +1281,10 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setCompanyCode(source.getFactoryCode());
         target.setFactoryCode(source.getFactoryCode());
 
-        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾）
+        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾 2-量试 3-试制），下发前转换为MES计划类型（0-正常 1-首检 2-试验 3-收尾 4-量试）
         // 窗口首日无夜班，中间表1班(夜)不赋值
-        target.setClass2PlanType(source.getClass1IsEnd());
-        target.setClass3PlanType(source.getClass2IsEnd());
+        target.setClass2PlanType(convertPlanTypeToMes(source.getClass1IsEnd()));
+        target.setClass3PlanType(convertPlanTypeToMes(source.getClass2IsEnd()));
 
         return target;
     }
@@ -1353,11 +1353,11 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setCompanyCode(source.getFactoryCode());
         target.setFactoryCode(source.getFactoryCode());
 
-        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾）
+        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾 2-量试 3-试制），下发前转换为MES计划类型（0-正常 1-首检 2-试验 3-收尾 4-量试）
         // 中间表1班(夜)=APS 3班, 2班(早)=APS 4班, 3班(中)=APS 5班
-        target.setClass1PlanType(source.getClass3IsEnd());
-        target.setClass2PlanType(source.getClass4IsEnd());
-        target.setClass3PlanType(source.getClass5IsEnd());
+        target.setClass1PlanType(convertPlanTypeToMes(source.getClass3IsEnd()));
+        target.setClass2PlanType(convertPlanTypeToMes(source.getClass4IsEnd()));
+        target.setClass3PlanType(convertPlanTypeToMes(source.getClass5IsEnd()));
 
         return target;
     }
@@ -1426,13 +1426,44 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setCompanyCode(FactoryConstant.DEFAULT_COMPANY_CODE);
         target.setFactoryCode(source.getFactoryCode());
 
-        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾）
+        // 计划类型：各班次取对应APS班次的IS_END值（0-正常 1-收尾 2-量试 3-试制），下发前转换为MES计划类型（0-正常 1-首检 2-试验 3-收尾 4-量试）
         // 中间表1班(夜)=APS 6班, 2班(早)=APS 7班, 3班(中)=APS 8班
-        target.setClass1PlanType(source.getClass6IsEnd());
-        target.setClass2PlanType(source.getClass7IsEnd());
-        target.setClass3PlanType(source.getClass8IsEnd());
+        target.setClass1PlanType(convertPlanTypeToMes(source.getClass6IsEnd()));
+        target.setClass2PlanType(convertPlanTypeToMes(source.getClass7IsEnd()));
+        target.setClass3PlanType(convertPlanTypeToMes(source.getClass8IsEnd()));
 
         return target;
+    }
+
+    /**
+     * 将APS班次计划类型（IS_END值域：0-正常 1-收尾 2-量试 3-试制）转换为MES计划类型（值域：0-正常 1-首检 2-试验 3-收尾 4-量试）
+     * 转换规则：APS 0(正常)→MES 0(正常)、APS 1(收尾)→MES 3(收尾)、APS 2(量试)→MES 4(量试)、APS 3(试制)→MES 2(试验)
+     * MES的首检(1)APS暂无对应来源，不下发；空值或未知值返回null
+     *
+     * @param apsIsEnd APS班次IS_END值（0-正常 1-收尾 2-量试 3-试制）
+     * @return MES计划类型值（0-正常 1-首检 2-试验 3-收尾 4-量试），无对应转换时返回null
+     */
+    private String convertPlanTypeToMes(String apsIsEnd) {
+        if (StringUtils.isBlank(apsIsEnd)) {
+            return null;
+        }
+        switch (apsIsEnd) {
+            case "0":
+                // APS正常 → MES正常
+                return "0";
+            case "1":
+                // APS收尾 → MES收尾
+                return "3";
+            case "2":
+                // APS量试 → MES量试
+                return "4";
+            case "3":
+                // APS试制 → MES试验
+                return "2";
+            default:
+                // 未知值不下发，避免MES侧按错误计划类型消费
+                return null;
+        }
     }
 
     /**

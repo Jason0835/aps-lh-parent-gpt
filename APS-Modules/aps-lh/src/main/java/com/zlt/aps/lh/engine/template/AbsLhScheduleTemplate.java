@@ -82,19 +82,7 @@ public abstract class AbsLhScheduleTemplate {
             // S4.4 续作规格排产：优先消费 MES 在机状态，必要时产生换活字块衔接结果。
             context.setCurrentStep(ScheduleStepEnum.S4_4_CONTINUOUS_PRODUCTION.getCode());
             log.info(">>> 步骤 S4.4: {}", ScheduleStepEnum.S4_4_CONTINUOUS_PRODUCTION.getDescription());
-            doContinuousProduction(context);
-            logStepSnapshot(context, ScheduleStepEnum.S4_4_CONTINUOUS_PRODUCTION);
-            if (context.isInterrupted()) {
-                return buildInterruptResponse(context);
-            }
-
-            // 无有效候选时由实现直接跳过，不执行资源初始化或排产动作。
-            doStructureSwitchProduction(context);
-            if (context.isInterrupted()) {
-                return buildInterruptResponse(context);
-            }
-
-            doStructureEndingContinuation(context);
+            this.doContinuationStages(context);
             if (context.isInterrupted()) {
                 return buildInterruptResponse(context);
             }
@@ -137,6 +125,13 @@ public abstract class AbsLhScheduleTemplate {
             log.info(">>> 步骤 S4.5.1: {}", ScheduleStepEnum.S4_5_1_SPECIAL_MATERIAL_SUBSTITUTION.getDescription());
             doSpecialMaterialSubstitution(context);
             logStepSnapshot(context, ScheduleStepEnum.S4_5_1_SPECIAL_MATERIAL_SUBSTITUTION);
+            if (context.isInterrupted()) {
+                return buildInterruptResponse(context);
+            }
+
+            context.setCurrentStep(ScheduleStepEnum.S4_5_5_SHORTAGE_ENDING_EXPANSION.getCode());
+            this.doShortageEndingExpansion(context);
+            logStepSnapshot(context, ScheduleStepEnum.S4_5_5_SHORTAGE_ENDING_EXPANSION);
             if (context.isInterrupted()) {
                 return buildInterruptResponse(context);
             }
@@ -199,6 +194,22 @@ public abstract class AbsLhScheduleTemplate {
     /** S4.3 排程调整与SKU归集 */
     protected abstract void doAdjustAndGather(LhScheduleContext context);
 
+    /**
+     * 按正式顺序执行续作、换活字块、结构切换和结构收尾增机。
+     *
+     * @param context 本批共享排程上下文
+     */
+    protected void doContinuationStages(LhScheduleContext context) {
+        this.doContinuousProduction(context);
+        this.logStepSnapshot(context, ScheduleStepEnum.S4_4_CONTINUOUS_PRODUCTION);
+        if (!context.isInterrupted()) {
+            this.doStructureSwitchProduction(context);
+        }
+        if (!context.isInterrupted()) {
+            this.doStructureEndingContinuation(context);
+        }
+    }
+
     /** S4.4 续作规格排产 */
     protected abstract void doContinuousProduction(LhScheduleContext context);
 
@@ -237,6 +248,15 @@ public abstract class AbsLhScheduleTemplate {
 
     /** S4.5.1 特殊材料硫化机置换 */
     protected abstract void doSpecialMaterialSubstitution(LhScheduleContext context);
+
+    /**
+     * 在置换后消耗余量收尾需求。
+     *
+     * @param context 已完成全部置换的排程上下文
+     */
+    protected void doShortageEndingExpansion(LhScheduleContext context) {
+        // 正式模板绑定处理器，其他模板沿用原有步骤。
+    }
 
     /** S4.5.3 试制/量试虚拟机台排产 */
     protected abstract void doTrialVirtualMachineProduction(LhScheduleContext context);

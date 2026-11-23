@@ -38,6 +38,7 @@ import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.MachineStatusUtil;
 import com.zlt.aps.lh.util.PriorityTraceLogHelper;
+import com.zlt.aps.lh.util.ShiftFieldUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
@@ -301,6 +302,126 @@ public class StructureSwitchSchedulingService {
     }
 
     /**
+     * 在历史交替提交前，用当前资源对同物料可进入规则首班的其他机台生成完整提案。
+     * 候选按首检或生产最早占用时刻比较，同刻沿用历史及机台关系优先级。
+     *
+     * @param context 本批资源及数量账本
+     * @param day 原交替准备日
+     * @param first 规则首班
+     * @param sku 指定后物料
+     * @param designated 待保留的原指定事件
+     * @param attempted 已试过的替代物理机，失败回滚后继续检查其余机台
+     * @return 首班已产生正量的机台，无可行方案时为空
+     */
+    String commitEarlierFirstShift(LhScheduleContext context, DayScheduleContext day, LhShiftConfigVO first,
+            SkuScheduleDTO sku, PreviousAlternatePlanReleaseEvent designated, Set<String> attempted) {
+        String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(designated.getMachineCode());
+        List<LhMouldChangePlan> history = new ArrayList<>();
+        Map<String, PreviousAlternatePlanReleaseEvent> localEvents = new LinkedHashMap<>();
+        for (LhMouldChangePlan plan : context.getEligiblePreviousAlternatePlans()) {
+            if (!Objects.equals(plan.getAfterMaterialCode(), sku.getMaterialCode())
+                    || !Objects.equals(plan.getProductStatus(), sku.getProductStatus())
+                    || !Objects.equals(plan.getPlanDate(), first.getWorkDate())
+                    || !Objects.equals(plan.getClassIndex(), first.getShiftType())
+                    || context.getPreviousAlternateResultPlanMap().containsValue(plan)) {
+                continue;
+            }
+            PreviousAlternatePlanReleaseEvent chain = historicalReuseService.completedTrialHandoff(context, plan);
+            if (chain != null) {
+                localEvents.put(plan.getLhMachineCode(), chain);
+                history.add(plan);
+            }
+        }
+        Set<String> protectedMachines = context.getEligiblePreviousAlternatePlans().stream()
+                .map(plan -> LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getLhMachineCode()))
+                .collect(Collectors.toSet());
+        List<String> machines = context.getMachineScheduleMap().keySet().stream()
+                .filter(code -> !physical.equals(LhSingleControlMachineUtil.resolvePhysicalMachineCode(code))
+                        && !attempted.contains(LhSingleControlMachineUtil.resolvePhysicalMachineCode(code)))
+                .filter(code -> localEvents.containsKey(code)
+                        || !protectedMachines.contains(LhSingleControlMachineUtil.resolvePhysicalMachineCode(code)))
+                .filter(code -> this.hasRemainingCapacity(context, context.getMachineScheduleMap().get(code), first))
+                .collect(Collectors.toList());
+        if (machines.isEmpty()) {
+            return null;
+        }
+        boolean scope = context.isStructureSwitchScheduling();
+        boolean previousScope = context.isPreviousAlternateScheduling();
+        DailySchedulePhase phase = day.getCurrentPhase();
+        Map<String, PreviousAlternatePlanReleaseEvent> priorEvents = context.getPreviousAlternateReleaseEventMap();
+        Map<String, PreviousAlternatePlanReleaseEvent> active = new LinkedHashMap<>(priorEvents);
+        active.putAll(localEvents);
+        Date originalFirstShiftStart = context.getJointFirstShiftStart();
+        LhShiftConfigVO next = StructureSwitchSchedulingPolicy.nextShift(context, first.getShiftStartDateTime());
+        boolean firstDayPair = day.isFirstScheduleDay() && next != null && day.contains(next.getShiftStartDateTime());
+        try {
+            context.setStructureSwitchScheduling(true);
+            context.setPreviousAlternateScheduling(false);
+            context.setPreviousAlternateReleaseEventMap(active);
+            context.setJointFirstShiftStart(firstDayPair ? day.getDayStartTime() : null);
+            DailyNewSpecCandidate ordinary = materialEligibilityService.resolveCandidate(context, sku, day.getScheduleDate());
+            candidatePoolBuilder.refreshRemainingMachineCount(context, day.getScheduleDate(), ordinary);
+            NewSpecProposalRoundCache cache = new NewSpecProposalRoundCache(1);
+            Selection best = null;
+            Set<String> failed = new LinkedHashSet<>();
+            for (int rank = StructureSwitchPriorityPolicy.HISTORICAL; rank <= StructureSwitchPriorityPolicy.ORDINARY; rank++) {
+                if (day.isFirstScheduleDay() && !firstDayPair && rank != StructureSwitchPriorityPolicy.HISTORICAL) {
+                    break;
+                }
+                List<String> eligible = rank == StructureSwitchPriorityPolicy.HISTORICAL ? machines
+                        : machines.stream().filter(code -> !localEvents.containsKey(code)).collect(Collectors.toList());
+                Selection candidate = this.selectMachine(context, day, first, sku, eligible, history, ordinary,
+                        rank, failed, cache);
+                if (candidate != null && (best == null || candidate.assignment.getAvailabilityPlan()
+                        .getProductionOccupationStartTime().before(best.assignment.getAvailabilityPlan()
+                                .getProductionOccupationStartTime()))) {
+                    best = candidate;
+                }
+            }
+            if (best == null) {
+                this.recordFailure(context, sku, context.getStructureSwitchFailureReasonMap().getOrDefault(
+                        StructureSwitchCandidateScope.skuKey(sku), "同料候选无法在供胚首班形成合法提案"));
+                return null;
+            }
+            Selection selected = best;
+            attempted.add(LhSingleControlMachineUtil.resolvePhysicalMachineCode(selected.machineCode));
+            day.setCurrentPhase(selected.assignment.getCandidate().hasReason(DailyCandidateReason.EARLY_PRODUCTION)
+                    ? DailySchedulePhase.EARLY_PRODUCTION : DailySchedulePhase.NORMAL_RESOURCE_COMPETITION);
+            Set<LhScheduleResult> before = Collections.newSetFromMap(new IdentityHashMap<>());
+            before.addAll(context.getScheduleResultList());
+            boolean success = this.withHistoricalScope(context, sku, selected.machineCode, selected.history,
+                    () -> productionStrategy.executeMachineAssignment(context, day, selected.assignment,
+                            strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
+                            strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy()));
+            if (!success || context.getScheduleResultList().stream().filter(row -> !before.contains(row)
+                    && selected.machineCode.equals(row.getLhMachineCode()) && sku.getMaterialCode().equals(row.getMaterialCode()))
+                    .map(row -> ShiftFieldUtil.getShiftPlanQty(row, first.getShiftIndex()))
+                    .noneMatch(qty -> qty != null && qty > 0)) {
+                this.recordFailure(context, sku, success ? "替代机未在首班形成正量"
+                        : StringUtils.defaultIfEmpty(selected.assignment.getCandidate().getLastFailure(), "替代机正式提交失败"));
+                return null;
+            }
+            if (selected.history != null) {
+                historicalReuseService.bindPreviousAlternateResults(context, selected.history, before);
+            }
+            if (next != null && day.contains(next.getShiftStartDateTime())) {
+                List<ActiveMachineBinding> bindings = context.getPreScheduledMachineBindingList().stream()
+                        .filter(binding -> selected.machineCode.equals(binding.getMachineCode())
+                                && binding.isStructureSwitchBinding() && binding.getSkuKey().equals(StructureSwitchCandidateScope.skuKey(sku)))
+                        .collect(Collectors.toList());
+                productionStrategy.continueStructureSwitchShift(context, day, next, bindings);
+            }
+            return selected.machineCode;
+        } finally {
+            context.setJointFirstShiftStart(originalFirstShiftStart);
+            context.setPreviousAlternateReleaseEventMap(priorEvents);
+            day.setCurrentPhase(phase);
+            context.setPreviousAlternateScheduling(previousScope);
+            context.setStructureSwitchScheduling(scope);
+        }
+    }
+
+    /**
      * 按最早供胚时间组织结构候选，保留同结构SKU原业务顺序。
      *
      * @param context 来源快照
@@ -515,8 +636,9 @@ public class StructureSwitchSchedulingService {
                     return Objects.isNull(plan) ? Stream.of(ordinarySelection)
                             : Stream.of(new Selection(machine.getMachineCode(), plan), ordinarySelection);
                 })
-                // T日仅保留精确历史组合，历史失败后的普通回落留到T+1重新竞争。
-                .filter(selection -> NewProductionDateAdmissionPolicy.isAllowed(context, day.getScheduleDate()) || Objects.nonNull(selection.history))
+                // 只有局部联合承接可在首日尝试同料替代机，独立切换主循环仍限精确历史组合。
+                .filter(selection -> context.getJointFirstShiftStart() != null || Objects.nonNull(selection.history)
+                        || NewProductionDateAdmissionPolicy.isAllowed(context, day.getScheduleDate()))
                 .filter(selection -> !ordinary.getReasons().isEmpty() || Objects.nonNull(selection.history))
                 .peek(selection -> selection.rank = StructureSwitchPriorityPolicy.resolveRank(context, sku,
                         context.getMachineScheduleMap().get(selection.machineCode), selection.history,

@@ -92,6 +92,19 @@ public final class CleaningPlanRuntimeState {
     private final Set<String> historicalReservationBlockedMachines = new LinkedHashSet<>();
 
     /**
+     * 原模跨机转移按来源运行侧索引，无候选时为空。
+     */
+    private final Map<String, SprayMouldCrossMachineTransfer> crossMachineTransferSources = new LinkedHashMap<>();
+    /**
+     * 原模跨机转移按目标运行侧索引，历史身份必须一致才能领取。
+     */
+    private final Map<String, SprayMouldCrossMachineTransfer> crossMachineTransferTargets = new LinkedHashMap<>();
+    /**
+     * 原模跨机转移按模具编码索引，避免资源预检逐次扫描全部候选。
+     */
+    private final Map<String, SprayMouldCrossMachineTransfer> crossMachineTransferMoulds = new LinkedHashMap<>();
+
+    /**
      * 已发布的各来源运行侧处置；只读候选不写入。
      */
     private final Map<String, CleaningPlanResult.Event> appliedEventMap = new LinkedHashMap<>();
@@ -123,6 +136,9 @@ public final class CleaningPlanRuntimeState {
     public CleaningPlanRuntimeState copy() {
         CleaningPlanRuntimeState target = new CleaningPlanRuntimeState();
         target.machineSourceMap.putAll(machineSourceMap);
+        target.crossMachineTransferSources.putAll(crossMachineTransferSources);
+        target.crossMachineTransferTargets.putAll(crossMachineTransferTargets);
+        target.crossMachineTransferMoulds.putAll(crossMachineTransferMoulds);
         target.scheduleDateFillList = scheduleDateFillList.stream()
                 .map(item -> BeanUtil.copyProperties(item, CleaningScheduleDateFillItem.class))
                 .collect(Collectors.toCollection(ArrayList::new));

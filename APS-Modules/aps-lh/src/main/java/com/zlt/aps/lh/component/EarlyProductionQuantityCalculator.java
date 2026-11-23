@@ -6,6 +6,9 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionDecision;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionRuntimePlan;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService.DailyMouldResult;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService.DailyMouldSummary;
 import com.zlt.aps.lh.exception.ScheduleErrorCode;
 import com.zlt.aps.lh.exception.ScheduleException;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
@@ -52,7 +55,7 @@ public final class EarlyProductionQuantityCalculator {
      * <p>原始 T～T+2 dayN 保持不变；提前生产候选按固定提前天数，把当前实际生产日
      * 投影到对应的原始计划来源日查询目标机台数。例如提前1天时，实际T+1必须读取原T+2，
      * 不能在整个三天窗口内始终固定读取首次未来计划日。</p>
-     * <p>该方法只统一查询日期，不修改原月计划、临时dayN账本或实际开产日期。</p>
+     * <p>结构切换窗口末日已有正目标时，使用末日与投影日中较小的机台目标，不因窗口外需求再开机。</p>
      *
      * @param context 排程上下文
      * @param sku 当前 SKU
@@ -77,9 +80,24 @@ public final class EarlyProductionQuantityCalculator {
         int earlyDays = resolveEarlyDays(runtimePlan);
         boolean projectedRuntimePlan = Objects.nonNull(previewPlan)
                 || runtimePlan.isActive();
-        return projectedRuntimePlan && Objects.nonNull(defaultDate) && earlyDays > 0
-                ? defaultDate.plusDays(earlyDays)
-                : runtimePlan.getFuturePlanDate();
+        if (!projectedRuntimePlan || defaultDate == null || earlyDays <= 0) {
+            return runtimePlan.getFuturePlanDate();
+        }
+        LocalDate projectedDate = defaultDate.plusDays(earlyDays);
+        if (context == null || sku == null || context.getWindowEndDate() == null
+                || context.isIsolatedNextShiftPlan() || !defaultDate.equals(toLocalDate(context.getWindowEndDate()))
+                || !context.getStructureSwitchCandidateSourceMap().containsKey(StructureSwitchCandidateScope.skuKey(sku))) {
+            return projectedDate;
+        }
+        // 提前生产仅读取原始目标。只限制向上扩机，保留零目标日原有的提前生产资格。
+        DailyMouldSummary summary = context.getDailyMouldResultMap().get(
+                DailyMouldResult.buildCacheKey(sku.getMaterialCode(), sku.getProductStatus()));
+        if (summary == null) {
+            return projectedDate;
+        }
+        int actualTarget = summary.getDayMachineQty(defaultDate);
+        int projectedTarget = summary.getDayMachineQty(projectedDate);
+        return actualTarget > 0 && actualTarget < projectedTarget ? defaultDate : projectedDate;
     }
 
     /**

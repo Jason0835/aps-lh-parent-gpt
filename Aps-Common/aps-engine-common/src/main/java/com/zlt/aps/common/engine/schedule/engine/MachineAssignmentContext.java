@@ -32,6 +32,15 @@ public interface MachineAssignmentContext<T extends ScheduleTaskDraftModel> exte
     }
 
     /**
+     * 获取本次排程的重算范围配置，默认整批重算。
+     *
+     * @return 重算范围
+     */
+    default ScheduleRecalcScope getRecalcScope() {
+        return ScheduleRecalcScope.full();
+    }
+
+    /**
      * 获取当日成型总余量额度台账。
      *
      * <p>默认返回空映射，兼容不接入额度的上下文实现。</p>

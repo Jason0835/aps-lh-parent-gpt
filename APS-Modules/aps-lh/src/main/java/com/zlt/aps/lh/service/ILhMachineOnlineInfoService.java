@@ -43,4 +43,11 @@ public interface ILhMachineOnlineInfoService extends IDocService<LhMachineOnline
      * @return 实际处理的数据条数
      */
     int deleteAndSaveBatch(String updateBy, List<LhMachineOnlineInfo> list);
+
+    /**
+     * 更新在机模号（仅更新 IN_MACHINE_MOULD_CODE 及更新审计字段）
+     *
+     * @param entity 包含主键 id 与目标在机模号 inMachineMouldCode 的实体
+     */
+    void updateInMachineMouldCode(LhMachineOnlineInfo entity);
 }

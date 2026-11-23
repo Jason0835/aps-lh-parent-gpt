@@ -6,6 +6,7 @@ import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.entity.LhUnscheduledResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
+import com.zlt.aps.lh.api.enums.SkuScheduleSourceTypeEnum;
 import com.zlt.aps.lh.api.enums.UnscheduledReasonEnum;
 import com.zlt.aps.lh.component.OrderNoGenerator;
 import com.zlt.aps.lh.component.SkuDecrementChecker;
@@ -15,6 +16,8 @@ import com.zlt.aps.lh.component.UnscheduledResultCollector;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.ScheduleResultSceneTypeSupport;
 import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
+import com.zlt.aps.lh.util.FirstInspectionAllocationUtil;
+import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
 import com.zlt.aps.lh.util.LeftRightMouldUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSpecialMaterialUtil;
@@ -36,6 +39,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * S4.5.3 试制/量试虚拟机台最终兜底处理器。
@@ -94,7 +98,12 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
         // 专用历史候选可能未进入普通新增池，真实机台阶段结束后仍须参加最终补余量。
         new ArrayList<>(context.getPreviousAlternateTrialSkuMap().values())
                 .forEach(context::registerTrialVirtualMachineCandidate);
-        if (CollectionUtils.isEmpty(context.getTrialVirtualMachineCandidateList())) {
+        List<SkuScheduleDTO> candidates = new ArrayList<>(context.getTrialVirtualMachineCandidateList());
+        // 部分实排的已登记来源沿用原合法补量；补查清单只追加三条实机路径均未产出的来源。
+        context.getTrialVirtualFallbackSources().stream()
+                .filter(sku -> this.resolveScheduledQty(context, sku) == 0)
+                .forEach(candidates::add);
+        if (candidates.isEmpty()) {
             log.info("试制量试虚拟机台排产跳过, factoryCode: {}, batchNo: {}, reason: 无兜底候选",
                     context.getFactoryCode(), context.getBatchNo());
             return;
@@ -108,11 +117,15 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
 
         Set<String> usedMachineCodeSet = this.collectUsedMachineCodes(context);
         Set<String> processedSkuKeySet = new LinkedHashSet<String>(
-                context.getTrialVirtualMachineCandidateList().size() * 2);
+                candidates.size() * 2);
         int nextSequence = VIRTUAL_MACHINE_START_SEQUENCE;
         int scheduledSkuCount = 0;
-        for (SkuScheduleDTO sku : context.getTrialVirtualMachineCandidateList()) {
+        int virtualQuantityInspectionSequence = 1;
+        for (SkuScheduleDTO sku : candidates) {
             if (Objects.isNull(sku) || !PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)) {
+                continue;
+            }
+            if (!processedSkuKeySet.add(this.buildSkuKey(sku))) {
                 continue;
             }
             /*
@@ -129,8 +142,7 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
                         sku.getProductStatus(), sku.getSurplusQty());
                 continue;
             }
-            String skuKey = this.buildSkuKey(sku);
-            if (!processedSkuKeySet.add(skuKey) || sku.getSurplusQty() <= 0) {
+            if (sku.getSurplusQty() <= 0) {
                 continue;
             }
 
@@ -144,6 +156,12 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
             if (context.hasPreviousAlternateTrialPlan(sku) && Objects.nonNull(targetQty)) {
                 // 实机部分成功后只补合法总目标的缺口，不能把硫化余量再次当作新增目标。
                 remainingCuringQty = Math.min(remainingCuringQty, Math.max(0, targetQty - actualMachineScheduledQty));
+            }
+            if (SkuScheduleSourceTypeEnum.DAY_PLAN_ADJUST.getCode().equals(sku.getSourceType())) {
+                // 调整来源只补后置阶段的合法余额，重复进入时还须扣除已消费的虚拟额度。
+                int adjustmentRemaining = context.getVirtualMachineCuringRemainingQtyMap()
+                        .getOrDefault(productionSkuKey, sku.getRemainingScheduleQty());
+                remainingCuringQty = Math.min(remainingCuringQty, Math.max(0, adjustmentRemaining));
             }
             String originalUnscheduledReason = this.resolveOriginalUnscheduledReason(context, sku);
             if (remainingCuringQty <= 0) {
@@ -178,12 +196,15 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
 
             int remainingAfterVirtual = this.scheduleOnVirtualMachine(
                     context, sku, virtualMachineCode, schedulingShifts,
-                    shiftCapacity, remainingCuringQty, originalUnscheduledReason);
+                    shiftCapacity, remainingCuringQty, originalUnscheduledReason, virtualQuantityInspectionSequence);
             int virtualScheduledQty = remainingCuringQty - remainingAfterVirtual;
             if (virtualScheduledQty <= 0) {
                 continue;
             }
             scheduledSkuCount++;
+            if (FirstInspectionQtyUtil.isMassTrialQuantityFirstInspection(sku, ScheduleTypeEnum.NEW_SPEC.getCode())) {
+                virtualQuantityInspectionSequence++;
+            }
             this.reconcileUnscheduledResult(
                     context, sku, remainingAfterVirtual, originalUnscheduledReason);
         }
@@ -204,6 +225,7 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
      * @param shiftCapacity 标准班产
      * @param remainingCuringQty 待排硫化余量
      * @param originalUnscheduledReason 正常新增阶段未排原因
+     * @param virtualQuantityInspectionSequence 当前中班虚拟计件首检顺序，独立于实机
      * @return 虚拟机台排产后的剩余硫化余量
      */
     private int scheduleOnVirtualMachine(LhScheduleContext context,
@@ -212,13 +234,32 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
                                          List<LhShiftConfigVO> schedulingShifts,
                                          int shiftCapacity,
                                          int remainingCuringQty,
-                                         String originalUnscheduledReason) {
+                                         String originalUnscheduledReason,
+                                         int virtualQuantityInspectionSequence) {
         LhScheduleResult result = this.buildVirtualScheduleResult(
                 context, sku, virtualMachineCode, shiftCapacity);
         // 虚拟需求只消费独立硫化余量；实机已冻结的SKU目标、库存份额及实际消费保持原值。
         targetScheduleQtyResolver.initializeVirtualMachineCuringRemainingQty(context, sku, remainingCuringQty);
         int remaining = remainingCuringQty;
         StringBuilder shiftPlanSummary = new StringBuilder(192);
+        LhShiftConfigVO firstShift = schedulingShifts.get(0);
+        Date inspectionStart = firstShift.getShiftStartDateTime();
+        boolean timeBased = FirstInspectionQtyUtil.isTrialTimeBasedFirstInspection(
+                sku, firstShift, ScheduleTypeEnum.NEW_SPEC.getCode());
+        int inspectionQty = 0;
+        Date inspectionEnd;
+        if (timeBased) {
+            inspectionEnd = LhScheduleTimeUtil.addHours(inspectionStart, FirstInspectionQtyUtil.TRIAL_FIRST_INSPECTION_HOURS);
+        } else {
+            // 虚拟量试首检计入首班总量并与正式产量一起消费一次余额。
+            inspectionQty = Math.min(Math.min(remaining, shiftCapacity),
+                    FirstInspectionQtyUtil.resolveRawFirstInspectionQty(context, virtualQuantityInspectionSequence));
+            inspectionEnd = ShiftCapacityResolverUtil.resolveShiftPlanEndTime(Collections.emptyList(),
+                    Collections.emptyList(), virtualMachineCode, inspectionStart,
+                    firstShift.getShiftEndDateTime(), inspectionQty, shiftCapacity);
+        }
+        String inspectionDetail = "首检[" + LhScheduleTimeUtil.formatDateTime(inspectionStart)
+                + ", " + LhScheduleTimeUtil.formatDateTime(inspectionEnd) + ")，首检量=" + inspectionQty;
         for (LhShiftConfigVO shift : schedulingShifts) {
             if (remaining <= 0) {
                 break;
@@ -228,15 +269,31 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
                     || Objects.isNull(shift.getShiftEndDateTime())) {
                 continue;
             }
-            int expectedPlanQty = Math.min(shiftCapacity, remaining);
+            Date productionStart = shift.getShiftStartDateTime();
+            long shiftSeconds = TimeUnit.MILLISECONDS.toSeconds(
+                    shift.getShiftEndDateTime().getTime() - shift.getShiftStartDateTime().getTime());
+            int availableCapacity = shiftCapacity;
+            if (timeBased && productionStart.before(inspectionEnd)) {
+                productionStart = inspectionEnd;
+                long availableSeconds = TimeUnit.MILLISECONDS.toSeconds(
+                        shift.getShiftEndDateTime().getTime() - productionStart.getTime());
+                availableCapacity = ShiftCapacityResolverUtil.resolveShiftCapacity(shiftCapacity,
+                        sku.getLhTimeSeconds(), VIRTUAL_MACHINE_MOULD_QTY,
+                        shiftSeconds, availableSeconds, true);
+                if (availableCapacity <= 0) {
+                    continue;
+                }
+            }
+            int expectedPlanQty = Math.min(availableCapacity, remaining);
             int planQty = targetScheduleQtyResolver.deductVirtualMachineCuringRemainingQty(
                     context, sku, expectedPlanQty, VIRTUAL_MACHINE_SCENE, virtualMachineCode);
             if (planQty <= 0) {
                 break;
             }
-            Date shiftEndTime = ShiftCapacityResolverUtil.resolveShiftPlanEndTime(
-                    Collections.emptyList(), Collections.emptyList(), virtualMachineCode,
-                    shift.getShiftStartDateTime(), shift.getShiftEndDateTime(), planQty, shiftCapacity);
+            // 剩余可排条数已经向下取整，计算完工时间仍按完整班产，避免降低实际小时产能。
+            long productionSeconds = FirstInspectionAllocationUtil.resolveInspectionDurationSeconds(
+                    planQty, shiftSeconds, shiftCapacity);
+            Date shiftEndTime = new Date(productionStart.getTime() + TimeUnit.SECONDS.toMillis(productionSeconds));
             ShiftFieldUtil.setShiftPlanQty(
                     result, shift.getShiftIndex(), planQty,
                     shift.getShiftStartDateTime(), shiftEndTime);
@@ -256,6 +313,10 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
         }
         if (ShiftFieldUtil.resolveScheduledQty(result) <= 0) {
             return remainingCuringQty;
+        }
+        if (timeBased || inspectionQty > 0) {
+            ShiftFieldUtil.setShiftAnalysis(result, firstShift.getShiftIndex(),
+                    VIRTUAL_MACHINE_SHIFT_ANALYSIS + "，" + inspectionDetail);
         }
         ShiftFieldUtil.syncDailyPlanQty(result);
         result.setSpecEndTime(this.resolveLastPlanEndTime(result));
@@ -279,6 +340,7 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
                 .append(", surplusQty=").append(sku.getSurplusQty())
                 .append(", virtualMachineCode=").append(virtualMachineCode)
                 .append(", startShift=class").append(schedulingShifts.get(0).getShiftIndex())
+                .append(", ").append(inspectionDetail)
                 .append(", shiftCapacity=").append(shiftCapacity)
                 .append(", shiftPlanQty={").append(shiftPlanSummary).append('}')
                 .append(", remainingCuringQty=").append(remaining)
@@ -395,7 +457,9 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
         }
         for (int index = 0; index < shifts.size(); index++) {
             LhShiftConfigVO shift = shifts.get(index);
-            if (Objects.nonNull(shift) && shift.isAfternoonShift()) {
+            if (Objects.nonNull(shift) && shift.isAfternoonShift() && Objects.nonNull(shift.getShiftIndex())
+                    && Objects.nonNull(shift.getShiftStartDateTime()) && Objects.nonNull(shift.getShiftEndDateTime())
+                    && shift.getShiftStartDateTime().before(shift.getShiftEndDateTime())) {
                 return new ArrayList<LhShiftConfigVO>(shifts.subList(index, shifts.size()));
             }
         }

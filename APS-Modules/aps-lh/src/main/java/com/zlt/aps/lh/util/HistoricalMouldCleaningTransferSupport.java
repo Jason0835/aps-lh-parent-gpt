@@ -7,6 +7,7 @@ import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.CleaningPlanRuntimeState;
+import com.zlt.aps.lh.engine.strategy.support.SprayMouldCrossMachineTransfer;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
 import com.zlt.aps.mdm.api.domain.entity.MdmSkuMouldRel;
@@ -105,6 +106,17 @@ public final class HistoricalMouldCleaningTransferSupport {
      * @return 旧模已在清洗开始前离机时返回 true
      */
     public static boolean isDetached(LhScheduleContext context, MachineCleaningWindowDTO source) {
+        if (source != null) {
+            SprayMouldCrossMachineTransfer transfer = context.getCleaningPlanRuntimeState()
+                    .getCrossMachineTransferSources().get(source.getLhCode());
+            MachineCleaningWindowDTO frozen = transfer == null ? null : transfer.getSources().get(source.getLhCode());
+            MachineCleaningWindowDTO released = context.getOnlySandBlastContinuationReleaseWindowMap().get(source.getLhCode());
+            if (frozen != null && Objects.equals(frozen.getSourcePlanId(), source.getSourcePlanId())
+                    && Objects.equals(frozen.getCleanStartTime(), source.getCleanStartTime())
+                    && released != null && released.isOffMachineCleaning()) {
+                return true;
+            }
+        }
         if (source == null || source.getHistoricalSourceChangePlanId() == null) {
             return false;
         }
@@ -147,13 +159,37 @@ public final class HistoricalMouldCleaningTransferSupport {
      */
     public static MachineCleaningWindowDTO resolveReceiving(LhScheduleContext context,
             SkuScheduleDTO sku, String machineCode) {
-        if (context == null || sku == null || !context.isPreviousAlternateAction(sku, machineCode)) {
+        if (context == null || sku == null) {
+            return null;
+        }
+        MachineCleaningWindowDTO crossMachineSource = resolveCrossMachineSource(context, machineCode);
+        if (crossMachineSource != null && isDetached(context, crossMachineSource)
+                && StringUtils.equals(crossMachineSource.getSourceMaterialCode(), sku.getMaterialCode())
+                && StringUtils.equals(crossMachineSource.getSourceProductStatus(), sku.getProductStatus())) {
+            return crossMachineSource;
+        }
+        if (!context.isPreviousAlternateAction(sku, machineCode)) {
             return null;
         }
         PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
         MachineCleaningWindowDTO source = resolveReceivingSource(context, event.getPlan());
         return source != null && isDetached(context, source)
                 && StringUtils.equals(source.getSourceProductStatus(), sku.getProductStatus()) ? source : null;
+    }
+
+    /**
+     * 在同一转移的历史作用域内解析实际目标侧原模，供整机配对精确分配。
+     * 此方法不要求已经离机，预检仍由资源时刻及正式占用校验阻止提前领取。
+     *
+     * @param context 当前历史作用域与转移索引
+     * @param machineCode 实际领取运行侧
+     * @return 本侧冻结清洗来源；非本次目标或历史身份不符时为空
+     */
+    public static MachineCleaningWindowDTO resolveCrossMachineSource(LhScheduleContext context, String machineCode) {
+        SprayMouldCrossMachineTransfer transfer = context.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferTargets().get(machineCode);
+        return transfer != null && transfer.matchesActivePlan(context.getActivePreviousAlternateEvent())
+                ? transfer.receivingSource(machineCode) : null;
     }
 
     /**
@@ -164,6 +200,11 @@ public final class HistoricalMouldCleaningTransferSupport {
      * @return 唯一来源；无匹配或多来源歧义时为空
      */
     public static MachineCleaningWindowDTO resolveReceivingSource(LhScheduleContext context, LhMouldChangePlan plan) {
+        SprayMouldCrossMachineTransfer transfer = context.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferTargets().get(plan.getLhMachineCode());
+        if (transfer != null && transfer.getTargets().get(plan.getLhMachineCode()) == plan) {
+            return transfer.receivingSource(plan.getLhMachineCode());
+        }
         Set<String> moulds = plannedMoulds(context, plan);
         List<MachineCleaningWindowDTO> matches = sources(context)
                 .filter(source -> !StringUtils.equals(source.getLhCode(), plan.getLhMachineCode())
@@ -185,6 +226,14 @@ public final class HistoricalMouldCleaningTransferSupport {
                 .filter(source -> LhMouldCodeUtil.splitMouldCode(source.getMouldCode()).contains(mouldCode))
                 .map(MachineCleaningWindowDTO::getCleanEndTime).filter(Objects::nonNull)
                 .max(Date::compareTo).orElse(null);
+        SprayMouldCrossMachineTransfer transfer = context.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferMoulds().get(mouldCode);
+        if (transfer != null) {
+            Date transferEnd = new Date(transfer.getCleaningCompletedAt());
+            if (cleaningEnd == null || transferEnd.after(cleaningEnd)) {
+                cleaningEnd = transferEnd;
+            }
+        }
         Date previous = context.getPreScheduledMouldReleaseTimeMap().get(mouldCode);
         if (previous == null || cleaningEnd != null && cleaningEnd.after(previous)) {
             return cleaningEnd;

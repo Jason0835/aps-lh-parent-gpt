@@ -8,6 +8,7 @@ import com.zlt.aps.lh.api.enums.ScheduleStepEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.component.LhMachineSupplyStructureRule;
 import com.zlt.aps.lh.component.DedicatedType;
+import com.zlt.aps.lh.component.LightweightLogisticsMatchService;
 import com.zlt.aps.lh.engine.strategy.IMachineMatchStrategy;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
@@ -132,6 +133,13 @@ public class NewSpecMachineDrivenSchedulingEngine {
         if (CollectionUtils.isEmpty(orderedPoolDates) || CollectionUtils.isEmpty(machineResources)) {
             return null;
         }
+        boolean logisticsCompetition = context.isOrdinaryMachineSkuSelection()
+                && (phase == DailySchedulePhase.NORMAL_RESOURCE_COMPETITION || phase == DailySchedulePhase.EARLY_PRODUCTION)
+                && machineResources.stream().anyMatch(resource -> LightweightLogisticsMatchService.machineRank(
+                        context, resource.getPhysicalMachineCode()) != Integer.MAX_VALUE)
+                && orderedPoolDates.stream().map(candidatePoolMap::get).filter(Objects::nonNull)
+                        .flatMap(List::stream).filter(Objects::nonNull)
+                        .anyMatch(candidate -> LightweightLogisticsMatchService.matchesStructure(context, candidate.getSku()));
         /*
          * 班次内统一先处理普通资源组，再处理单控资源组；每组保留专供、尺寸、固定指令和资源顺序。
          * 完整适配同分后，55尺寸组先比余量再比名次，非55尺寸组直接比名次，类型分组不改SKU竞争规则。
@@ -165,7 +173,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                     supplyProposalByGroup.put(controlModeResources, this.findSupplyPriorityProposal(
                             context, dayContext, controlModeResources, orderedPoolDates, candidatePoolMap,
                             machineMatch, normalizedFailureSet, availabilityResolver, actualAvailableTimeMode,
-                            pendingSkuIdentitySet, roundCache, dynamicBestMatchCompetitionEnabled));
+                            pendingSkuIdentitySet, roundCache, dynamicBestMatchCompetitionEnabled, logisticsCompetition));
                 }
                 NewSpecScheduleProposal supplyProposal = supplyProposalByGroup.get(controlModeResources);
                 if (Objects.nonNull(supplyProposal)) {
@@ -195,7 +203,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                         resource -> machineSupplyStructureRule.getMachinePriority(context, resource.getPhysicalMachineCode()) == 0,
                         resource -> candidate -> this.canSelectUnderFixedInstructions(
                                 context, dayContext, resource, candidate, fixedPhysicalMachineCodeSet),
-                        roundCache, dynamicBestMatchCompetitionEnabled);
+                        roundCache, dynamicBestMatchCompetitionEnabled, logisticsCompetition);
                 if (Objects.nonNull(dedicatedMachineWinner)
                         && !dedicatedMachineWinner.getAvailabilityPlan().isSourceDayCrossDayPreparation()) {
                     this.traceWinningProposal(context, dayContext, shift, dedicatedMachineWinner,
@@ -244,7 +252,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                                             this.resolveFixedInstructionScore(
                                                     context, dayContext, candidate.getSku(),
                                                     machineResource.getMachine()) == 0,
-                                    roundCache, false);
+                                    roundCache, false, false);
                     if (Objects.nonNull(fixedWinner)) {
                         this.traceWinningProposal(
                                 context, dayContext, shift, fixedWinner,
@@ -268,7 +276,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                                                 context,
                                                 machineResource.getMachine().getMachineCode()),
                                 machineResource -> this::isTrialOrMassTrialCandidate,
-                                roundCache, true);
+                                roundCache, true, logisticsCompetition);
                 if (Objects.nonNull(singleControlTrialWinner)) {
                     this.traceWinningProposal(
                             context, dayContext, shift, singleControlTrialWinner,
@@ -280,7 +288,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                                 context, dayContext, shift, dimensionMachineGroups,
                                 orderedPoolDates, candidatePoolMap, machineMatch,
                                 normalizedFailureSet, availabilityResolver,
-                                actualAvailableTimeMode, pendingSkuIdentitySet, roundCache);
+                                actualAvailableTimeMode, pendingSkuIdentitySet, roundCache, logisticsCompetition);
                 NewSpecScheduleProposal ordinaryWinner =
                         dimensionGroupWinnerBuckets.getOrdinaryProposal();
                 if (Objects.nonNull(ordinaryWinner)) {
@@ -334,6 +342,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
      * @param pendingSkus 待排身份集合
      * @param cache 本轮缓存
      * @param dynamicCompetition 是否使用标准动态竞争
+     * @param logisticsCompetition 当前阶段是否存在物流优先候选
      * @return 可提交的专供提案，无可行机会时交回普通竞争
      */
     private NewSpecScheduleProposal findSupplyPriorityProposal(
@@ -342,7 +351,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
             Map<LocalDate, List<DailyNewSpecCandidate>> pools, IMachineMatchStrategy machineMatch,
             Set<String> failedAssignments, NewSpecMachineAvailabilityResolver resolver,
             boolean actualTimeMode, Set<SkuScheduleDTO> pendingSkus,
-            NewSpecProposalRoundCache cache, boolean dynamicCompetition) {
+            NewSpecProposalRoundCache cache, boolean dynamicCompetition, boolean logisticsCompetition) {
         if (CollectionUtils.isEmpty(context.getFormingMachineSupplyLhMachineMap())) {
             return null;
         }
@@ -365,7 +374,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
                                 context, resource.getPhysicalMachineCode(), candidate.getSku()) == dedicatedType
                                 && this.canSelectUnderFixedInstructions(
                                 context, dayContext, resource, candidate, fixedMachines),
-                        cache, dynamicCompetition);
+                        cache, dynamicCompetition, logisticsCompetition);
                 if (Objects.nonNull(proposal)) {
                     // 仅返回组内专供候选；最终获准进入该类型组时再记录胜出，避免预演日志误报。
                     return proposal;
@@ -433,6 +442,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
      * @param candidateScopeResolver 每台机台的候选作用域
      * @param roundCache 当前阶段轻量缓存
      * @param standardDynamicCompetition 是否启用标准尺寸组完整适配竞争
+     * @param logisticsCompetition 是否允许当前作用域内比较物流命中
      * @return 每台机台最多一个最佳提案
      */
     private List<NewSpecScheduleProposal> buildMachineBestProposalList(
@@ -451,7 +461,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
             java.util.function.Function<MachineResource, Predicate<DailyNewSpecCandidate>>
                     candidateScopeResolver,
             NewSpecProposalRoundCache roundCache,
-            boolean standardDynamicCompetition) {
+            boolean standardDynamicCompetition, boolean logisticsCompetition) {
         List<NewSpecScheduleProposal> proposalList =
                 new ArrayList<NewSpecScheduleProposal>(machineResources.size());
         for (MachineResource machineResource : machineResources) {
@@ -463,7 +473,8 @@ public class NewSpecMachineDrivenSchedulingEngine {
                     context, dayContext, shift, machineResource, orderedPoolDates, candidatePoolMap,
                     machineMatch, failedAssignmentKeySet, availabilityResolver, actualAvailableTimeMode,
                     pendingSkuIdentitySet, candidateScopeResolver.apply(machineResource), roundCache,
-                    standardDynamicCompetition);
+                    standardDynamicCompetition, logisticsCompetition && LightweightLogisticsMatchService.machineRank(
+                            context, machineResource.getPhysicalMachineCode()) != Integer.MAX_VALUE);
             if (Objects.nonNull(proposal)) {
                 proposalList.add(proposal);
             }
@@ -472,10 +483,9 @@ public class NewSpecMachineDrivenSchedulingEngine {
     }
 
     /**
-     * 按尺寸升序查找第一个能够形成胜出提案的机台组。
+     * 在专供、固定或单控试制的既有作用域内，选择同一竞争层的最佳提案。
      *
-     * <p>每个尺寸组内部完整复用现有单机最佳SKU和跨机台唯一胜者逻辑；小尺寸组仍有
-     * 合法提案时不会扫描更大尺寸组。固定指令、单控试制量试等作用域由调用方保持原顺序。</p>
+     * <p>首个可排尺寸组确定原竞争层。物流启用后，后续尺寸组仅检查配置名次更优的机台。</p>
      *
      * @param context 排程上下文
      * @param dayContext 当前业务日
@@ -492,7 +502,8 @@ public class NewSpecMachineDrivenSchedulingEngine {
      * @param candidateScopeResolver 每台机台候选作用域
      * @param roundCache 当前阶段轻量缓存
      * @param standardDynamicCompetition 是否启用标准尺寸组完整适配竞争
-     * @return 最小可排尺寸组的胜出提案；全部不可排时返回null
+     * @param logisticsCompetition 是否允许当前作用域内比较物流命中
+     * @return 当前作用域胜出提案，全部不可排时返回null
      */
     private NewSpecScheduleProposal selectFirstDimensionGroupWinner(
             LhScheduleContext context,
@@ -510,32 +521,32 @@ public class NewSpecMachineDrivenSchedulingEngine {
             java.util.function.Function<MachineResource, Predicate<DailyNewSpecCandidate>>
                     candidateScopeResolver,
             NewSpecProposalRoundCache roundCache,
-            boolean standardDynamicCompetition) {
+            boolean standardDynamicCompetition, boolean logisticsCompetition) {
         if (CollectionUtils.isEmpty(dimensionMachineGroups)) {
             return null;
         }
+        NewSpecScheduleProposal winner = null;
         for (List<MachineResource> dimensionMachineGroup : dimensionMachineGroups) {
+            final NewSpecScheduleProposal previousWinner = winner;
             List<NewSpecScheduleProposal> proposalList = this.buildMachineBestProposalList(
                     context, dayContext, shift, dimensionMachineGroup,
                     orderedPoolDates, candidatePoolMap, machineMatch,
-                    failedAssignmentKeySet, availabilityResolver,
-                    actualAvailableTimeMode, pendingSkuIdentitySet,
-                    machineScope, candidateScopeResolver, roundCache,
-                    standardDynamicCompetition);
-            NewSpecScheduleProposal winner = machineSkuCompetitionService.selectRoundWinner(
-                    context, proposalList, roundCache, standardDynamicCompetition);
-            if (Objects.nonNull(winner)) {
-                return winner;
+                    failedAssignmentKeySet, availabilityResolver, actualAvailableTimeMode, pendingSkuIdentitySet,
+                    resource -> machineScope.test(resource) && this.canImproveLogisticsRank(context, resource, previousWinner),
+                    candidateScopeResolver, roundCache, standardDynamicCompetition, logisticsCompetition);
+            winner = this.selectDimensionWinner(context, winner, proposalList, roundCache,
+                    standardDynamicCompetition, logisticsCompetition);
+            if (winner != null && (!logisticsCompetition || winner.getLogisticsRank() == 1)) {
+                break;
             }
         }
-        return null;
+        return winner;
     }
 
     /**
-     * 按尺寸升序选择普通提案，并保留现有跨日准备兜底。
+     * 分别在普通开产和跨日准备桶内按原竞争层选择提案，优先返回普通开产结果。
      *
-     * <p>普通提案在第一个可排尺寸组产生后立即返回；跨日准备提案只暂存最小尺寸组胜者，
-     * 继续扫描后续尺寸组的普通提案，确保“普通优先、跨日兜底”的既有语义不变。</p>
+     * <p>找到普通解之前要检查所有机台；找到后仅在同层配置机台中比较更优物流名次。</p>
      *
      * @param context 排程上下文
      * @param dayContext 当前业务日
@@ -549,7 +560,8 @@ public class NewSpecMachineDrivenSchedulingEngine {
      * @param actualAvailableTimeMode 是否按真实可开产时间归班
      * @param pendingSkuIdentitySet 当前仍待排SKU
      * @param roundCache 当前阶段轻量缓存
-     * @return 普通胜出提案及最小尺寸组跨日兜底提案
+     * @param logisticsCompetition 当前阶段是否存在物流优先候选
+     * @return 普通胜出提案及跨日兜底提案
      */
     private NewSpecMachineProposalBuckets selectFirstDimensionGroupProposalBuckets(
             LhScheduleContext context,
@@ -563,42 +575,103 @@ public class NewSpecMachineDrivenSchedulingEngine {
             NewSpecMachineAvailabilityResolver availabilityResolver,
             boolean actualAvailableTimeMode,
             Set<SkuScheduleDTO> pendingSkuIdentitySet,
-            NewSpecProposalRoundCache roundCache) {
-        NewSpecScheduleProposal firstCrossDayWinner = null;
+            NewSpecProposalRoundCache roundCache, boolean logisticsCompetition) {
+        NewSpecScheduleProposal ordinaryWinner = null;
+        NewSpecScheduleProposal crossDayWinner = null;
         for (List<MachineResource> dimensionMachineGroup : dimensionMachineGroups) {
+            final NewSpecScheduleProposal previousOrdinary = ordinaryWinner;
             List<NewSpecMachineProposalBuckets> proposalBucketList =
                     this.buildMachineProposalBuckets(
                             context, dayContext, shift, dimensionMachineGroup,
                             orderedPoolDates, candidatePoolMap, machineMatch,
                             failedAssignmentKeySet, availabilityResolver,
                             actualAvailableTimeMode, pendingSkuIdentitySet,
-                            machineResource -> true,
-                            machineResource -> candidate -> true,
-                            roundCache, true);
-            List<NewSpecScheduleProposal> ordinaryProposalList =
-                    new ArrayList<NewSpecScheduleProposal>(proposalBucketList.size());
-            List<NewSpecScheduleProposal> crossDayProposalList =
-                    new ArrayList<NewSpecScheduleProposal>(proposalBucketList.size());
+                            resource -> this.canImproveLogisticsRank(context, resource, previousOrdinary),
+                            resource -> candidate -> true, roundCache, true, logisticsCompetition);
+            List<NewSpecScheduleProposal> ordinaryProposals = new ArrayList<>(proposalBucketList.size());
+            List<NewSpecScheduleProposal> crossDayProposals = new ArrayList<>(proposalBucketList.size());
             for (NewSpecMachineProposalBuckets proposalBucket : proposalBucketList) {
                 if (proposalBucket.hasOrdinaryProposal()) {
-                    ordinaryProposalList.add(proposalBucket.getOrdinaryProposal());
+                    ordinaryProposals.add(proposalBucket.getOrdinaryProposal());
                 }
                 if (proposalBucket.hasCrossDayProposal()) {
-                    crossDayProposalList.add(proposalBucket.getCrossDayProposal());
+                    crossDayProposals.add(proposalBucket.getCrossDayProposal());
                 }
             }
-            NewSpecScheduleProposal ordinaryWinner = machineSkuCompetitionService
-                    .selectRoundWinner(context, ordinaryProposalList, roundCache);
-            if (Objects.nonNull(ordinaryWinner)) {
-                return NewSpecMachineProposalBuckets.of(
-                        ordinaryWinner, firstCrossDayWinner);
-            }
-            if (Objects.isNull(firstCrossDayWinner)) {
-                firstCrossDayWinner = machineSkuCompetitionService
-                        .selectRoundWinner(context, crossDayProposalList, roundCache);
+            ordinaryWinner = this.selectDimensionWinner(context, ordinaryWinner, ordinaryProposals,
+                    roundCache, true, logisticsCompetition);
+            if (ordinaryWinner != null) {
+                if (!logisticsCompetition || ordinaryWinner.getLogisticsRank() == 1) {
+                    break;
+                }
+            } else {
+                crossDayWinner = this.selectDimensionWinner(context, crossDayWinner, crossDayProposals,
+                        roundCache, true, logisticsCompetition);
             }
         }
-        return NewSpecMachineProposalBuckets.of(null, firstCrossDayWinner);
+        return NewSpecMachineProposalBuckets.of(ordinaryWinner, crossDayWinner);
+    }
+
+    /**
+     * 判断后续尺寸组的机台是否可能改善本桶已有胜者，仅查看物流配置和专供层。
+     *
+     * @param context 当前批次上下文
+     * @param resource 待试排机台
+     * @param winner 当前桶胜者，尚无可行提案时为空
+     * @return 需要按原准入和时间轴试排时返回true
+     */
+    private boolean canImproveLogisticsRank(LhScheduleContext context, MachineResource resource,
+                                            NewSpecScheduleProposal winner) {
+        if (winner == null) {
+            return true;
+        }
+        String machineCode = resource.getPhysicalMachineCode();
+        return LightweightLogisticsMatchService.machineRank(context, machineCode) < winner.getLogisticsRank()
+                && this.isSameSupplyTier(context, winner, machineCode);
+    }
+
+    /**
+     * 核对跨尺寸候选与更早尺寸组胜者所属的机台专供层。
+     *
+     * @param context 排程批次上下文
+     * @param winner 更早尺寸组胜者
+     * @param machineCode 当前组机台编码
+     * @return 同为专供机台或同为普通机台时返回true
+     */
+    private boolean isSameSupplyTier(LhScheduleContext context, NewSpecScheduleProposal winner, String machineCode) {
+        String winnerMachine = winner.getMatchResult().getMachine().getMachineCode();
+        return machineSupplyStructureRule.getMachinePriority(context, machineCode)
+                == machineSupplyStructureRule.getMachinePriority(context, winnerMachine);
+    }
+
+    /**
+     * 首个可排组确定原日期池、历史来源班次及提案桶，同层物流名次更优才允许跨尺寸替换。
+     *
+     * @param context 当前批次上下文
+     * @param winner 更早尺寸组胜者
+     * @param proposals 当前同尺寸组的可行单机提案
+     * @param roundCache 当前轮竞争统计
+     * @param standardCompetition 是否按标准新增口径决胜
+     * @param logisticsCompetition 是否启用本作用域的物流优先
+     * @return 当前累计胜者，仍无可行提案时为空
+     */
+    private NewSpecScheduleProposal selectDimensionWinner(LhScheduleContext context, NewSpecScheduleProposal winner,
+            List<NewSpecScheduleProposal> proposals, NewSpecProposalRoundCache roundCache,
+            boolean standardCompetition, boolean logisticsCompetition) {
+        if (proposals.isEmpty()) {
+            return winner;
+        }
+        if (winner == null) {
+            return logisticsCompetition
+                    ? machineSkuCompetitionService.selectLogisticsRoundWinner(context, proposals, roundCache)
+                    : machineSkuCompetitionService.selectRoundWinner(context, proposals, roundCache, standardCompetition);
+        }
+        if (!logisticsCompetition) {
+            return winner;
+        }
+        // 同名次保留原尺寸组，组内再复用原有软适配及55尺寸并列规则。
+        return machineSkuCompetitionService.selectLogisticsWithinScope(context, winner, proposals, true,
+                proposal -> this.isSameSupplyTier(context, winner, proposal.getMatchResult().getMachine().getMachineCode()));
     }
 
     /**
@@ -619,6 +692,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
      * @param candidateScopeResolver 每台机台的候选作用域
      * @param roundCache 当前阶段轻量缓存
      * @param standardDynamicCompetition 是否启用标准尺寸组完整适配竞争
+     * @param logisticsCompetition 是否允许在原竞争层比较物流名次
      * @return 每台机台最多一个普通桶和最多一个跨日准备桶
      */
     private List<NewSpecMachineProposalBuckets> buildMachineProposalBuckets(
@@ -637,7 +711,7 @@ public class NewSpecMachineDrivenSchedulingEngine {
             java.util.function.Function<MachineResource, Predicate<DailyNewSpecCandidate>>
                     candidateScopeResolver,
             NewSpecProposalRoundCache roundCache,
-            boolean standardDynamicCompetition) {
+            boolean standardDynamicCompetition, boolean logisticsCompetition) {
         List<NewSpecMachineProposalBuckets> proposalBucketList =
                 new ArrayList<NewSpecMachineProposalBuckets>(machineResources.size());
         for (MachineResource machineResource : machineResources) {
@@ -652,7 +726,8 @@ public class NewSpecMachineDrivenSchedulingEngine {
                             failedAssignmentKeySet, availabilityResolver,
                             actualAvailableTimeMode, pendingSkuIdentitySet,
                             candidateScopeResolver.apply(machineResource), roundCache,
-                            standardDynamicCompetition);
+                            standardDynamicCompetition, logisticsCompetition && LightweightLogisticsMatchService.machineRank(
+                                    context, machineResource.getPhysicalMachineCode()) != Integer.MAX_VALUE);
             if (proposalBucket.hasOrdinaryProposal()
                     || proposalBucket.hasCrossDayProposal()) {
                 proposalBucketList.add(proposalBucket);
@@ -759,6 +834,9 @@ public class NewSpecMachineDrivenSchedulingEngine {
             decisionEvidence = new StringBuilder(decisionEvidence)
                     .append(", 专供优先结果=当前机台类型组内无剩余可提交匹配专供提案，进入组内普通竞争")
                     .toString();
+        }
+        if (proposal.getLogisticsMatch() != null) {
+            decisionEvidence += ", 轻量化物流=" + proposal.getLogisticsMatch();
         }
         String machineCode = proposal.getMatchResult().getMachine().getMachineCode();
         decisionEvidence = new StringBuilder(decisionEvidence)

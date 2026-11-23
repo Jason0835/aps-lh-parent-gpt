@@ -125,32 +125,50 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
         if (shiftTaskList == null || shiftTaskList.isEmpty()) {
             return;
         }
+        // K 班已报工保底节点等 RETAINED_FACT 为只读保留事实，不参与需求重算与同班产品去重。
+        List<T> calcTaskList = shiftTaskList.stream()
+                .filter(task -> task != null && !this.isRetainedFactTask(task))
+                .collect(Collectors.toList());
+        if (calcTaskList.isEmpty()) {
+            return;
+        }
         Map<String, F> stockForecastMap = context.getStockForecastMap();
         String planStrategyCode = policy.resolvePlanStrategyCode(context);
         P planStrategy = policy.resolvePlanStrategy(planStrategyCode);
         String demandAlgorithmCode = policy.resolveDemandAlgorithmCode(context);
         D demandStrategy = policy.resolveDemandStrategy(demandAlgorithmCode);
         Map<String, BigDecimal> planningStockMap = new HashMap<>(runtimeStockMap);
+        // 同步累计同班 RETAINED_FACT 保底节点的已排/已报工计划量，防止普通任务重复排产；不改动 runtimeStockMap 以免班末关账重复叠加。
+        for (T task : shiftTaskList) {
+            if (!this.isRetainedFactTask(task)) {
+                continue;
+            }
+            String productCode = task.getProcessCode();
+            BigDecimal floorQty = this.nvl(task.getPlanQty());
+            if (productCode != null && !productCode.trim().isEmpty() && floorQty.signum() > 0) {
+                planningStockMap.merge(productCode, floorQty, BigDecimal::add);
+            }
+        }
         Set<String> recalculatedProductCodeSet = new HashSet<>();
         context.setRemainingStockMap(planningStockMap);
-        this.applyTailQuotaAvailableQty(context, shiftTaskList, policy);
+        this.applyTailQuotaAvailableQty(context, calcTaskList, policy);
         try {
             // 拆分逐班重算，区分需求准备、排序及每条任务计划计算的累计开销。
             long phaseStartNanos = System.nanoTime();
-            policy.prepareShiftDemandAndSupply(context, shiftTaskList, stockForecastMap, planningStockMap,
+            policy.prepareShiftDemandAndSupply(context, calcTaskList, stockForecastMap, planningStockMap,
                     demandStrategy, demandAlgorithmCode);
             long demandNanos = System.nanoTime() - phaseStartNanos;
             phaseStartNanos = System.nanoTime();
-            policy.beforeCalculatePlanQty(context, shiftTaskList);
+            policy.beforeCalculatePlanQty(context, calcTaskList);
             long beforeNanos = System.nanoTime() - phaseStartNanos;
-            List<T> beforeSortTaskList = new ArrayList<>(shiftTaskList);
+            List<T> beforeSortTaskList = new ArrayList<>(calcTaskList);
             phaseStartNanos = System.nanoTime();
-            policy.sortPlanCalcShiftTasks(context, shiftTaskList);
+            policy.sortPlanCalcShiftTasks(context, calcTaskList);
             long sortNanos = System.nanoTime() - phaseStartNanos;
             int orderIndex = this.resolveNextPlanCalcOrderIndex(context);
             int sortStartIndex = orderIndex + 1;
             BigDecimal remainingToolQty = context.getCurrentAvailableToolQty();
-            for (T task : shiftTaskList) {
+            for (T task : calcTaskList) {
                 task.setPlanCalcOrderIndex(++orderIndex);
                 task.setBaseSortIndex(orderIndex);
                 if (context.isTwoPhaseEnabled()) {
@@ -161,7 +179,7 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
                 }
             }
             phaseStartNanos = System.nanoTime();
-            policy.recordPlanCalcSortSnapshot(context, beforeSortTaskList, new ArrayList<>(shiftTaskList),
+            policy.recordPlanCalcSortSnapshot(context, beforeSortTaskList, new ArrayList<>(calcTaskList),
                     sortStartIndex, orderIndex);
             long snapshotNanos = System.nanoTime() - phaseStartNanos;
             long calculationNanos = 0L;
@@ -169,7 +187,7 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
             String slowestBusinessKey = null;
             int calculatedCount = 0;
             phaseStartNanos = System.nanoTime();
-            for (T task : shiftTaskList) {
+            for (T task : calcTaskList) {
                 String productCode = task.getProcessCode();
                 if (productCode == null || productCode.trim().isEmpty()) {
                     continue;
@@ -210,8 +228,8 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
             String batchNo = context instanceof ScheduleContextModel
                     ? ((ScheduleContextModel<?, ?, ?, ?, ?>) context).getBatchNo() : null;
             LOG.info("[SCHEDULE_PERF] 逐班计划重算内部耗时 batchNo={}, factoryCode={}, scheduleDate={}, shiftOrder={}, taskCount={}, calculatedCount={}, demandMs={}, beforeMs={}, sortAndLogMs={}, snapshotMs={}, taskLoopMs={}, calculateMs={}, slowestTask={}, slowestMs={}",
-                    batchNo, context.getFactoryCode(), context.getScheduleDate(), shiftTaskList.get(0).getShiftOrder(),
-                    shiftTaskList.size(), calculatedCount, demandNanos / 1000000, beforeNanos / 1000000,
+                    batchNo, context.getFactoryCode(), context.getScheduleDate(), calcTaskList.get(0).getShiftOrder(),
+                    calcTaskList.size(), calculatedCount, demandNanos / 1000000, beforeNanos / 1000000,
                     sortNanos / 1000000, snapshotNanos / 1000000, loopNanos / 1000000,
                     calculationNanos / 1000000, slowestBusinessKey, maxTaskNanos / 1000000);
         } finally {
@@ -1248,6 +1266,16 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
     private boolean isPresetPlanTask(T task) {
         return task != null && task.getPlanGroupKey() != null
                 && task.getPlanGroupKey().contains("|PRESET|");
+    }
+
+    /**
+     * 判断任务是否为保留事实只读节点（如滚动重算 K 班已报工保底节点）。
+     *
+     * @param task 待判断任务
+     * @return true 表示只读保留事实节点
+     */
+    private boolean isRetainedFactTask(T task) {
+        return task != null && task.getSettlementMode() == ScheduleSettlementMode.RETAINED_FACT;
     }
 
     /** 判断字符串是否非空白。 */

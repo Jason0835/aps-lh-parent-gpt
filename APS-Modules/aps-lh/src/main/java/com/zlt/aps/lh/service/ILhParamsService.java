@@ -57,4 +57,13 @@ public interface ILhParamsService extends IDocService<LhParams> {
      * @return 参数配置列表
      */
     List<LhParams> selectListByParamCode(String paramCode);
+
+    /**
+     * 判断指定分厂是否开启"模具交替计划发布允许历史排程日期"开关（SYS0302013）
+     * 开关未配置、分厂编码为空或读取异常时一律视为关闭（默认拦截历史日期发布）
+     *
+     * @param factoryCode 分厂编码
+     * @return true-允许发布历史排程日期（临时放开），false-不允许
+     */
+    boolean isMouldChangeIssueAllowHistory(String factoryCode);
 }

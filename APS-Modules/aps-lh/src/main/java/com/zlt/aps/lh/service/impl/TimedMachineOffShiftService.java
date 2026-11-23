@@ -10,6 +10,7 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.K21K22EmbryoMatchPolicy;
+import com.zlt.aps.lh.engine.strategy.support.ContinuousProductionConsumption;
 import com.zlt.aps.lh.component.TargetScheduleQtyResolver;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.engine.strategy.support.OffMachineDecision;
@@ -357,6 +358,7 @@ public class TimedMachineOffShiftService {
             this.movePreviewActions(context, ledger, request, decision);
         }
         if (Objects.isNull(ledger)) {
+            this.fillReductionWaitingShifts(context, orderedRequests);
             return;
         }
         // 第二轮只允许结构接替请求向前收敛，绝不再次搬回其他请求，避免早中班来回振荡。
@@ -379,10 +381,115 @@ public class TimedMachineOffShiftService {
                 adjustedCount++;
             }
         }
+        this.fillReductionWaitingShifts(context, orderedRequests);
         String detail = "批次=" + context.getBatchNo() + ", 请求数=" + context.getTimedMachineOffRequests().size()
                 + ", 请求扫描轮数=2, 结构接替提前释放数=" + adjustedCount + ", 整批负荷预演=沿用一次结果, 额外选机次数=0, 固定后料复核=按事件执行, 正式次数账本=未修改";
         log.info("按时间下机联合决策完成, {}", detail);
         PriorityTraceLogHelper.appendProcessLog(context, "按时间下机联合决策完成", detail);
+    }
+
+    /**
+     * 正式节点稳定后，用尚未分配的真实余量填补减机需求日到交机前的空班。
+     * 按物料状态一次汇总未扣账结果，同组后续机台只消费前一台剩下的预算。
+     *
+     * @param context 统一扣账前的结果和设备视图
+     * @param requests 已按既有优先级排序的下机请求
+     */
+    private void fillReductionWaitingShifts(LhScheduleContext context, List<TimedMachineOffRequest> requests) {
+        List<TimedMachineOffRequest> waiting = new ArrayList<>();
+        Map<String, Integer> budgets = new LinkedHashMap<>();
+        List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
+        for (TimedMachineOffRequest request : requests) {
+            LhScheduleResult first = request.getProfile().getOriginals().get(0);
+            OffMachineDecision decision = context.getTimedMachineOffDecisionMap().get(first);
+            if (!request.isReductionProductionAllocated() || request.isReleasedOnCompletion() || decision == null
+                    || decision.getOffMachineTime() == null || decision.getRuleOffMachineTime() == null
+                    || !decision.getRuleOffMachineTime().equals(decision.getOccupancyEndTime())
+                    || (decision.getProductionEndTime() != null
+                    && !decision.getProductionEndTime().before(decision.getRuleOffMachineTime()))) {
+                continue;
+            }
+            Date firstStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
+                    shifts, request.getStartDate()).getShiftStartDateTime();
+            if (!firstStart.before(decision.getRuleOffMachineTime())) {
+                continue;
+            }
+            SkuScheduleDTO sku = request.getSourceSku();
+            waiting.add(request);
+            budgets.computeIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(),
+                    sku.getProductStatus()), key -> quantityResolver.previewEffectiveProductionRemainingQty(context, sku));
+        }
+        if (waiting.isEmpty()) {
+            return;
+        }
+        for (LhScheduleResult row : context.getScheduleResultList()) {
+            String key = MonthPlanDateResolver.buildMaterialStatusKey(row.getMaterialCode(), row.getProductStatus());
+            Integer remaining = budgets.get(key);
+            if (remaining != null && remaining > 0) {
+                ContinuousProductionConsumption consumed = context.getContinuousProductionConsumptionMap().get(row);
+                int reserved = Math.max(0, ShiftFieldUtil.resolveScheduledQty(row)
+                        - (consumed == null ? 0 : consumed.getProductionQty()));
+                budgets.put(key, Math.max(0, remaining - reserved));
+            }
+        }
+        for (TimedMachineOffRequest request : waiting) {
+            SkuScheduleDTO sku = request.getSourceSku();
+            String key = MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(), sku.getProductStatus());
+            int available = budgets.get(key);
+            if (available > 0) {
+                budgets.put(key, this.fillMachineWaitingShifts(context, request, shifts, available));
+            }
+        }
+    }
+
+    /**
+     * 按顺序填充本机最后有量班次之后的空班；已冻结的前缀、规则节点和后料资源均沿用原事实。
+     *
+     * @param context 统一扣账前的上下文
+     * @param request 当前物理机台的减机请求
+     * @param shifts 本次窗口班次
+     * @param budget 当前组未分配的预算
+     * @return 供同组后续机台使用的剩余预算
+     */
+    private int fillMachineWaitingShifts(LhScheduleContext context, TimedMachineOffRequest request,
+            List<LhShiftConfigVO> shifts, int budget) {
+        List<LhScheduleResult> sides = request.getProfile().getOriginals();
+        OffMachineDecision decision = context.getTimedMachineOffDecisionMap().get(sides.get(0));
+        Date node = decision.getRuleOffMachineTime();
+        Date firstStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
+                shifts, request.getStartDate()).getShiftStartDateTime();
+        Date earliest = decision.getProductionEndTime() != null && decision.getProductionEndTime().after(firstStart)
+                ? decision.getProductionEndTime() : firstStart;
+        int remaining = budget;
+        for (int position = 0; position < shifts.size() && remaining > 0; position++) {
+            LhShiftConfigVO shift = shifts.get(position);
+            if (!shift.getShiftStartDateTime().before(node)) {
+                break;
+            }
+            if (shift.getShiftStartDateTime().before(earliest)) {
+                continue;
+            }
+            int quantity = request.getProfile().waitingShiftQuantity(position, remaining, node);
+            if (quantity > 0) {
+                request.getProfile().writeShiftPlan(sides, position, quantity);
+                remaining -= quantity;
+                sides.forEach(side -> ShiftFieldUtil.appendShiftAnalysis(side, shift.getShiftIndex(), TIMED_OFF_ANALYSIS));
+            }
+        }
+        if (remaining < budget) {
+            OffMachineDecision actual = releaseResolver.resolve(request, decision, shifts, firstStart);
+            for (LhScheduleResult side : sides) {
+                context.getTimedMachineOffDecisionMap().put(side, actual);
+                ResultShiftTimeUtil.refreshSummary(context, side);
+            }
+            String detail = String.format("工厂=%s, 批次=%s, 物料=%s, 状态=%s, 机台=%s, 补量=%s, 剩余预算=%s, 正式节点=%s",
+                    context.getFactoryCode(), context.getBatchNo(), request.getSourceSku().getMaterialCode(),
+                    request.getSourceSku().getProductStatus(), sides.get(0).getLhMachineCode(), budget - remaining,
+                    remaining, LhScheduleTimeUtil.formatDateTime(node));
+            PriorityTraceLogHelper.appendProcessLog(context, "降模前料补排空班", detail);
+            log.info("降模前料补排空班, {}", detail);
+        }
+        return remaining;
     }
 
     /**
@@ -558,6 +665,11 @@ public class TimedMachineOffShiftService {
             OffMachineDecision decision) {
         LhShiftConfigVO productionStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 context.getScheduleWindowShifts(), request.getStartDate());
+        if (request.isReductionProductionAllocated()) {
+            OffMachineDecision stopped = this.releaseResolver.resolve(request, decision,
+                    context.getScheduleWindowShifts(), productionStart.getShiftStartDateTime());
+            return !stopped.getOccupancyEndTime().after(decision.getOffMachineTime());
+        }
         int quantity = this.resolveProfileQuantity(context, request, productionStart, decision);
         Date completed = request.getProfile().completionTime(quantity);
         Date physicalReady = request.getProfile().physicalReadyTime(
@@ -567,7 +679,7 @@ public class TimedMachineOffShiftService {
     }
 
     /**
-     * 按真实画像补齐等待期间生产，只改需求日起的班次；原前缀和余量收尾不受影响。
+     * 按前料生产截止决定是否补量，再统一发布实际完工和交接时刻。
      *
      * @param context 上下文
      * @param request 已选物理机台及清零前画像
@@ -576,12 +688,33 @@ public class TimedMachineOffShiftService {
      */
     private OffMachineDecision applyProductionBoundary(LhScheduleContext context, TimedMachineOffRequest request,
             OffMachineDecision decision) {
-        List<LhScheduleResult> originals = request.getProfile().getOriginals();
-        List<LhScheduleResult> proposed = originals.stream()
-                .map(result -> BeanUtil.copyProperties(result, LhScheduleResult.class)).collect(Collectors.toList());
         List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
         LhShiftConfigVO productionStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 shifts, request.getStartDate());
+        // 日末降模保留既定前缀与末台尾量，等联合决策完成再按最终节点补空班。
+        if (!request.isReductionProductionAllocated()) {
+            this.allocateWaitingProduction(context, request, decision, shifts, productionStart);
+        }
+        OffMachineDecision actual = this.releaseResolver.resolve(request, decision, shifts,
+                productionStart.getShiftStartDateTime());
+        this.registerReleaseDecision(context, request, actual);
+        return actual;
+    }
+
+    /**
+     * 按原机真实产能和共享余量回写允许等待生产的班次。
+     *
+     * @param context 当前批次上下文
+     * @param request 已冻结的前料及原机画像
+     * @param decision 候选交接节点
+     * @param shifts 完整排程窗口
+     * @param productionStart 可回写的首个班次
+     */
+    private void allocateWaitingProduction(LhScheduleContext context, TimedMachineOffRequest request,
+            OffMachineDecision decision, List<LhShiftConfigVO> shifts, LhShiftConfigVO productionStart) {
+        List<LhScheduleResult> originals = request.getProfile().getOriginals();
+        List<LhScheduleResult> proposed = originals.stream()
+                .map(result -> BeanUtil.copyProperties(result, LhScheduleResult.class)).collect(Collectors.toList());
         // 原画像提供真实产能，SKU共享余量限制实际补量；不得挤占其他已保留机台或虚增尾量。
         int quantity = this.resolveProfileQuantity(context, request, productionStart, decision);
         request.getProfile().writePlan(proposed, quantity);
@@ -602,10 +735,6 @@ public class TimedMachineOffShiftService {
             context.getEndingFillBeforeQtyMap().remove(result);
             context.getSharedEmbryoEndingStaggerAllowedOverQtyMap().remove(result);
         }
-        OffMachineDecision actual = this.releaseResolver.resolve(request, decision, shifts,
-                productionStart.getShiftStartDateTime());
-        this.registerReleaseDecision(context, request, actual);
-        return actual;
     }
 
     /**

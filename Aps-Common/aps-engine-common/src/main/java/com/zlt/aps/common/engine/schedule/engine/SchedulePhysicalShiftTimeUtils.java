@@ -11,9 +11,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.Date;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.IntFunction;
 
@@ -37,6 +35,16 @@ public final class SchedulePhysicalShiftTimeUtils {
      * 前一排程日已生产链尾只允许从早班结束边界 CLASS3 向前选择。
      */
     private static final int PREVIOUS_DAY_PREDECESSOR_MAX_SHIFT_ORDER = 3;
+
+    /**
+     * 默认定时滚动触发宽限窗口分钟数（左闭右开 [targetTriggerTime, targetTriggerTime + 5min)）。
+     */
+    public static final int DEFAULT_TIMED_GRACE_MINUTES = 5;
+
+    /**
+     * 主侧物理班次最大序号（1~3 班）。
+     */
+    public static final int PRIMARY_MAX_SHIFT_ORDER = 3;
 
     private static final DateTimeFormatter DATE_TIME_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -396,5 +404,282 @@ public final class SchedulePhysicalShiftTimeUtils {
             normalizedTime = "0" + normalizedTime;
         }
         return LocalTime.parse(normalizedTime);
+    }
+
+    /**
+     * 按触发时间匹配正在进行的物理班（左闭右开 {@code [shiftStart, shiftEnd)}），返回对应主侧批次。
+     *
+     * @param shiftConfigs    班次时间窗口配置集合（需包含 1~3 班）
+     * @param dateStartOffset 首班相对排程日偏移天数
+     * @param zoneId          工厂时区
+     * @param triggerTime     触发时间
+     * @return 命中的主侧窗口；无法匹配时返回 {@code Optional.empty()}
+     */
+    public static Optional<ResolvedPrimaryWindow> resolvePrimaryWindowByTriggerTime(
+            Collection<ScheduleShiftTimeWindowModel> shiftConfigs,
+            int dateStartOffset,
+            ZoneId zoneId,
+            Date triggerTime) {
+        if (shiftConfigs == null || shiftConfigs.isEmpty() || triggerTime == null) {
+            return Optional.empty();
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        Map<Integer, ScheduleShiftTimeWindowModel> primaryMap = indexPrimaryShiftConfigs(shiftConfigs);
+        if (primaryMap.isEmpty()) {
+            return Optional.empty();
+        }
+        LocalDate anchorDate = triggerTime.toInstant().atZone(effectiveZoneId).toLocalDate();
+        for (int dayDelta = -2; dayDelta <= 2; dayDelta++) {
+            Optional<ResolvedPrimaryWindow> matched = findMatchingPrimaryShift(
+                    primaryMap, anchorDate.plusDays(dayDelta), dateStartOffset, effectiveZoneId, triggerTime);
+            if (matched.isPresent()) {
+                return matched;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 按显式指定的目标主侧排程日期与触发时间解析主侧窗口。
+     *
+     * <p>触发时间早于 class1 开始时间时返回 {@code K = 1}（开班前提前重算）；
+     * 命中 class1~3 返回对应班次；达到或晚于 class3 结束时间时返回 {@code Optional.empty()}。</p>
+     *
+     * @param shiftConfigs    班次时间窗口配置集合
+     * @param dateStartOffset 首班相对排程日偏移天数
+     * @param zoneId          工厂时区
+     * @param scheduleDate    显式指定的目标主侧排程日期
+     * @param triggerTime     触发时间
+     * @return 有效主侧窗口；已结束或配置缺失返回 {@code Optional.empty()}
+     */
+    public static Optional<ResolvedPrimaryWindow> resolvePrimaryWindowByExplicitDate(
+            Collection<ScheduleShiftTimeWindowModel> shiftConfigs,
+            int dateStartOffset,
+            ZoneId zoneId,
+            LocalDate scheduleDate,
+            Date triggerTime) {
+        if (shiftConfigs == null || shiftConfigs.isEmpty() || scheduleDate == null || triggerTime == null) {
+            return Optional.empty();
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        Map<Integer, ScheduleShiftTimeWindowModel> primaryMap = indexPrimaryShiftConfigs(shiftConfigs);
+        ScheduleShiftTimeWindowModel class1Config = primaryMap.get(1);
+        if (class1Config == null) {
+            return Optional.empty();
+        }
+        Date[] class1Bounds = resolveShiftWindowSafely(scheduleDate, dateStartOffset, class1Config, effectiveZoneId);
+        if (class1Bounds == null) {
+            return Optional.empty();
+        }
+        if (triggerTime.before(class1Bounds[0])) {
+            return Optional.of(buildResolvedPrimaryWindow(
+                    scheduleDate, 1, class1Bounds[0], class1Bounds[1], class1Bounds[0], effectiveZoneId, null));
+        }
+        return findMatchingPrimaryShift(primaryMap, scheduleDate, dateStartOffset, effectiveZoneId, triggerTime);
+    }
+
+    /**
+     * 在指定排程日的主侧班次（1..3）中查找包含触发时间的班次窗口。
+     */
+    private static Optional<ResolvedPrimaryWindow> findMatchingPrimaryShift(
+            Map<Integer, ScheduleShiftTimeWindowModel> primaryMap,
+            LocalDate scheduleDate,
+            int dateStartOffset,
+            ZoneId effectiveZoneId,
+            Date triggerTime) {
+        for (int shiftOrder = 1; shiftOrder <= PRIMARY_MAX_SHIFT_ORDER; shiftOrder++) {
+            ScheduleShiftTimeWindowModel config = primaryMap.get(shiftOrder);
+            if (config == null) {
+                continue;
+            }
+            Date[] bounds = resolveShiftWindowSafely(scheduleDate, dateStartOffset, config, effectiveZoneId);
+            if (bounds == null) {
+                continue;
+            }
+            if (!triggerTime.before(bounds[0]) && triggerTime.before(bounds[1])) {
+                return Optional.of(buildResolvedPrimaryWindow(
+                        scheduleDate, shiftOrder, bounds[0], bounds[1], triggerTime, effectiveZoneId, null));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 按定时提前偏移分钟数与宽限窗口扫描命中的主侧物理班（左闭右开）。
+     *
+     * @param shiftConfigs    班次时间窗口配置集合
+     * @param dateStartOffset 首班相对排程日偏移天数
+     * @param zoneId          工厂时区
+     * @param triggerTime     定时任务触发时间
+     * @param leadMinutes     提前偏移分钟数（正数提前、0 整点、负数错峰）
+     * @param graceMinutes    宽限窗口分钟数（<= 0 时默认 5 分钟）
+     * @return 命中的主侧窗口列表
+     */
+    public static List<ResolvedPrimaryWindow> resolveTimedPrimaryGraceWindows(
+            Collection<ScheduleShiftTimeWindowModel> shiftConfigs,
+            int dateStartOffset,
+            ZoneId zoneId,
+            Date triggerTime,
+            int leadMinutes,
+            int graceMinutes) {
+        if (shiftConfigs == null || shiftConfigs.isEmpty() || triggerTime == null) {
+            return Collections.emptyList();
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        int effectiveGrace = graceMinutes > 0 ? graceMinutes : DEFAULT_TIMED_GRACE_MINUTES;
+        Map<Integer, ScheduleShiftTimeWindowModel> primaryMap = indexPrimaryShiftConfigs(shiftConfigs);
+        if (primaryMap.isEmpty()) {
+            return Collections.emptyList();
+        }
+        LocalDate anchorDate = triggerTime.toInstant().atZone(effectiveZoneId).toLocalDate();
+        List<ResolvedPrimaryWindow> matched = new ArrayList<>();
+        for (int dayDelta = -2; dayDelta <= 2; dayDelta++) {
+            LocalDate candidateScheduleDate = anchorDate.plusDays(dayDelta);
+            for (int shiftOrder = 1; shiftOrder <= PRIMARY_MAX_SHIFT_ORDER; shiftOrder++) {
+                ScheduleShiftTimeWindowModel config = primaryMap.get(shiftOrder);
+                if (config == null) {
+                    continue;
+                }
+                Date[] bounds = resolveShiftWindowSafely(candidateScheduleDate, dateStartOffset, config, effectiveZoneId);
+                if (bounds == null) {
+                    continue;
+                }
+                LocalDateTime targetLdt = bounds[0].toInstant().atZone(effectiveZoneId)
+                        .toLocalDateTime().minusMinutes(leadMinutes);
+                Date targetTriggerTime = Date.from(targetLdt.atZone(effectiveZoneId).toInstant());
+                Date graceEndTime = Date.from(targetLdt.plusMinutes(effectiveGrace).atZone(effectiveZoneId).toInstant());
+                if (!triggerTime.before(targetTriggerTime) && triggerTime.before(graceEndTime)) {
+                    matched.add(buildResolvedPrimaryWindow(
+                            candidateScheduleDate, shiftOrder, bounds[0], bounds[1],
+                            triggerTime, effectiveZoneId, targetTriggerTime));
+                }
+            }
+        }
+        return matched;
+    }
+
+    /**
+     * 解析指定主侧排程日与目标班次（1..3）的物理窗口（常用于前置滚动定位昨日早班 K = 3）。
+     *
+     * @param shiftConfigs     班次时间窗口配置集合
+     * @param dateStartOffset  首班相对排程日偏移天数
+     * @param zoneId           工厂时区
+     * @param scheduleDate     目标主侧排程日期
+     * @param targetShiftOrder 目标主侧班次序号（1..3）
+     * @param triggerTime      当前触发时间
+     * @return 主侧窗口；配置缺失返回 {@code Optional.empty()}
+     */
+    public static Optional<ResolvedPrimaryWindow> resolvePrimaryShiftWindow(
+            Collection<ScheduleShiftTimeWindowModel> shiftConfigs,
+            int dateStartOffset,
+            ZoneId zoneId,
+            LocalDate scheduleDate,
+            int targetShiftOrder,
+            Date triggerTime) {
+        if (shiftConfigs == null || shiftConfigs.isEmpty() || scheduleDate == null
+                || targetShiftOrder < 1 || targetShiftOrder > PRIMARY_MAX_SHIFT_ORDER) {
+            return Optional.empty();
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        Map<Integer, ScheduleShiftTimeWindowModel> primaryMap = indexPrimaryShiftConfigs(shiftConfigs);
+        ScheduleShiftTimeWindowModel config = primaryMap.get(targetShiftOrder);
+        if (config == null) {
+            return Optional.empty();
+        }
+        Date[] bounds = resolveShiftWindowSafely(scheduleDate, dateStartOffset, config, effectiveZoneId);
+        if (bounds == null) {
+            return Optional.empty();
+        }
+        return Optional.of(buildResolvedPrimaryWindow(
+                scheduleDate, targetShiftOrder, bounds[0], bounds[1], triggerTime, effectiveZoneId, null));
+    }
+
+    /**
+     * 索引 1..3 主侧班次配置。
+     */
+    private static Map<Integer, ScheduleShiftTimeWindowModel> indexPrimaryShiftConfigs(
+            Collection<ScheduleShiftTimeWindowModel> shiftConfigs) {
+        Map<Integer, ScheduleShiftTimeWindowModel> map = new TreeMap<>();
+        for (ScheduleShiftTimeWindowModel config : shiftConfigs) {
+            if (config == null || config.getShiftOrder() == null) {
+                continue;
+            }
+            int shiftOrder = config.getShiftOrder();
+            if (shiftOrder >= 1 && shiftOrder <= PRIMARY_MAX_SHIFT_ORDER) {
+                map.putIfAbsent(shiftOrder, config);
+            }
+        }
+        return map;
+    }
+
+    /**
+     * 安全复用 resolveShiftWindow 计算物理窗口，单条配置异常时返回 null。
+     */
+    private static Date[] resolveShiftWindowSafely(LocalDate scheduleDate,
+                                                   int dateStartOffset,
+                                                   ScheduleShiftTimeWindowModel config,
+                                                   ZoneId zoneId) {
+        try {
+            return resolveShiftWindow(scheduleDate, dateStartOffset, config.getShiftOrder(),
+                    config.getPlanStartTime(), config.getPlanEndTime(), config.getCrossDayFlag(), zoneId);
+        } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * 组装主侧窗口结果对象。
+     */
+    private static ResolvedPrimaryWindow buildResolvedPrimaryWindow(LocalDate primaryScheduleDate,
+                                                                    int startShiftOrder,
+                                                                    Date shiftStart,
+                                                                    Date shiftEnd,
+                                                                    Date triggerTime,
+                                                                    ZoneId zoneId,
+                                                                    Date targetTriggerTime) {
+        ResolvedPrimaryWindow window = new ResolvedPrimaryWindow();
+        window.setPrimaryScheduleDate(primaryScheduleDate);
+        window.setStartShiftOrder(startShiftOrder);
+        window.setShiftStartTime(shiftStart);
+        window.setShiftEndTime(shiftEnd);
+        window.setRecalcStartTime(triggerTime != null && triggerTime.after(shiftStart) ? triggerTime : shiftStart);
+        window.setPhysicalStartDate(shiftStart.toInstant().atZone(zoneId).toLocalDate());
+        window.setTargetTriggerTime(targetTriggerTime);
+        return window;
+    }
+
+    /**
+     * 主侧物理班次解析结果（供胎面/胎侧自动滚动复算定位主侧批次 {@code (primaryScheduleDate, K)}）。
+     */
+    @lombok.Data
+    public static class ResolvedPrimaryWindow {
+        /**
+         * 主侧排程日期 S_primary。
+         */
+        private LocalDate primaryScheduleDate;
+        /**
+         * 主侧起始重算班次 K（1、2 或 3）。
+         */
+        private int startShiftOrder;
+        /**
+         * 班次物理开始时间。
+         */
+        private Date shiftStartTime;
+        /**
+         * 班次物理结束时间。
+         */
+        private Date shiftEndTime;
+        /**
+         * 起始班重算起点 max(shiftStartTime, triggerTime)。
+         */
+        private Date recalcStartTime;
+        /**
+         * 班次物理开始日期（按工厂时区换算，用于库存查询日期）。
+         */
+        private LocalDate physicalStartDate;
+        /**
+         * 定时触发理论触发时刻（shiftStart - leadMinutes）；非定时可为空。
+         */
+        private Date targetTriggerTime;
     }
 }

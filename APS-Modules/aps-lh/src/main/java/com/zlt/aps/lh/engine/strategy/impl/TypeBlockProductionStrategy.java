@@ -3,6 +3,13 @@
  */
 package com.zlt.aps.lh.engine.strategy.impl;
 
+import com.zlt.aps.lh.exception.ScheduleErrorCode;
+
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionDecision;
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionPolicy;
+import com.zlt.aps.lh.engine.strategy.support.MouldResourceAllocationResult;
+import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
+
 import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.service.impl.LhInventoryOverlapResolver;
 import com.zlt.aps.lh.engine.strategy.support.RepairPlanResult;
@@ -25,7 +32,6 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.CleaningTypeEnum;
 import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.api.enums.MachineStopTypeEnum;
-import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.api.enums.LhScheduleSceneTypeEnum;
 import com.zlt.aps.lh.api.enums.SkuScheduleSourceTypeEnum;
@@ -564,7 +570,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                     continue;
                 }
                 // 按天反选与普通新增共用已落实需求，前置复用成功后不再为同一需求反选第三台。
-                if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
+                if (EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku, scheduleDate)
+                        || DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
                         this.lhDailyMouldCalcService, context, sku, scheduleDate)) {
                     continue;
                 }
@@ -1194,8 +1201,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                     this.lhDailyMouldCalcService, context, sku))) {
                 continue;
             }
-            // SYS0311004=0时试制、量试不参与新增排产，定点机台直选同属新增侧入口，一并拦截。
-            if (this.isParamBlockedTrialNewSpecSku(context, sku)) {
+            // 正余量试制量试退出普通实机竞争，定点机台直选同属新增侧入口，一并拦截。
+            if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
                 continue;
             }
             if (LhSpecifyMachineUtil.isLimitSpecifyMachine(context, machineCode, sku.getMaterialCode())) {
@@ -1259,25 +1266,6 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
     }
 
     /**
-     * 判断SKU是否为SYS0311004=0时禁止参与换活字块等新增侧入口的试制、量试SKU。
-     *
-     * <p>硫化参数SYS0311004只控制新增排产：参数关闭时施工阶段为试制（01）、量试（02）的SKU
-     * 不得通过换活字块、定点机台直选等新增侧入口上机，残留SKU统一由S4.5新增排产入口拦截并写未排。
-     * 同物料多状态续作切换属于续作口径，不受该参数限制；续作加机台补偿SKU是S4.4从已排续作SKU
-     * 复制生成的续作衍生产能承接，同样不受该参数限制。</p>
-     *
-     * @param context 排程上下文
-     * @param sku 候选SKU
-     * @return true-参数关闭且属于应拦截的试制、量试SKU；false-放行
-     */
-    private boolean isParamBlockedTrialNewSpecSku(LhScheduleContext context, SkuScheduleDTO sku) {
-        return !PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                && Objects.nonNull(sku)
-                && !sku.isContinuousCompensationSku()
-                && PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku);
-    }
-
-    /**
      * 按月度计划SKU排序结果选择候选首位。
      *
      * @param candidates 候选SKU
@@ -1336,10 +1324,10 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             }
             return false;
         }
-        // SYS0311004=0时试制、量试不参与新增排产，换活字块作为新增侧入口同样拦截。
-        if (this.isParamBlockedTrialNewSpecSku(context, sku)) {
+        // 正余量试制量试退出普通实机竞争，换活字块作为新增侧入口同样拦截。
+        if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
             log.info("换活字块候选跳过, machineCode: {}, candidateMaterialCode: {}, productStatus: {}, "
-                            + "constructionStage: {}, reason: 新增排产试制量试不参与排产（SYS0311004=0）",
+                            + "constructionStage: {}, reason: 试制量试退出普通实机竞争",
                     machine == null ? null : machine.getMachineCode(), sku.getMaterialCode(),
                     sku.getProductStatus(), sku.getConstructionStage());
             return false;
@@ -1436,7 +1424,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
 
     /**
      * 判断当前在机SKU与候选SKU是否允许换活字块。
-     * <p>条件：只要同模具，则允许换活字块，不再要求同胎胚。</p>
+     * <p>条件：实际完整装机组必须适配后料，指定更换组转入正规换模。</p>
      *
      * @param context 排程上下文
      * @param machine 机台
@@ -1461,7 +1449,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                 }
             }
         }
-        // 换活字块关系判定统一走共享工具，保证 S4.4 与 S4.5 使用同一口径：只要同模具即可。
+        // 换活字块关系判定统一走共享工具，保证 S4.4 与 S4.5 使用同一实际完整组口径。
         boolean matched = TypeBlockRelationUtil.canChangeTypeBlock(context, machine, sku);
         if (writeDecisionLog) {
             // 胎胚信息仅作诊断参考，不再参与换活字块准入判定。
@@ -1469,7 +1457,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             String skuEmbryoCode = normalizeCompareToken(sku == null ? null : sku.getEmbryoCode());
             String machineEmbryoDesc = normalizeCompareToken(resolveMachineEmbryoDesc(context, machine));
             String skuEmbryoDesc = normalizeCompareToken(resolveSkuEmbryoDesc(context, sku));
-            log.info("[换活字块匹配判断] 判定口径: 只要同模具。机台编码: {}, 在机SKU: {}, 候选SKU: {}, "
+            log.info("[换活字块匹配判断] 判定口径: 实际完整组及指定偏好。机台编码: {}, 在机SKU: {}, 候选SKU: {}, "
                             + "在机模具号集合: {}, 候选模具号集合: {}, 同模具: {}, 是否可换活字块: {}, "
                             + "参考胎胚信息-在机胎胚代码: {}, 候选胎胚代码: {}, 在机胎胚描述: {}, 候选胎胚描述: {}",
                     machine == null ? null : machine.getMachineCode(),
@@ -1650,7 +1638,10 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             effectiveEstimatedEndTime = forcedRequeueTime;
         }
         // 普通换块只推迟准备时间，不移动原料真实释放时间；历史及独立置换保持原入口。
-        if (!context.isPreviousAlternateAction(sku, machine.getMachineCode())
+        if (context.getJointFirstShiftStart() != null) {
+            effectiveEstimatedEndTime = StructureSwitchSchedulingPolicy.later(
+                    effectiveEstimatedEndTime, context.getJointFirstShiftStart());
+        } else if (!context.isPreviousAlternateAction(sku, machine.getMachineCode())
                 && StringUtils.isBlank(context.getSpecialMaterialSpecifiedMachineCode())) {
             effectiveEstimatedEndTime = NewProductionDateAdmissionPolicy.alignStart(context, effectiveEstimatedEndTime);
         }
@@ -1908,7 +1899,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
     }
 
     /**
-     * 追加换活字块排程结果。
+     * 追加换活字块排程结果，提交前精确校验完整原组，失败时恢复主副侧模具绑定。
      *
      * @param context 排程上下文
      * @param machine 机台
@@ -1936,418 +1927,460 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                 && capture.includes(replayMachineCode) ? capture.prepare(context, sku, release ->
                 this.revalidateTimedMachineOffTypeBlock(context, replayMachineCode, sku, release, shifts,
                         structureSwitchEarlyProductionCandidateDate, isSingleMachine)) : null;
-        if (startTime == null) {
-            recordTypeBlockAppendFailure(failureReason, "换活字块开产时间为空");
+        List<MouldSelectionDecision> decisions = MouldSelectionPolicy.candidates(context, sku, machine, switchStartTime);
+        MouldSelectionDecision selected = decisions.isEmpty() ? null : decisions.get(0);
+        if (selected == null || !MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(selected.getActionType())) {
+            recordTypeBlockAppendFailure(failureReason, ScheduleErrorCode.MOULD_CHANGE_ALLOCATION_FAILED.getLocalizedDescription());
             return false;
         }
-        MachineScheduleDTO pairMachine = resolveWholeSingleControlTypeBlockPair(context, machine, sku, failureReason);
-        boolean wholeSingleControlUnit = Objects.nonNull(pairMachine);
-        if (LhSingleControlMachineUtil.isWholeMachineGranularitySku(context, sku)
-                && LhSingleControlMachineUtil.isConfiguredSingleControlMachine(context, machine.getMachineCode())
-                && !wholeSingleControlUnit) {
+        MouldResourceAllocationResult allocation = context.getMouldResourceContext().tryAllocateExact(
+                sku.getMaterialCode(), machine.getMachineCode(), selected.getMouldCodes(), switchStartTime);
+        if (!allocation.isAllowed()) {
+            recordTypeBlockAppendFailure(failureReason, ScheduleErrorCode.MOULD_CHANGE_ALLOCATION_FAILED.getLocalizedDescription());
             return false;
         }
-        if (wholeSingleControlUnit) {
-            // 双模换活字块必须等待 L/R 两侧都释放，切换和开产时间统一取两侧可用时间的较晚值。
-            Date pairSwitchStartTime = resolveAllowedSwitchStartTime(
-                    context, pairMachine.getMachineCode(), pairMachine.getEstimatedEndTime());
-            switchStartTime = resolveLaterDate(switchStartTime, pairSwitchStartTime);
-            Date pairProductionStartTime = resolveTypeBlockProductionStartTime(
-                    context, pairMachine, sku, pairMachine.getEstimatedEndTime(), switchStartTime, shifts);
-            startTime = resolveLaterDate(startTime, pairProductionStartTime);
-            log.info("双模换活字块等待配对侧释放, primaryMachine: {}, pairMachine: {}, materialCode: {}, "
-                            + "primaryReleaseTime: {}, pairReleaseTime: {}, switchStartTime: {}, productionStartTime: {}",
-                    machine.getMachineCode(), pairMachine.getMachineCode(), sku.getMaterialCode(),
-                    LhScheduleTimeUtil.formatDateTime(machine.getEstimatedEndTime()),
-                    LhScheduleTimeUtil.formatDateTime(pairMachine.getEstimatedEndTime()),
-                    LhScheduleTimeUtil.formatDateTime(switchStartTime),
-                    LhScheduleTimeUtil.formatDateTime(startTime));
-            // 配对侧占用判定必须与等待释放后的真实切换窗口对齐：
-            // 配对侧在机/续作物料以及切换开始前已结束的其他物料结果都不构成占用，
-            // 只有仍占用到切换窗口内的其他物料才阻断双模换活字块。
-            if (hasPairSideConflictingAssignment(context, pairMachine, sku, switchStartTime)) {
-                recordTypeBlockAppendFailure(failureReason, "双模换活字块配对侧已被其他SKU占用");
-                log.info("双模换活字块配对侧在切换窗口内仍被其他SKU占用, primaryMachine: {}, pairMachine: {}, "
-                                + "materialCode: {}, switchStartTime: {}, productionStartTime: {}",
+        MouldResourceAllocationResult pairAllocation = null;
+        boolean mouldCommitted = false;
+        try {
+            if (startTime == null) {
+                recordTypeBlockAppendFailure(failureReason, "换活字块开产时间为空");
+                return false;
+            }
+            MachineScheduleDTO pairMachine = resolveWholeSingleControlTypeBlockPair(context, machine, sku, failureReason);
+            boolean wholeSingleControlUnit = Objects.nonNull(pairMachine);
+            if (LhSingleControlMachineUtil.isWholeMachineGranularitySku(context, sku)
+                    && LhSingleControlMachineUtil.isConfiguredSingleControlMachine(context, machine.getMachineCode())
+                    && !wholeSingleControlUnit) {
+                return false;
+            }
+            if (wholeSingleControlUnit) {
+                // 双模换活字块必须等待 L/R 两侧都释放，切换和开产时间统一取两侧可用时间的较晚值。
+                Date pairSwitchStartTime = resolveAllowedSwitchStartTime(
+                        context, pairMachine.getMachineCode(), pairMachine.getEstimatedEndTime());
+                switchStartTime = resolveLaterDate(switchStartTime, pairSwitchStartTime);
+                Date pairProductionStartTime = resolveTypeBlockProductionStartTime(
+                        context, pairMachine, sku, pairMachine.getEstimatedEndTime(), switchStartTime, shifts);
+                startTime = resolveLaterDate(startTime, pairProductionStartTime);
+                log.info("双模换活字块等待配对侧释放, primaryMachine: {}, pairMachine: {}, materialCode: {}, "
+                                + "primaryReleaseTime: {}, pairReleaseTime: {}, switchStartTime: {}, productionStartTime: {}",
                         machine.getMachineCode(), pairMachine.getMachineCode(), sku.getMaterialCode(),
+                        LhScheduleTimeUtil.formatDateTime(machine.getEstimatedEndTime()),
+                        LhScheduleTimeUtil.formatDateTime(pairMachine.getEstimatedEndTime()),
                         LhScheduleTimeUtil.formatDateTime(switchStartTime),
                         LhScheduleTimeUtil.formatDateTime(startTime));
-                return false;
-            }
-        }
-        if (Objects.nonNull(structureSwitchEarlyProductionCandidateDate)) {
-            /*
-             * 先按理论开产业务日核验共享准入和候选物理机台硬控，再计算胎胚时间下限。
-             * 这样即使胎胚时间把实际开产推到有计划日，历史欠产、结构机台数等原条件
-             * 也不能随时间一起被“推迟掉”；只读核验不会创建临时日计划账本。
-             */
-            String earlyProductionRejectReason = this.evaluateTypeBlockEarlyProductionAdmission(
-                    context, machine, sku, structureSwitchEarlyProductionCandidateDate,
-                    switchStartTime, startTime);
-            if (StringUtils.isNotEmpty(earlyProductionRejectReason)) {
-                this.recordTypeBlockAppendFailure(
-                        failureReason, earlyProductionRejectReason);
-                return false;
-            }
-        }
-        // 正常日计划和提前生产统一执行适用供胚下限，不能因同结构已排续作而提前硫化。
-        Date earliestEmbryoAvailableTime =
-                NewSpecEmbryoAvailableTimeResolver.resolveApplicableEarliestAvailableTime(context, sku);
-        if (Objects.nonNull(structureSwitchEarlyProductionCandidateDate)
-                || (Objects.nonNull(earliestEmbryoAvailableTime)
-                    && earliestEmbryoAvailableTime.after(startTime))) {
-            Date actualProductionStartTime = this.resolveTypeBlockEarlyProductionStartTime(
-                    context, machine, sku, startTime, switchStartTime,
-                    earliestEmbryoAvailableTime, shifts);
-            if (Objects.isNull(actualProductionStartTime)) {
-                this.recordTypeBlockAppendFailure(
-                        failureReason,
-                        NewSpecEmbryoAvailableTimeResolver.OUT_OF_SCHEDULE_WINDOW_REASON);
-                return false;
-            }
-            startTime = actualProductionStartTime;
-            LocalDate actualProductionWorkDate =
-                    this.resolveTypeBlockProductionWorkDate(shifts, startTime);
-            if (Objects.isNull(actualProductionWorkDate)) {
-                this.recordTypeBlockAppendFailure(
-                        failureReason, "胎胚时间约束后的换活字块开产业务日无法解析");
-                return false;
-            }
-            // 在激活提前生产账本前检查已经落实的需求，拒绝新开机台时不产生额外数量副作用。
-            if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
-                    this.lhDailyMouldCalcService, context, sku, actualProductionWorkDate)) {
-                this.recordTypeBlockAppendFailure(failureReason, "前置复用已落实目标机台需求，停止新开机台");
-                return false;
-            }
-            int actualDayPlanQty = this.resolveTypeBlockOriginalDayPlanQty(
-                    context, sku, actualProductionWorkDate);
-            if (actualDayPlanQty <= 0) {
-                /*
-                 * 实际开产业务日仍无原始 dayN 时，继续使用原共享服务激活临时前移账本；
-                 * 若胎胚时间已把生产推到计划日，则只保留理论日只读准入，不得错误前移计划。
-                 */
-                String actualDateRejectReason = this.prepareTypeBlockEarlyProduction(
-                        context, machine, sku, actualProductionWorkDate,
-                        switchStartTime, startTime);
-                if (StringUtils.isNotEmpty(actualDateRejectReason)) {
-                    this.recordTypeBlockAppendFailure(
-                            failureReason, actualDateRejectReason);
+                // 配对侧占用判定必须与等待释放后的真实切换窗口对齐：
+                // 配对侧在机/续作物料以及切换开始前已结束的其他物料结果都不构成占用，
+                // 只有仍占用到切换窗口内的其他物料才阻断双模换活字块。
+                if (hasPairSideConflictingAssignment(context, pairMachine, sku, switchStartTime)) {
+                    recordTypeBlockAppendFailure(failureReason, "双模换活字块配对侧已被其他SKU占用");
+                    log.info("双模换活字块配对侧在切换窗口内仍被其他SKU占用, primaryMachine: {}, pairMachine: {}, "
+                                    + "materialCode: {}, switchStartTime: {}, productionStartTime: {}",
+                            machine.getMachineCode(), pairMachine.getMachineCode(), sku.getMaterialCode(),
+                            LhScheduleTimeUtil.formatDateTime(switchStartTime),
+                            LhScheduleTimeUtil.formatDateTime(startTime));
                     return false;
                 }
             }
-        }
-        // 末端仅首检以真实首检归属日参与需求判断，正式生产时间仍保留窗口末端。
-        if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
-                this.lhDailyMouldCalcService, context, sku,
-                this.resolveTypeBlockCandidateWorkDate(
-                        context, machine, sku, shifts, startTime, switchStartTime))) {
-            this.recordTypeBlockAppendFailure(failureReason, "前置复用已落实目标机台需求，停止新开机台");
-            return false;
-        }
-        // 成型胎胚库存收尾优先按胎胚库存严格控量，避免被零目标或共用胎胚零余量规则提前拦截。
-        boolean embryoStockEndingTargetApplied = getTargetScheduleQtyResolver()
-                .applyEmbryoStockEndingTargetQtyIfNecessary(context, sku, "换活字块");
-        if (sku.resolveTargetScheduleQty() <= 0) {
-            recordTypeBlockAppendFailure(failureReason, "换活字块目标量为0");
-            log.info("换活字块目标量为0，跳过排产, machineCode: {}, materialCode: {}",
-                    machine.getMachineCode(), sku.getMaterialCode());
-            return false;
-        }
-        if (isSharedEmbryoZeroSurplusSku(context, sku)) {
-            recordTypeBlockAppendFailure(failureReason, SHARED_EMBRYO_ZERO_SURPLUS_UNSCHEDULED_REASON);
-            addSharedEmbryoZeroSurplusUnscheduledResult(context, sku);
-            context.getNewSpecSkuList().remove(sku);
-            context.removePendingSkuFromStructureMap(sku);
-            getTargetScheduleQtyResolver().removeActiveEmbryoSku(
-                    context, sku, SHARED_EMBRYO_ZERO_SURPLUS_UNSCHEDULED_REASON);
-            log.info("换活字块共用胎胚余量为0，跳过排产并移出待排队列, machineCode: {}, materialCode: {}, "
-                            + "embryoCode: {}, surplusQty: {}, embryoStock: {}",
-                    machine.getMachineCode(), sku.getMaterialCode(), sku.getEmbryoCode(),
-                    sku.getSurplusQty(), sku.getEmbryoStock());
-            return false;
-        }
-        // 换活字块与新增排产共用历史欠产账本口径，并保留“后续无计划强制收尾”的判断结果。
-        DailyMachineShortageQuotaPlan shortageQuotaPlan =
-                DailyMachineExpansionPlanner.prepareShortageQuota(context, sku, "换活字块");
-        // 保存原目标量和严格目标量标识，换活字块单台试算失败时必须完整恢复，不能污染 S4.5 新增排产。
-        Integer originalTargetScheduleQty = sku.getTargetScheduleQty();
-        int originalRemainingScheduleQty = sku.getRemainingScheduleQty();
-        boolean originalStrictTargetQty = sku.isStrictTargetQty();
-        // 精度前插排必须一次排完整真实余量，保存换活字块目标调整前的统一生产余量口径。
-        int precisionPendingQty = getTargetScheduleQtyResolver()
-                .resolveProductionRemainingQty(context, sku);
-        boolean isEnding = endingJudgmentStrategy.isCurrentWindowEnding(context, sku);
-        boolean smallEndingRuleEnding = isEnding || shortageQuotaPlan.isForceEndingByNoFuturePlan();
-        // S4.4 在正式生成换活字块结果前执行同一前置未排规则，避免提前消费本应进入未排的SKU。
-        if (handlePendingSkuUnscheduledRuleIfNecessary(context, machine, sku, smallEndingRuleEnding,
-                embryoStockEndingTargetApplied, failureReason)) {
-            return false;
-        }
-        boolean typeBlockExpansionContinuation = hasScheduledTypeBlockResult(context, sku);
-        applySingleMachineTypeBlockTargetRule(context, machine, sku, startTime, switchStartTime, shifts,
-                isEnding, isSingleMachine, typeBlockExpansionContinuation, embryoStockEndingTargetApplied);
-        int adoptedTargetQty = sku.resolveTargetScheduleQty();
-        int machineMouldQty = ShiftCapacityResolverUtil.resolveMachineMouldQty(machine);
-        sku.setMouldQty(machineMouldQty);
-        /*
-         * 构建阶段必须直接使用并返回同一份首检时间分摊计划；调用方仅在结果、账本和机台状态
-         * 全部落地后写过程日志。使用容量为1的输出集合，避免正式提交时为了日志重新计算一次
-         * 首检，导致首检计数或班次产能已变化后出现选机、结果、日志三套口径。
-         */
-        List<FirstInspectionAllocationPlan> firstInspectionAllocationPlanOutput =
-                new ArrayList<FirstInspectionAllocationPlan>(1);
-        LhScheduleResult result = buildScheduleResult(
-                context, machine, sku, startTime, switchStartTime, shifts,
-                machineMouldQty, isEnding, earliestEmbryoAvailableTime,
-                firstInspectionAllocationPlanOutput, failureReason);
-        if (result == null || result.getDailyPlanQty() == null || result.getDailyPlanQty() <= 0) {
-            int dailyPlanQty = result == null || result.getDailyPlanQty() == null ? 0 : result.getDailyPlanQty();
-            recordTypeBlockAppendFailure(failureReason, "换活字块结果班次量为0");
-            log.info("换活字块结果班次量为0，跳过落地, machineCode: {}, materialCode: {}, startTime: {}, dailyPlanQty: {}",
-                    machine.getMachineCode(), sku.getMaterialCode(),
-                    LhScheduleTimeUtil.formatDateTime(startTime), dailyPlanQty);
-            if (Objects.nonNull(result)) {
+            if (wholeSingleControlUnit) {
+                List<MouldSelectionDecision> pairChoices = context.getMouldResourceContext().previewSelectionCandidates(
+                        sku, pairMachine, switchStartTime, new LinkedHashSet<>(selected.getMouldCodes()));
+                MouldSelectionDecision pairChoice = pairChoices.isEmpty() ? null : pairChoices.get(0);
+                if (pairChoice == null || !MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(pairChoice.getActionType())) {
+                    recordTypeBlockAppendFailure(failureReason, ScheduleErrorCode.MOULD_CHANGE_ALLOCATION_FAILED.getLocalizedDescription());
+                    return false;
+                }
+                pairAllocation = context.getMouldResourceContext().tryAllocateExact(sku.getMaterialCode(),
+                        pairMachine.getMachineCode(), pairChoice.getMouldCodes(), switchStartTime);
+                if (!pairAllocation.isAllowed()) {
+                    return false;
+                }
+            }
+            if (Objects.nonNull(structureSwitchEarlyProductionCandidateDate)) {
                 /*
-                 * buildScheduleResult 返回 null 表示首检时间分摊在提交计数前已失败，此时没有
-                 * 消费“同班次前2台”序号，不能回滚，否则会误减同机台同班次的既有事件。
-                 * 只有已经生成结果但最终班次量被裁为0时，才回滚本次已提交的首检计数。
+                 * 先按理论开产业务日核验共享准入和候选物理机台硬控，再计算胎胚时间下限。
+                 * 这样即使胎胚时间把实际开产推到有计划日，历史欠产、结构机台数等原条件
+                 * 也不能随时间一起被“推迟掉”；只读核验不会创建临时日计划账本。
                  */
-                this.rollbackTypeBlockFirstInspectionSequence(
+                String earlyProductionRejectReason = this.evaluateTypeBlockEarlyProductionAdmission(
+                        context, machine, sku, structureSwitchEarlyProductionCandidateDate,
+                        switchStartTime, startTime);
+                if (StringUtils.isNotEmpty(earlyProductionRejectReason)) {
+                    this.recordTypeBlockAppendFailure(
+                            failureReason, earlyProductionRejectReason);
+                    return false;
+                }
+            }
+            // 正常日计划和提前生产统一执行适用供胚下限，不能因同结构已排续作而提前硫化。
+            Date earliestEmbryoAvailableTime =
+                    NewSpecEmbryoAvailableTimeResolver.resolveApplicableEarliestAvailableTime(context, sku);
+            if (Objects.nonNull(structureSwitchEarlyProductionCandidateDate)
+                    || (Objects.nonNull(earliestEmbryoAvailableTime)
+                        && earliestEmbryoAvailableTime.after(startTime))) {
+                Date actualProductionStartTime = this.resolveTypeBlockEarlyProductionStartTime(
+                        context, machine, sku, startTime, switchStartTime,
+                        earliestEmbryoAvailableTime, shifts);
+                if (Objects.isNull(actualProductionStartTime)) {
+                    this.recordTypeBlockAppendFailure(
+                            failureReason,
+                            NewSpecEmbryoAvailableTimeResolver.OUT_OF_SCHEDULE_WINDOW_REASON);
+                    return false;
+                }
+                startTime = actualProductionStartTime;
+                LocalDate actualProductionWorkDate =
+                        this.resolveTypeBlockProductionWorkDate(shifts, startTime);
+                if (Objects.isNull(actualProductionWorkDate)) {
+                    this.recordTypeBlockAppendFailure(
+                            failureReason, "胎胚时间约束后的换活字块开产业务日无法解析");
+                    return false;
+                }
+                // 在激活提前生产账本前检查已经落实的需求，拒绝新开机台时不产生额外数量副作用。
+                if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
+                        this.lhDailyMouldCalcService, context, sku, actualProductionWorkDate)) {
+                    this.recordTypeBlockAppendFailure(failureReason, "前置复用已落实目标机台需求，停止新开机台");
+                    return false;
+                }
+                int actualDayPlanQty = this.resolveTypeBlockOriginalDayPlanQty(
+                        context, sku, actualProductionWorkDate);
+                if (actualDayPlanQty <= 0) {
+                    /*
+                     * 实际开产业务日仍无原始 dayN 时，继续使用原共享服务激活临时前移账本；
+                     * 若胎胚时间已把生产推到计划日，则只保留理论日只读准入，不得错误前移计划。
+                     */
+                    String actualDateRejectReason = this.prepareTypeBlockEarlyProduction(
+                            context, machine, sku, actualProductionWorkDate,
+                            switchStartTime, startTime);
+                    if (StringUtils.isNotEmpty(actualDateRejectReason)) {
+                        this.recordTypeBlockAppendFailure(
+                                failureReason, actualDateRejectReason);
+                        return false;
+                    }
+                }
+            }
+            // 末端仅首检以真实首检归属日参与需求判断，正式生产时间仍保留窗口末端。
+            LocalDate occupiedDate = this.resolveTypeBlockCandidateWorkDate(
+                    context, machine, sku, shifts, startTime, switchStartTime);
+            if (EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku, occupiedDate)) {
+                this.recordTypeBlockAppendFailure(failureReason, "续作提前增机实际开产日已达月计划机台数");
+                return false;
+            }
+            if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
+                    this.lhDailyMouldCalcService, context, sku, occupiedDate)) {
+                this.recordTypeBlockAppendFailure(failureReason, "前置复用已落实目标机台需求，停止新开机台");
+                return false;
+            }
+            // 成型胎胚库存收尾优先按胎胚库存严格控量，避免被零目标或共用胎胚零余量规则提前拦截。
+            boolean embryoStockEndingTargetApplied = getTargetScheduleQtyResolver()
+                    .applyEmbryoStockEndingTargetQtyIfNecessary(context, sku, "换活字块");
+            if (sku.resolveTargetScheduleQty() <= 0) {
+                recordTypeBlockAppendFailure(failureReason, "换活字块目标量为0");
+                log.info("换活字块目标量为0，跳过排产, machineCode: {}, materialCode: {}",
+                        machine.getMachineCode(), sku.getMaterialCode());
+                return false;
+            }
+            if (isSharedEmbryoZeroSurplusSku(context, sku)) {
+                recordTypeBlockAppendFailure(failureReason, SHARED_EMBRYO_ZERO_SURPLUS_UNSCHEDULED_REASON);
+                addSharedEmbryoZeroSurplusUnscheduledResult(context, sku);
+                context.getNewSpecSkuList().remove(sku);
+                context.removePendingSkuFromStructureMap(sku);
+                getTargetScheduleQtyResolver().removeActiveEmbryoSku(
+                        context, sku, SHARED_EMBRYO_ZERO_SURPLUS_UNSCHEDULED_REASON);
+                log.info("换活字块共用胎胚余量为0，跳过排产并移出待排队列, machineCode: {}, materialCode: {}, "
+                                + "embryoCode: {}, surplusQty: {}, embryoStock: {}",
+                        machine.getMachineCode(), sku.getMaterialCode(), sku.getEmbryoCode(),
+                        sku.getSurplusQty(), sku.getEmbryoStock());
+                return false;
+            }
+            // 换活字块与新增排产共用历史欠产账本口径，并保留“后续无计划强制收尾”的判断结果。
+            DailyMachineShortageQuotaPlan shortageQuotaPlan =
+                    DailyMachineExpansionPlanner.prepareShortageQuota(context, sku, "换活字块");
+            // 保存原目标量和严格目标量标识，换活字块单台试算失败时必须完整恢复，不能污染 S4.5 新增排产。
+            Integer originalTargetScheduleQty = sku.getTargetScheduleQty();
+            int originalRemainingScheduleQty = sku.getRemainingScheduleQty();
+            boolean originalStrictTargetQty = sku.isStrictTargetQty();
+            // 精度前插排必须一次排完整真实余量，保存换活字块目标调整前的统一生产余量口径。
+            int precisionPendingQty = getTargetScheduleQtyResolver()
+                    .resolveProductionRemainingQty(context, sku);
+            boolean isEnding = endingJudgmentStrategy.isCurrentWindowEnding(context, sku);
+            boolean smallEndingRuleEnding = isEnding || shortageQuotaPlan.isForceEndingByNoFuturePlan();
+            // S4.4 在正式生成换活字块结果前执行同一前置未排规则，避免提前消费本应进入未排的SKU。
+            if (handlePendingSkuUnscheduledRuleIfNecessary(context, machine, sku, smallEndingRuleEnding,
+                    embryoStockEndingTargetApplied, failureReason)) {
+                return false;
+            }
+            boolean typeBlockExpansionContinuation = hasScheduledTypeBlockResult(context, sku);
+            applySingleMachineTypeBlockTargetRule(context, machine, sku, startTime, switchStartTime, shifts,
+                    isEnding, isSingleMachine, typeBlockExpansionContinuation, embryoStockEndingTargetApplied);
+            int adoptedTargetQty = sku.resolveTargetScheduleQty();
+            int machineMouldQty = ShiftCapacityResolverUtil.resolveMachineMouldQty(machine);
+            sku.setMouldQty(machineMouldQty);
+            /*
+             * 构建阶段必须直接使用并返回同一份首检时间分摊计划；调用方仅在结果、账本和机台状态
+             * 全部落地后写过程日志。使用容量为1的输出集合，避免正式提交时为了日志重新计算一次
+             * 首检，导致首检计数或班次产能已变化后出现选机、结果、日志三套口径。
+             */
+            List<FirstInspectionAllocationPlan> firstInspectionAllocationPlanOutput =
+                    new ArrayList<FirstInspectionAllocationPlan>(1);
+            LhScheduleResult result = buildScheduleResult(
+                    context, machine, sku, startTime, switchStartTime, shifts,
+                    machineMouldQty, isEnding, earliestEmbryoAvailableTime,
+                    firstInspectionAllocationPlanOutput, failureReason);
+            if (result == null || result.getDailyPlanQty() == null || result.getDailyPlanQty() <= 0) {
+                int dailyPlanQty = result == null || result.getDailyPlanQty() == null ? 0 : result.getDailyPlanQty();
+                recordTypeBlockAppendFailure(failureReason, "换活字块结果班次量为0");
+                log.info("换活字块结果班次量为0，跳过落地, machineCode: {}, materialCode: {}, startTime: {}, dailyPlanQty: {}",
+                        machine.getMachineCode(), sku.getMaterialCode(),
+                        LhScheduleTimeUtil.formatDateTime(startTime), dailyPlanQty);
+                if (Objects.nonNull(result)) {
+                    /*
+                     * buildScheduleResult 返回 null 表示首检时间分摊在提交计数前已失败，此时没有
+                     * 消费“同班次前2台”序号，不能回滚，否则会误减同机台同班次的既有事件。
+                     * 只有已经生成结果但最终班次量被裁为0时，才回滚本次已提交的首检计数。
+                     */
+                    this.rollbackTypeBlockFirstInspectionSequence(
+                            context, machine, sku, switchStartTime, startTime,
+                            shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
+                }
+                sku.setTargetScheduleQty(originalTargetScheduleQty);
+                sku.setRemainingScheduleQty(originalRemainingScheduleQty);
+                sku.setStrictTargetQty(originalStrictTargetQty);
+                return false;
+            }
+            FirstInspectionAllocationPlan preparedInspection = context.getFirstInspectionResultPlanMap().get(result);
+            if (Objects.nonNull(preparedInspection)
+                    && (Objects.nonNull(preparedInspection.getEquipmentPlanId())
+                    || Objects.nonNull(EmbryoSupplyNewMachineLimitPolicy.resolveSource(context, sku)))
+                    && preparedInspection.getInspectionEndTime().after(startTime)) {
+                startTime = preparedInspection.getInspectionEndTime();
+            }
+            result.setScheduleType(ScheduleTypeEnum.TYPE_BLOCK.getCode());
+            result.setIsChangeMould(YES_FLAG);
+            result.setIsTypeBlock(YES_FLAG);
+            result.setMouldCode(resolveTypeBlockActualMouldCode(context, machine, sku));
+            // 换活字块虽然不是新增规格换模，但下游换模计划仍按真实切换开始时间生成。
+            result.setMouldChangeStartTime(switchStartTime);
+            result.setIsEnd(isEnding ? YES_FLAG : NO_FLAG);
+
+            // 换活字块结果即便非收尾，也必须补齐可计算完工时刻，避免结果校验失败。
+            Date actualCompletionTime = resolveActualCompletionTime(context, result);
+            if (actualCompletionTime == null) {
+                recordTypeBlockAppendFailure(failureReason, "换活字块实际完工时间为空");
+                log.info("换活字块实际完工时间为空，跳过落地, machineCode: {}, materialCode: {}, startTime: {}, dailyPlanQty: {}",
+                        machine.getMachineCode(), sku.getMaterialCode(),
+                        LhScheduleTimeUtil.formatDateTime(startTime), result.getDailyPlanQty());
+                rollbackTypeBlockFirstInspectionSequence(
                         context, machine, sku, switchStartTime, startTime,
                         shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
+                return false;
             }
-            sku.setTargetScheduleQty(originalTargetScheduleQty);
-            sku.setRemainingScheduleQty(originalRemainingScheduleQty);
-            sku.setStrictTargetQty(originalStrictTargetQty);
-            return false;
-        }
-        FirstInspectionAllocationPlan preparedInspection = context.getFirstInspectionResultPlanMap().get(result);
-        if (Objects.nonNull(preparedInspection)
-                && (Objects.nonNull(preparedInspection.getEquipmentPlanId())
-                || Objects.nonNull(EmbryoSupplyNewMachineLimitPolicy.resolveSource(context, sku)))
-                && preparedInspection.getInspectionEndTime().after(startTime)) {
-            startTime = preparedInspection.getInspectionEndTime();
-        }
-        result.setScheduleType(ScheduleTypeEnum.TYPE_BLOCK.getCode());
-        result.setIsChangeMould(YES_FLAG);
-        result.setIsTypeBlock(YES_FLAG);
-        result.setMouldCode(resolveTypeBlockActualMouldCode(context, machine, sku));
-        // 换活字块虽然不是新增规格换模，但下游换模计划仍按真实切换开始时间生成。
-        result.setMouldChangeStartTime(switchStartTime);
-        result.setIsEnd(isEnding ? YES_FLAG : NO_FLAG);
+            result.setSpecEndTime(actualCompletionTime);
+            result.setTdaySpecEndTime(actualCompletionTime);
+            applyTypeBlockCleaningAnalysis(context, result, shifts);
 
-        // 换活字块结果即便非收尾，也必须补齐可计算完工时刻，避免结果校验失败。
-        Date actualCompletionTime = resolveActualCompletionTime(context, result);
-        if (actualCompletionTime == null) {
-            recordTypeBlockAppendFailure(failureReason, "换活字块实际完工时间为空");
-            log.info("换活字块实际完工时间为空，跳过落地, machineCode: {}, materialCode: {}, startTime: {}, dailyPlanQty: {}",
-                    machine.getMachineCode(), sku.getMaterialCode(),
-                    LhScheduleTimeUtil.formatDateTime(startTime), result.getDailyPlanQty());
-            rollbackTypeBlockFirstInspectionSequence(
-                    context, machine, sku, switchStartTime, startTime,
-                    shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
-            return false;
-        }
-        result.setSpecEndTime(actualCompletionTime);
-        result.setTdaySpecEndTime(actualCompletionTime);
-        applyTypeBlockCleaningAnalysis(context, result, shifts);
-
-        LhScheduleResult pairResult = wholeSingleControlUnit
-                ? buildWholeSingleControlTypeBlockPairResult(
-                context, result, pairMachine, sku, machineMouldQty, shifts)
-                : null;
-        if (StructureSwitchSchedulingPolicy.isEnabled(context) && Objects.nonNull(pairResult)
-                && context.getStructureSwitchResultPlanMap().containsKey(result)) {
-            context.getStructureSwitchResultPlanMap().put(pairResult, context.getStructureSwitchResultPlanMap().get(result));
-        }
-        if (Objects.nonNull(pairResult) && context.getFirstInspectionResultPlanMap().containsKey(result)) {
-            context.getFirstInspectionResultPlanMap().put(pairResult, context.getFirstInspectionResultPlanMap().get(result));
-        }
-        int precisionPlannedQty = wholeSingleControlUnit
-                ? ShiftFieldUtil.resolveScheduledQty(result) + ShiftFieldUtil.resolveScheduledQty(pairResult)
-                : ShiftFieldUtil.resolveScheduledQty(result);
-        Date precisionCompletionTime = actualCompletionTime;
-        if (Objects.nonNull(pairResult) && Objects.nonNull(pairResult.getSpecEndTime())
-                && pairResult.getSpecEndTime().after(precisionCompletionTime)) {
-            precisionCompletionTime = pairResult.getSpecEndTime();
-        }
-        String precisionRejectReason = getMaintenanceScheduleService()
-                .resolvePrecisionCandidateRejectReason(
-                        context, machine, sku, precisionPendingQty, precisionPlannedQty,
-                        switchStartTime, startTime, precisionCompletionTime,
-                        this.resolveTypeBlockSwitchCompleteTime(context, machine, switchStartTime, startTime),
-                        preparedInspection, ScheduleTypeEnum.TYPE_BLOCK.getCode());
-        if (StringUtils.isNotEmpty(precisionRejectReason)) {
-            recordTypeBlockAppendFailure(failureReason, precisionRejectReason);
-            rollbackTypeBlockFirstInspectionSequence(
-                    context, machine, sku, switchStartTime, startTime,
-                    shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
-            sku.setTargetScheduleQty(originalTargetScheduleQty);
-            sku.setRemainingScheduleQty(originalRemainingScheduleQty);
-            sku.setStrictTargetQty(originalStrictTargetQty);
-            return false;
-        }
-
-        // 换活字块结果按日计划账本回裁，收尾严格截断，避免超产。
-        // 非收尾正规/量试可保留满班补齐口径；成功后的剩余缺口只做换活字块残量审计。
-        DailyQuotaLedgerBaseline precisionQuotaBaseline =
-                DailyQuotaLedgerBaseline.capture(context, sku);
-        FirstInspectionAllocationPlan committedFirstInspectionAllocationPlan =
-                CollectionUtils.isEmpty(firstInspectionAllocationPlanOutput)
-                        ? null : firstInspectionAllocationPlanOutput.get(0);
-        int quotaTrimmedQty = wholeSingleControlUnit
-                ? this.applyWholeSingleControlTypeBlockToDailyQuota(
-                        context, sku, result, pairResult, shifts,
-                        committedFirstInspectionAllocationPlan)
-                : this.applyTypeBlockToDailyQuota(
-                        context, sku, result, shifts,
-                        committedFirstInspectionAllocationPlan, 1);
-        if (quotaTrimmedQty <= 0) {
-            recordTypeBlockAppendFailure(failureReason, "换活字块日计划账本回裁后为0");
-            log.info("换活字块日计划账本回裁后为0, 跳过落地, machineCode: {}, materialCode: {}, 原排产量: {}",
-                    machine.getMachineCode(), sku.getMaterialCode(), result.getDailyPlanQty());
-            // 回裁过程可能已经触碰临时前移 dayN、实际余量或胎胚账本，失败时必须完整恢复。
-            precisionQuotaBaseline.restore(context, sku);
-            rollbackTypeBlockFirstInspectionSequence(
-                    context, machine, sku, switchStartTime, startTime,
-                    shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
-            sku.setTargetScheduleQty(originalTargetScheduleQty);
-            sku.setRemainingScheduleQty(originalRemainingScheduleQty);
-            sku.setStrictTargetQty(originalStrictTargetQty);
-            return false;
-        }
-        int finalPrecisionPlannedQty = wholeSingleControlUnit
-                ? ShiftFieldUtil.resolveScheduledQty(result) + ShiftFieldUtil.resolveScheduledQty(pairResult)
-                : ShiftFieldUtil.resolveScheduledQty(result);
-        Date finalPrecisionCompletionTime = result.getSpecEndTime();
-        if (Objects.nonNull(pairResult) && Objects.nonNull(pairResult.getSpecEndTime())
-                && (Objects.isNull(finalPrecisionCompletionTime)
-                || pairResult.getSpecEndTime().after(finalPrecisionCompletionTime))) {
-            finalPrecisionCompletionTime = pairResult.getSpecEndTime();
-        }
-        String finalPrecisionRejectReason = getMaintenanceScheduleService()
-                .resolvePrecisionCandidateRejectReason(
-                        context, machine, sku, precisionPendingQty, finalPrecisionPlannedQty,
-                        switchStartTime, startTime, finalPrecisionCompletionTime,
-                        this.resolveTypeBlockSwitchCompleteTime(context, machine, switchStartTime, startTime),
-                        preparedInspection, ScheduleTypeEnum.TYPE_BLOCK.getCode());
-        if (StringUtils.isNotEmpty(finalPrecisionRejectReason)) {
-            // dayN回裁可能把原本完整的候选缩成部分数量，必须按扣账前快照恢复，
-            // 禁止以“少排一点”的方式占用精度前空闲时间。
-            precisionQuotaBaseline.restore(context, sku);
-            recordTypeBlockAppendFailure(failureReason, finalPrecisionRejectReason);
-            rollbackTypeBlockFirstInspectionSequence(
-                    context, machine, sku, switchStartTime, startTime,
-                    shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
-            sku.setTargetScheduleQty(originalTargetScheduleQty);
-            sku.setRemainingScheduleQty(originalRemainingScheduleQty);
-            sku.setStrictTargetQty(originalStrictTargetQty);
-            return false;
-        }
-
-        /*
-         * 结果和机台分配尚未提交，此时冻结换活字块选机命中机台的前序 SKU 收尾明细。
-         * 通用胎胚时间直接读取既有结构 Map；新增排产专用五个字段继续保持为空。
-         */
-        this.fillTypeBlockRealtimeCommonFields(
-                context, sku, machine, result, pairResult);
-        context.getScheduleResultList().add(result);
-        context.getScheduleResultSourceSkuMap().put(result, sku);
-        if (getMaintenanceScheduleService().shouldMarkPrecisionPreInsert(
-                machine, switchStartTime)) {
-            getMaintenanceScheduleService().markPrecisionPreInsertScheduled(
-                    context, machine, result);
-            Date precisionSwitchCompleteTime = resolveTypeBlockSwitchCompleteTime(
-                    context, machine, switchStartTime, startTime);
-            // 供胚门禁可能后移首检，精度前插撤销必须使用本次实际消费的首检计数班次。
-            LhShiftConfigVO precisionInspectionShift = Objects.nonNull(committedFirstInspectionAllocationPlan)
-                    ? committedFirstInspectionAllocationPlan.getCountingShift()
-                    : this.resolveTypeBlockFirstInspectionAttributionShift(
-                            context, sku, shifts, precisionSwitchCompleteTime);
-            if (Objects.nonNull(precisionInspectionShift)) {
-                // 换活字块只消费班次首检顺序，不消费新增规格早/中班首检均衡额度。
-                context.getPrecisionPreInsertInspectionShiftIndexMap().put(
-                        result, precisionInspectionShift.getShiftIndex());
+            LhScheduleResult pairResult = wholeSingleControlUnit
+                    ? buildWholeSingleControlTypeBlockPairResult(
+                    context, result, pairMachine, sku, machineMouldQty, shifts)
+                    : null;
+            if (StructureSwitchSchedulingPolicy.isEnabled(context) && Objects.nonNull(pairResult)
+                    && context.getStructureSwitchResultPlanMap().containsKey(result)) {
+                context.getStructureSwitchResultPlanMap().put(pairResult, context.getStructureSwitchResultPlanMap().get(result));
             }
-            if (Objects.nonNull(pairResult)) {
-                context.getPrecisionPreInsertResultSet().add(pairResult);
+            if (Objects.nonNull(pairResult) && context.getFirstInspectionResultPlanMap().containsKey(result)) {
+                context.getFirstInspectionResultPlanMap().put(pairResult, context.getFirstInspectionResultPlanMap().get(result));
             }
-        }
-        Date switchCompleteTime = resolveTypeBlockSwitchCompleteTime(
-                context, machine, switchStartTime, startTime);
-        RepairPlanResult repairPlanResult = LhRepairPlanScheduleService.resolveForScheduling(
-                context, machine.getMachineCode(), sku, "换活字块结果", machine.getEstimatedEndTime(),
-                switchStartTime, switchCompleteTime);
-        if (repairPlanResult.isPlannedRepairAffectingSwitch()) {
-            // 换活字块结果已通过数量和账本校验后再写过程日志，确保记录对应最终落地时间轴。
-            Date repairProductionReadyTime = repairPlanResult.getProductionNotBefore();
-            StringBuilder repairTimelineDetail = new StringBuilder(256);
-            PriorityTraceLogHelper.appendLine(repairTimelineDetail,
-                    "机台=" + machine.getMachineCode() + ", SKU=" + sku.getMaterialCode()
-                            + ", 切换类型=换活字块");
-            PriorityTraceLogHelper.appendLine(repairTimelineDetail,
-                    "切换开始=" + LhScheduleTimeUtil.formatDateTime(switchStartTime)
-                            + ", 切换结束=" + LhScheduleTimeUtil.formatDateTime(switchCompleteTime));
-            PriorityTraceLogHelper.appendLine(repairTimelineDetail,
-                    "预热分钟数=" + LhScheduleTimeUtil.getCapsulePreheatMinutes(context)
-                            + ", 最早开产=" + LhScheduleTimeUtil.formatDateTime(repairProductionReadyTime)
-                            + ", 实际首个生产=" + LhScheduleTimeUtil.formatDateTime(startTime)
-                            + ", 首检额外等待小时=0");
-            PriorityTraceLogHelper.appendProcessLog(
-                    context, "计划性维修与换活字块重叠时间轴", repairTimelineDetail.toString().trim());
-        }
-        registerMachineAssignment(context, machine.getMachineCode(), result);
-        this.recordTypeBlockScheduledMachineForResult(context, result, shifts);
-        updateMachineState(context, machine, sku, result);
-        this.updateStructureShiftIndexAfterTypeBlockResult(context, result);
-        if (wholeSingleControlUnit) {
-            context.getScheduleResultList().add(pairResult);
-            context.getScheduleResultSourceSkuMap().put(pairResult, sku);
-            registerMachineAssignment(context, pairMachine.getMachineCode(), pairResult);
-            this.recordTypeBlockScheduledMachineForResult(context, pairResult, shifts);
-            updateMachineState(context, pairMachine, sku, pairResult);
-            this.updateStructureShiftIndexAfterTypeBlockResult(context, pairResult);
-            log.info("双模换活字块L/R同步落地, materialCode: {}, primaryMachine: {}, pairMachine: {}, "
-                            + "switchStartTime: {}, productionStartTime: {}, totalScheduledQty: {}",
-                    sku.getMaterialCode(), machine.getMachineCode(), pairMachine.getMachineCode(),
-                    LhScheduleTimeUtil.formatDateTime(switchStartTime),
-                    LhScheduleTimeUtil.formatDateTime(startTime), quotaTrimmedQty);
-        }
-        this.equipmentPlanScheduleService.commitPrecisionInspection(context, result);
-        if (Objects.nonNull(committedFirstInspectionAllocationPlan)) {
+            int precisionPlannedQty = wholeSingleControlUnit
+                    ? ShiftFieldUtil.resolveScheduledQty(result) + ShiftFieldUtil.resolveScheduledQty(pairResult)
+                    : ShiftFieldUtil.resolveScheduledQty(result);
+            Date precisionCompletionTime = actualCompletionTime;
+            if (Objects.nonNull(pairResult) && Objects.nonNull(pairResult.getSpecEndTime())
+                    && pairResult.getSpecEndTime().after(precisionCompletionTime)) {
+                precisionCompletionTime = pairResult.getSpecEndTime();
+            }
+            String precisionRejectReason = getMaintenanceScheduleService()
+                    .resolvePrecisionCandidateRejectReason(
+                            context, machine, sku, precisionPendingQty, precisionPlannedQty,
+                            switchStartTime, startTime, precisionCompletionTime,
+                            this.resolveTypeBlockSwitchCompleteTime(context, machine, switchStartTime, startTime),
+                            preparedInspection, ScheduleTypeEnum.TYPE_BLOCK.getCode());
+            if (StringUtils.isNotEmpty(precisionRejectReason)) {
+                recordTypeBlockAppendFailure(failureReason, precisionRejectReason);
+                rollbackTypeBlockFirstInspectionSequence(
+                        context, machine, sku, switchStartTime, startTime,
+                        shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
+                sku.setTargetScheduleQty(originalTargetScheduleQty);
+                sku.setRemainingScheduleQty(originalRemainingScheduleQty);
+                sku.setStrictTargetQty(originalStrictTargetQty);
+                return false;
+            }
+
+            // 换活字块结果按日计划账本回裁，收尾严格截断，避免超产。
+            // 非收尾正规/量试可保留满班补齐口径；成功后的剩余缺口只做换活字块残量审计。
+            DailyQuotaLedgerBaseline precisionQuotaBaseline =
+                    DailyQuotaLedgerBaseline.capture(context, sku);
+            FirstInspectionAllocationPlan committedFirstInspectionAllocationPlan =
+                    CollectionUtils.isEmpty(firstInspectionAllocationPlanOutput)
+                            ? null : firstInspectionAllocationPlanOutput.get(0);
+            int quotaTrimmedQty = wholeSingleControlUnit
+                    ? this.applyWholeSingleControlTypeBlockToDailyQuota(
+                            context, sku, result, pairResult, shifts,
+                            committedFirstInspectionAllocationPlan)
+                    : this.applyTypeBlockToDailyQuota(
+                            context, sku, result, shifts,
+                            committedFirstInspectionAllocationPlan, 1);
+            if (quotaTrimmedQty <= 0) {
+                recordTypeBlockAppendFailure(failureReason, "换活字块日计划账本回裁后为0");
+                log.info("换活字块日计划账本回裁后为0, 跳过落地, machineCode: {}, materialCode: {}, 原排产量: {}",
+                        machine.getMachineCode(), sku.getMaterialCode(), result.getDailyPlanQty());
+                // 回裁过程可能已经触碰临时前移 dayN、实际余量或胎胚账本，失败时必须完整恢复。
+                precisionQuotaBaseline.restore(context, sku);
+                rollbackTypeBlockFirstInspectionSequence(
+                        context, machine, sku, switchStartTime, startTime,
+                        shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
+                sku.setTargetScheduleQty(originalTargetScheduleQty);
+                sku.setRemainingScheduleQty(originalRemainingScheduleQty);
+                sku.setStrictTargetQty(originalStrictTargetQty);
+                return false;
+            }
+            int finalPrecisionPlannedQty = wholeSingleControlUnit
+                    ? ShiftFieldUtil.resolveScheduledQty(result) + ShiftFieldUtil.resolveScheduledQty(pairResult)
+                    : ShiftFieldUtil.resolveScheduledQty(result);
+            Date finalPrecisionCompletionTime = result.getSpecEndTime();
+            if (Objects.nonNull(pairResult) && Objects.nonNull(pairResult.getSpecEndTime())
+                    && (Objects.isNull(finalPrecisionCompletionTime)
+                    || pairResult.getSpecEndTime().after(finalPrecisionCompletionTime))) {
+                finalPrecisionCompletionTime = pairResult.getSpecEndTime();
+            }
+            String finalPrecisionRejectReason = getMaintenanceScheduleService()
+                    .resolvePrecisionCandidateRejectReason(
+                            context, machine, sku, precisionPendingQty, finalPrecisionPlannedQty,
+                            switchStartTime, startTime, finalPrecisionCompletionTime,
+                            this.resolveTypeBlockSwitchCompleteTime(context, machine, switchStartTime, startTime),
+                            preparedInspection, ScheduleTypeEnum.TYPE_BLOCK.getCode());
+            if (StringUtils.isNotEmpty(finalPrecisionRejectReason)) {
+                // dayN回裁可能把原本完整的候选缩成部分数量，必须按扣账前快照恢复，
+                // 禁止以“少排一点”的方式占用精度前空闲时间。
+                precisionQuotaBaseline.restore(context, sku);
+                recordTypeBlockAppendFailure(failureReason, finalPrecisionRejectReason);
+                rollbackTypeBlockFirstInspectionSequence(
+                        context, machine, sku, switchStartTime, startTime,
+                        shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
+                sku.setTargetScheduleQty(originalTargetScheduleQty);
+                sku.setRemainingScheduleQty(originalRemainingScheduleQty);
+                sku.setStrictTargetQty(originalStrictTargetQty);
+                return false;
+            }
+
             /*
-             * 到此主副结果、日计划账本和机台运行态均已成功提交，才允许记录最终首检分摊。
-             * 失败候选会在前面的回滚分支直接返回，因此不会留下与最终结果不一致的过程日志。
+             * 结果和机台分配尚未提交，此时冻结换活字块选机命中机台的前序 SKU 收尾明细。
+             * 通用胎胚时间直接读取既有结构 Map；新增排产专用五个字段继续保持为空。
              */
-            FirstInspectionQtyUtil.appendCommittedFirstInspectionAllocationProcessLog(
-                    context, result, committedFirstInspectionAllocationPlan,
-                    ScheduleTypeEnum.TYPE_BLOCK.getCode());
+            this.fillTypeBlockRealtimeCommonFields(
+                    context, sku, machine, result, pairResult);
+            context.getScheduleResultList().add(result);
+            context.getScheduleResultSourceSkuMap().put(result, sku);
+            if (getMaintenanceScheduleService().shouldMarkPrecisionPreInsert(
+                    machine, switchStartTime)) {
+                getMaintenanceScheduleService().markPrecisionPreInsertScheduled(
+                        context, machine, result);
+                Date precisionSwitchCompleteTime = resolveTypeBlockSwitchCompleteTime(
+                        context, machine, switchStartTime, startTime);
+                // 供胚门禁可能后移首检，精度前插撤销必须使用本次实际消费的首检计数班次。
+                LhShiftConfigVO precisionInspectionShift = Objects.nonNull(committedFirstInspectionAllocationPlan)
+                        ? committedFirstInspectionAllocationPlan.getCountingShift()
+                        : this.resolveTypeBlockFirstInspectionAttributionShift(
+                                context, sku, shifts, precisionSwitchCompleteTime);
+                if (Objects.nonNull(precisionInspectionShift)) {
+                    // 换活字块只消费班次首检顺序，不消费新增规格早/中班首检均衡额度。
+                    context.getPrecisionPreInsertInspectionShiftIndexMap().put(
+                            result, precisionInspectionShift.getShiftIndex());
+                }
+                if (Objects.nonNull(pairResult)) {
+                    context.getPrecisionPreInsertResultSet().add(pairResult);
+                }
+            }
+            Date switchCompleteTime = resolveTypeBlockSwitchCompleteTime(
+                    context, machine, switchStartTime, startTime);
+            RepairPlanResult repairPlanResult = LhRepairPlanScheduleService.resolveForScheduling(
+                    context, machine.getMachineCode(), sku, "换活字块结果", machine.getEstimatedEndTime(),
+                    switchStartTime, switchCompleteTime);
+            if (repairPlanResult.isPlannedRepairAffectingSwitch()) {
+                // 换活字块结果已通过数量和账本校验后再写过程日志，确保记录对应最终落地时间轴。
+                Date repairProductionReadyTime = repairPlanResult.getProductionNotBefore();
+                StringBuilder repairTimelineDetail = new StringBuilder(256);
+                PriorityTraceLogHelper.appendLine(repairTimelineDetail,
+                        "机台=" + machine.getMachineCode() + ", SKU=" + sku.getMaterialCode()
+                                + ", 切换类型=换活字块");
+                PriorityTraceLogHelper.appendLine(repairTimelineDetail,
+                        "切换开始=" + LhScheduleTimeUtil.formatDateTime(switchStartTime)
+                                + ", 切换结束=" + LhScheduleTimeUtil.formatDateTime(switchCompleteTime));
+                PriorityTraceLogHelper.appendLine(repairTimelineDetail,
+                        "预热分钟数=" + LhScheduleTimeUtil.getCapsulePreheatMinutes(context)
+                                + ", 最早开产=" + LhScheduleTimeUtil.formatDateTime(repairProductionReadyTime)
+                                + ", 实际首个生产=" + LhScheduleTimeUtil.formatDateTime(startTime)
+                                + ", 首检额外等待小时=0");
+                PriorityTraceLogHelper.appendProcessLog(
+                        context, "计划性维修与换活字块重叠时间轴", repairTimelineDetail.toString().trim());
+            }
+            registerMachineAssignment(context, machine.getMachineCode(), result);
+            this.recordTypeBlockScheduledMachineForResult(context, result, shifts);
+            updateMachineState(context, machine, sku, result);
+            this.updateStructureShiftIndexAfterTypeBlockResult(context, result);
+            if (wholeSingleControlUnit) {
+                context.getScheduleResultList().add(pairResult);
+                context.getScheduleResultSourceSkuMap().put(pairResult, sku);
+                registerMachineAssignment(context, pairMachine.getMachineCode(), pairResult);
+                this.recordTypeBlockScheduledMachineForResult(context, pairResult, shifts);
+                updateMachineState(context, pairMachine, sku, pairResult);
+                this.updateStructureShiftIndexAfterTypeBlockResult(context, pairResult);
+                log.info("双模换活字块L/R同步落地, materialCode: {}, primaryMachine: {}, pairMachine: {}, "
+                                + "switchStartTime: {}, productionStartTime: {}, totalScheduledQty: {}",
+                        sku.getMaterialCode(), machine.getMachineCode(), pairMachine.getMachineCode(),
+                        LhScheduleTimeUtil.formatDateTime(switchStartTime),
+                        LhScheduleTimeUtil.formatDateTime(startTime), quotaTrimmedQty);
+            }
+            this.equipmentPlanScheduleService.commitPrecisionInspection(context, result);
+            if (Objects.nonNull(committedFirstInspectionAllocationPlan)) {
+                /*
+                 * 到此主副结果、日计划账本和机台运行态均已成功提交，才允许记录最终首检分摊。
+                 * 失败候选会在前面的回滚分支直接返回，因此不会留下与最终结果不一致的过程日志。
+                 */
+                FirstInspectionQtyUtil.appendCommittedFirstInspectionAllocationProcessLog(
+                        context, result, committedFirstInspectionAllocationPlan,
+                        ScheduleTypeEnum.TYPE_BLOCK.getCode());
+            }
+            int scheduledQty = quotaTrimmedQty;
+            // 换活字块结果可能被“物料+产品状态”实际消费账本裁剪，残量必须同时受目标缺口和账本剩余约束。
+            int remainingQty = resolveTypeBlockResidualQty(
+                    context, sku, adoptedTargetQty, scheduledQty);
+            this.completeSuccessfulTypeBlockSchedule(
+                    context, machine, sku, adoptedTargetQty, scheduledQty,
+                    remainingQty, originalStrictTargetQty);
+            if (StringUtils.equals(YES_FLAG, result.getIsEarlyProduction())) {
+                LocalDate actualProductionDate =
+                        this.resolveTypeBlockProductionWorkDate(shifts, startTime);
+                LhShiftConfigVO actualProductionShift =
+                        NewSpecEmbryoAvailableTimeResolver.resolveProductionShift(
+                                shifts, startTime);
+                earlyProductionRuntimePlanService.recordSuccessfulSchedule(
+                        context, sku, Objects.isNull(structureSwitchEarlyProductionCandidateDate)
+                                ? actualProductionDate : structureSwitchEarlyProductionCandidateDate,
+                        actualProductionDate,
+                        Objects.isNull(actualProductionShift)
+                                ? null : actualProductionShift.getShiftIndex(),
+                        machine.getMachineCode(), scheduledQty, 0);
+            }
+            if (prepared != null) {
+                capture.record(replayMachineCode, result.getMouldChangeStartTime(), prepared);
+            }
+            mouldCommitted = true;
+            return true;
+        } finally {
+            if (!mouldCommitted) {
+                if (pairAllocation != null && pairAllocation.isAllowed()) {
+                    context.getMouldResourceContext().release(sku.getMaterialCode(), pairAllocation);
+                }
+                context.getMouldResourceContext().release(sku.getMaterialCode(), allocation);
+            }
         }
-        int scheduledQty = quotaTrimmedQty;
-        // 换活字块结果可能被“物料+产品状态”实际消费账本裁剪，残量必须同时受目标缺口和账本剩余约束。
-        int remainingQty = resolveTypeBlockResidualQty(
-                context, sku, adoptedTargetQty, scheduledQty);
-        this.completeSuccessfulTypeBlockSchedule(
-                context, machine, sku, adoptedTargetQty, scheduledQty,
-                remainingQty, originalStrictTargetQty);
-        if (StringUtils.equals(YES_FLAG, result.getIsEarlyProduction())) {
-            LocalDate actualProductionDate =
-                    this.resolveTypeBlockProductionWorkDate(shifts, startTime);
-            LhShiftConfigVO actualProductionShift =
-                    NewSpecEmbryoAvailableTimeResolver.resolveProductionShift(
-                            shifts, startTime);
-            earlyProductionRuntimePlanService.recordSuccessfulSchedule(
-                    context, sku, Objects.isNull(structureSwitchEarlyProductionCandidateDate)
-                            ? actualProductionDate : structureSwitchEarlyProductionCandidateDate,
-                    actualProductionDate,
-                    Objects.isNull(actualProductionShift)
-                            ? null : actualProductionShift.getShiftIndex(),
-                    machine.getMachineCode(), scheduledQty, 0);
-        }
-        if (prepared != null) {
-            capture.record(replayMachineCode, result.getMouldChangeStartTime(), prepared);
-        }
-        return true;
     }
 
     /**
@@ -3219,6 +3252,10 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                     .append("，目标班次=class").append(targetShift.getShiftIndex())
                     .append("，目标班次业务日=").append(targetBusinessDate)
                     .toString();
+        }
+        // 当前日物理机台名额已满时，拒绝激活未来日额度。
+        if (EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku, targetBusinessDate)) {
+            return "续作提前增机实际开产日已达月计划机台数";
         }
         StructureMachineLimitDecision structureLimitDecision =
                 structureMachineLimitAdmissionService.evaluate(
@@ -6022,7 +6059,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
     /**
      * 解析换活字块结果实际使用的模具号。
      * <p>换活字块不是更换整副模具，因此不释放在机模具，也不按新SKU重新分配模具；
-     * 结果字段沿用当前机台硫化在机信息中的实际模具号。</p>
+     * 结果字段使用动作前运行态实际模具；本轮先换模再换块时不得读回初始 MES 旧组。</p>
      *
      * @param context 排程上下文
      * @param machine 当前机台
@@ -6036,7 +6073,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             return null;
         }
         int requiredMouldQty = ShiftCapacityResolverUtil.resolveMachineMouldQty(machine);
-        String mouldCode = LhMouldCodeUtil.resolveInMachineMouldCode(context, machine.getMachineCode());
+        String mouldCode = LhMouldCodeUtil.joinMouldCode(MouldSelectionPolicy.actualMoulds(context, machine.getMachineCode()));
         if (StringUtils.isEmpty(mouldCode)) {
             log.info("换活字块结果在机实际模具号为空, machineCode: {}, currentMaterialCode: {}, materialCode: {}, "
                             + "requiredMouldQty: {}",

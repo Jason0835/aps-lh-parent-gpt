@@ -3,9 +3,13 @@
  */
 package com.zlt.aps.lh.engine.strategy.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionDecision;
+import com.zlt.aps.lh.engine.strategy.support.MouldSelectionPolicy;
+
 import com.zlt.aps.lh.util.SandBlastChangeoverSupport;
 import com.zlt.aps.lh.service.impl.StructureSwitchResultSubstitutionCoordinator;
 import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
+import com.zlt.aps.lh.engine.strategy.support.ShortageEndingExpansionPolicy;
 import com.zlt.aps.lh.service.impl.LhInventoryOverlapResolver;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationState;
@@ -834,6 +838,11 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         ShiftFieldUtil.getShiftEndTime(binding.getScheduleResult(), shift.getShiftIndex()));
                 StructureSwitchPlan plan = context.getStructureSwitchResultPlanMap().get(binding.getScheduleResult());
                 if (Objects.nonNull(plan)) {
+                    if (!context.getPreviousAlternateResultPlanMap().containsKey(binding.getScheduleResult())
+                            && StructureSwitchSchedulingPolicy.evaluate(context, plan, binding.getSku(),
+                            binding.getMachineCode(), Collections.singletonMap(shift.getShiftIndex(), 1)) != null) {
+                        continue;
+                    }
                     start = StructureSwitchSchedulingPolicy.later(start, plan.getProductionStart());
                 }
                 if (!start.before(shift.getShiftEndDateTime())) {
@@ -1081,7 +1090,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         // 前置阶段已提交的在机关系继续使用同一结果，不重复选机或占用模具。
         context.getPreScheduledMachineBindingList().stream()
                 .filter(binding -> this.isActiveBindingConsistent(context, binding)).forEach(state::registerBinding);
-        rebuildScheduledMachineCountMap(context, shifts);
+        this.rebuildScheduledMachineCountMap(context);
         Map<String, Integer> unscheduledReasonCountMap = new LinkedHashMap<>(8);
         initializePendingNewSpecSkuTypeCounts(context);
         int scheduledCount = 0;
@@ -1126,7 +1135,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     context, dayContext, state, machineMatch, mouldChangeBalance,
                     inspectionBalance, capacityCalculate, shifts, unscheduledReasonCountMap,
                     newSpecOrderLogSections);
-            finalizeDayDrivenScheduleDay(context, dayContext, state, shifts);
+            this.finalizeDayDrivenScheduleDay(context, dayContext, state);
         }
 
         // 三天新增排产顺序分节合并为一条过程日志，只调整日志输出，不影响新增排产逻辑。
@@ -1175,7 +1184,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         }
         context.setCurrentScheduleDate(toDate(targetDate));
         this.refreshMouldResourceAvailability(context);
-        this.rebuildScheduledMachineCountMap(context, context.getScheduleWindowShifts());
+        this.rebuildScheduledMachineCountMap(context);
         this.initializePendingNewSpecSkuTypeCounts(context);
         List<SkuScheduleDTO> remainingSkus = new ArrayList<>(context.getNewSpecSkuList());
         DayDrivenScheduleState state = new DayDrivenScheduleState(remainingSkus);
@@ -1216,8 +1225,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             throw new IllegalStateException("时间下机负荷预演缺少明确机台范围");
         }
         List<SkuScheduleDTO> pending = context.getNewSpecSkuList().stream()
-                .filter(sku -> PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                        || !PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)).collect(Collectors.toList());
+                .filter(sku -> !PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)).collect(Collectors.toList());
         context.setNewSpecSkuList(pending);
         DayDrivenScheduleState state = new DayDrivenScheduleState(pending);
         context.getPreScheduledMachineBindingList().forEach(state::registerBinding);
@@ -1258,21 +1266,6 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
     }
 
     /**
-     * 识别标准 S4.5 普通选料入口，独立指定、结构处理和班次9沿用各自业务语义。
-     *
-     * @param context 当前入口上下文
-     * @return 当前是否属于本次日期限制范围
-     */
-    private boolean isOrdinaryMachineSkuSelection(LhScheduleContext context) {
-        return ScheduleStepEnum.S4_5_NEW_PRODUCTION.getCode().equals(context.getCurrentStep())
-                && !context.isIsolatedNextShiftPlan()
-                && !context.isStructureSwitchScheduling()
-                && !context.isStructureEndingContinuationScheduling()
-                && Objects.isNull(context.getActivePreviousAlternateEvent())
-                && StringUtils.isBlank(context.getSpecialMaterialSpecifiedMachineCode());
-    }
-
-    /**
      * 统一正式编排、负荷预演和固定重放的普通选料日期准入。
      *
      * @param context 当前入口上下文
@@ -1280,7 +1273,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      * @return 独立入口或非窗口首日允许普通选料
      */
     private boolean isMachineSkuSelectionDateAllowed(LhScheduleContext context, DayScheduleContext dayContext) {
-        return !this.isOrdinaryMachineSkuSelection(context)
+        return !context.isOrdinaryMachineSkuSelection()
                 || NewProductionDateAdmissionPolicy.isAllowed(context, dayContext.getScheduleDate());
     }
 
@@ -1297,7 +1290,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         if (context.isPreviousAlternateAction(sku, machineCode)) {
             return null;
         }
-        boolean restricted = this.isOrdinaryMachineSkuSelection(context)
+        if (context.getJointFirstShiftStart() != null) {
+            return context.getJointFirstShiftStart();
+        }
+        boolean restricted = context.isOrdinaryMachineSkuSelection()
                 || context.isStructureSwitchScheduling()
                 || ScheduleStepEnum.S4_5_4_DEDICATED_SUPPLY_TRANSFER.getCode().equals(context.getCurrentStep())
                 || ContinuationSandBlastRecoveryService.isRecoveryCandidate(sku);
@@ -1311,7 +1307,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      * @param dayContext 当前业务日
      */
     private void initializeMachineSkuSelectionDay(LhScheduleContext context, DayScheduleContext dayContext) {
-        if (this.isOrdinaryMachineSkuSelection(context)) {
+        if (context.isOrdinaryMachineSkuSelection()) {
             // 完整2/3/3窗口中，T日最后一班结束就是T+1夜班起点，不能按自然日零点限制首检。
             dayContext.setSelectionProductionNotBeforeTime(
                     NewProductionDateAdmissionPolicy.resolveNotBeforeTime(context));
@@ -1735,7 +1731,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
          * 提前生产开始前基于正常阶段最新结果重建 Set 去重统计，相当于冻结正常排程结果和资源占用。
          * 提前生产后续只读取该时点之后的真实剩余资源，禁止回调正常阶段重新选机或释放资源。
          */
-        rebuildScheduledMachineCountMap(context, allShifts);
+        this.rebuildScheduledMachineCountMap(context);
         // 已上机不等于后续增机已满足；独立候选保护原机绑定和已有提前生产账本。
         StructureInternalEarlyExpansionPlanner.registerCandidates(
                 context, state, dayContext.getScheduleDate(), this.lhDailyMouldCalcService,
@@ -4964,41 +4960,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      */
     private boolean isActiveBindingConsistent(LhScheduleContext context,
                                               ActiveMachineBinding binding) {
-        if (Objects.isNull(binding)
-                || !containsResultByIdentity(
-                context.getScheduleResultList(), binding.getScheduleResult())) {
-            return false;
-        }
-        MachineScheduleDTO machine =
-                context.getMachineScheduleMap().get(binding.getMachineCode());
-        if (Objects.isNull(machine)
-                || !StringUtils.equals(
-                machine.getCurrentMaterialCode(), binding.getSku().getMaterialCode())) {
-            return false;
-        }
-        if (!binding.hasPairMachine()) {
-            return true;
-        }
-        MachineScheduleDTO pairMachine =
-                context.getMachineScheduleMap().get(binding.getPairMachineCode());
-        return Objects.nonNull(pairMachine)
-                && StringUtils.equals(
-                pairMachine.getCurrentMaterialCode(), binding.getSku().getMaterialCode())
-                && containsResultByIdentity(
-                context.getScheduleResultList(), binding.getPairScheduleResult());
-    }
-
-    private boolean containsResultByIdentity(List<LhScheduleResult> resultList,
-                                             LhScheduleResult targetResult) {
-        if (CollectionUtils.isEmpty(resultList) || Objects.isNull(targetResult)) {
-            return false;
-        }
-        for (LhScheduleResult result : resultList) {
-            if (result == targetResult) {
-                return true;
-            }
-        }
-        return false;
+        return binding != null && binding.isCurrent(context);
     }
 
     /**
@@ -5128,12 +5090,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      * @param context 排程上下文
      * @param dayContext 当前业务日
      * @param state 日驱动状态
-     * @param allShifts 完整窗口班次
      */
     private void finalizeDayDrivenScheduleDay(LhScheduleContext context,
                                               DayScheduleContext dayContext,
-                                              DayDrivenScheduleState state,
-                                              List<LhShiftConfigVO> allShifts) {
+                                              DayDrivenScheduleState state) {
         dayContext.setCurrentPhase(DailySchedulePhase.FINALIZE);
         for (ActiveMachineBinding binding : state.getActiveBindings()) {
             if (!isActiveBindingConsistent(context, binding)) {
@@ -5143,7 +5103,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             binding.setEstimatedEndTime(this.resolveResultEffectiveOccupationEndTime(
                     binding.getScheduleResult()));
         }
-        rebuildScheduledMachineCountMap(context, allShifts);
+        this.rebuildScheduledMachineCountMap(context);
         context.getNewSpecSkuList().clear();
         context.getNewSpecSkuList().addAll(state.getPendingSkuListInOriginalOrder());
         refreshPendingNewSpecSkuTypeCounts(context);
@@ -5413,6 +5373,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 // 保留提交前复核拒绝事实，审计不得将此前合格预演算成已上机。
                 StructureSwitchShiftAudit.recordSubmission(context, dayContext, assignmentPlan,
                         "提交前结构复核拒绝：" + commitStructureLimitDecision.getReason());
+                this.logLogisticsSubmission(context, dayContext, proposal, commitStructureLimitDecision.getReason());
                 failedAssignmentKeySet.add(
                         NewSpecMachineAssignmentPlan.buildStructureLimitAssignmentKey(
                                 assignmentPlan.getMatchResult(),
@@ -5448,6 +5409,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 submissionOutcome = "提交回滚，无新增正量";
             }
             StructureSwitchShiftAudit.recordSubmission(context, dayContext, assignmentPlan, submissionOutcome);
+            this.logLogisticsSubmission(context, dayContext, proposal, submissionOutcome);
             if (commitResult.isStateChanged()) {
                 /*
                  * 只有正式结果或终局状态被保留时，机台、模具、结构、数量和指令视图才发生变化。
@@ -5505,6 +5467,27 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 proposalRoundCache.clearAfterStateChanged();
             }
             roundNo++;
+        }
+    }
+
+    /**
+     * 输出正式竞争的物流提案提交结果，负荷预演不产生正式上机记录。
+     *
+     * @param context 排程上下文
+     * @param dayContext 当前业务日和排程阶段
+     * @param proposal 本轮预演胜出的机台和物料
+     * @param outcome 实际提交结果或结构复核拒绝原因
+     */
+    private void logLogisticsSubmission(LhScheduleContext context, DayScheduleContext dayContext,
+            NewSpecScheduleProposal proposal, String outcome) {
+        if (proposal.getLogisticsMatch() != null && !context.isTimedMachineOffLoadPreview() && log.isInfoEnabled()) {
+            log.info("轻量化物流选料提交, factoryCode={}, batchNo={}, businessDate={}, phase={}, poolDate={}, "
+                            + "shift={}, machine={}, sku={}, status={}, match={}, outcome={}",
+                    context.getFactoryCode(), context.getBatchNo(), dayContext.getScheduleDate(),
+                    dayContext.getCurrentPhase(), proposal.getPoolDate(),
+                    proposal.getAssignmentPlan().getTargetShiftIndex(),
+                    proposal.getMatchResult().getMachine().getMachineCode(), proposal.getCandidate().getSku().getMaterialCode(),
+                    proposal.getCandidate().getSku().getProductStatus(), proposal.getLogisticsMatch(), outcome);
         }
     }
 
@@ -6013,7 +5996,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 ? Math.max(0, candidate.getEarlyProductionPreview().getEffectiveTargetQty())
                 : Math.max(0, this.resolveSchedulableRemainingQty(context, sku));
         // 收尾预演也使用实际机台归整差额，避免奇数预算不足首检时在正式归整前被误拒绝。
-        if (isEnding && dayContext.getCurrentPhase() != DailySchedulePhase.EARLY_PRODUCTION) {
+        if (context.getShortageEndingAttemptQty() == 0 && isEnding
+                && dayContext.getCurrentPhase() != DailySchedulePhase.EARLY_PRODUCTION) {
             remainingQty = this.getTargetScheduleQtyResolver()
                     .previewMachineEndingRemainingQty(context, sku, machine, remainingQty);
         }
@@ -6482,6 +6466,12 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 : StructureSwitchSchedulingPolicy.resolveCommitShifts(context, assignedAvailabilityPlan,
                         this.resolveCommitPlanningShifts(context, dayContext, assignedAvailabilityPlan,
                                 assignmentPlan.getCandidate().getSku()));
+        if (context.getShortageEndingAttemptQty() > 0) {
+            shifts = ShortageEndingExpansionPolicy.productionShifts(context, assignmentPlan);
+            if (shifts.isEmpty()) {
+                return 0;
+            }
+        }
         List<LhShiftConfigVO> preparationShifts = this.resolveCommitPreparationShifts(
                 dayContext, assignmentPlan, shifts);
         Date changeoverBusinessDayEndTime = sourceDayCrossDayPreparation
@@ -6544,7 +6534,9 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             }
             // 续作、换活字块未消费完的 SKU 在此继续参与 S4.5，并统一按小余量优先顺序执行未排判断。
             boolean isEnding = endingJudgmentStrategy.isCurrentWindowEnding(context, sku);
-            boolean forceEndingByNoFuturePlan = prepareNewSpecShortageQuota(context, sku);
+            boolean shortageExpansion = context.getShortageEndingAttemptQty() > 0;
+            boolean forceEndingByNoFuturePlan = !shortageExpansion && prepareNewSpecShortageQuota(context, sku);
+            isEnding = shortageExpansion || isEnding;
             boolean smallEndingSurplusRuleEnding = isEnding;
             if (forceEndingByNoFuturePlan) {
                 // 窗口和月底均无未来计划时，新增按收尾清量处理，目标量允许结合胎胚库存上调。
@@ -6648,7 +6640,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             }
             // 收尾SKU在排产前上调目标量（考虑胎胚库存），非收尾SKU保持按余量计算的目标量
             boolean sharedEmbryoZeroSurplusEnding = false;
-            if (isEnding && !embryoStockEndingTargetApplied) {
+            if (isEnding && !embryoStockEndingTargetApplied && !shortageExpansion) {
                 sharedEmbryoZeroSurplusEnding = getTargetScheduleQtyResolver()
                         .isSharedEmbryoZeroSurplusEnding(context, sku);
                 // 正式提案已明确机台，按真实模数建立总目标，不能用选机前SKU模数冻结奇数上限。
@@ -6698,7 +6690,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     sku.getSurplusQty(), sku.getEmbryoStock(), isEnding,
                     quantityPolicy.isAllowFillStartedShift(), quantityPolicy.isStrictUpperLimit(),
                     quantityPolicy.isFullRunForNonTailMachine());
-            if (shouldSkipNewSpecBecauseContinuousSatisfiesOriginalDayMinimum(context, sku, quantityPolicy)) {
+            if (!shortageExpansion && shouldSkipNewSpecBecauseContinuousSatisfiesOriginalDayMinimum(context, sku, quantityPolicy)) {
                 removeCurrentNewSpecSku(context, iterator, sku);
                 state.complete(sku);
                 continue;
@@ -6929,12 +6921,12 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                  * 必须放在候选选择之前，避免“先排一台再停止”在多轮次/多实例下仍多开机台。
                  */
                 // 前置复用已经落实的需求不能被普通、定点或按天换活字块数量策略重新打开。
-                if (DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
+                if (!shortageExpansion && DailyMachineExpansionPlanner.isPreScheduledMachineDemandSatisfied(
                         this.lhDailyMouldCalcService, context, sku, dayContext.getScheduleDate())) {
                     dailyDeferredReason = "前置复用已落实目标机台需求，停止新开机台";
                     break;
                 }
-                if (this.shouldApplyDayNMachineCountCap(quantityPolicy)
+                if (!shortageExpansion && this.shouldApplyDayNMachineCountCap(quantityPolicy)
                         && isNewSpecDayNMachineCountCapReached(
                         context, sku, dayContext.getScheduleDate())) {
                     // 已达上限时不再尝试任何新增机台；本轮未形成结果，交由 !scheduled 分支
@@ -7219,6 +7211,15 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                  */
                 NewSpecMachineAvailabilityPlan selectedAvailabilityPlan =
                         candidateAvailabilityPlanMap.get(machineCode);
+                // 计件首检占用所属的业务日可能与换模日不同，先按已冻结的时间轴拒绝满额新机。
+                LocalDate candidateWorkDate = selectedAvailabilityPlan == null ? dayContext.getScheduleDate()
+                        : this.resolveShiftWorkDate(selectedAvailabilityPlan.getProductionOccupationShift());
+                if (EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku, candidateWorkDate)) {
+                    dailyDeferredReason = "续作提前增机实际开产日已达月计划机台数";
+                    excludedMachineCodes.add(machineCode);
+                    candidateCache.removeMachine(machineCode);
+                    continue;
+                }
                 Date releasedContinuationReuseStartTime =
                         Objects.isNull(selectedAvailabilityPlan)
                                 ? null : this.resolveReleasedContinuationReuseStartTime(
@@ -7248,13 +7249,18 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         ? selectedAvailabilityPlan.getChangeoverStartTime()
                         : LhScheduleTimeUtil.resolveDayResourceReferenceTime(
                                 context, dayContext.getDayShifts().get(0).getWorkDate(), candidateMachine);
-                MouldResourceAllocationResult continuationReusePreviewResult =
-                        this.previewMouldResourceForAddMachine(context, sku, candidateMachine, mouldResourceReferenceTime);
-                MouldResourceAllocationResult pairContinuationReusePreviewResult =
-                        wholeSingleControlUnit
-                                ? this.previewMouldResourceForAddMachine(
-                                context, sku, pairSingleControlMachine, mouldResourceReferenceTime)
-                                : null;
+                MouldResourceAllocationResult continuationReusePreviewResult;
+                MouldResourceAllocationResult pairContinuationReusePreviewResult;
+                // 原模重启判定必须使用同一选定组合，否则默认模具可能将指定换模误改为续作。
+                Map<String, MouldSelectionDecision> selectedMoulds = selectedAvailabilityPlan == null
+                        ? context.getActiveMouldSelections() : selectedAvailabilityPlan.getMouldSelections();
+                try (MouldSelectionPolicy.Scope selectionScope = MouldSelectionPolicy.decisionScope(context, selectedMoulds)) {
+                    continuationReusePreviewResult = this.previewMouldResourceForAddMachine(
+                            context, sku, candidateMachine, mouldResourceReferenceTime);
+                    pairContinuationReusePreviewResult = wholeSingleControlUnit
+                            ? this.previewMouldResourceForAddMachine(context, sku, pairSingleControlMachine, mouldResourceReferenceTime)
+                            : null;
+                }
                 /*
                  * 不在续作阶段提前锁定机台。只有轮到当前SKU、原续作机台仍在当轮
                  * 真实候选集中并被选中后，才校验“同物料+同产品状态+原机台整套模具未变”。
@@ -7291,7 +7297,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                  * 已在上方识别为无换模续作，禁止再落成换活字块或正规换模。
                  */
                 boolean isTypeBlockRelation = !takeoverWithoutMouldChange
-                        && this.resolvePreviousAlternateTypeBlock(context, candidateMachine, sku);
+                        && (selectedAvailabilityPlan != null && selectedAvailabilityPlan.getMouldSelections().containsKey(machineCode)
+                        ? MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(
+                                selectedAvailabilityPlan.getMouldSelections().get(machineCode).getActionType())
+                        : this.resolvePreviousAlternateTypeBlock(context, candidateMachine, sku));
                 String inspectionScheduleTypeCode = isTypeBlockRelation
                         ? ScheduleTypeEnum.TYPE_BLOCK.getCode()
                         : releasedContinuationReuse
@@ -7324,7 +7333,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                                 continuationReusePreviewResult.getAllocatedMouldCodeList(), mouldResourceReferenceTime)
                         : tryAllocateMouldResourceForAddMachine(
                         context, sku, candidateMachine,
-                        originalAddMachineCount, actualAllowedAddMachineCount, mouldResourceReferenceTime);
+                        originalAddMachineCount, actualAllowedAddMachineCount, mouldResourceReferenceTime, selectedAvailabilityPlan);
                 MouldResourceAllocationResult pairMouldResourceAllocationResult = null;
                 if (!mouldResourceAllocationResult.isAllowed()) {
                     context.getShiftRemarkRuntime().recordMould(context, sku, mouldResourceAllocationResult, "NEW_SPEC_ALLOCATION");
@@ -7350,7 +7359,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                                     pairContinuationReusePreviewResult.getAllocatedMouldCodeList(), mouldResourceReferenceTime)
                             : tryAllocateMouldResourceForAddMachine(
                             context, sku, pairSingleControlMachine,
-                            originalAddMachineCount, actualAllowedAddMachineCount, mouldResourceReferenceTime);
+                            originalAddMachineCount, actualAllowedAddMachineCount, mouldResourceReferenceTime, selectedAvailabilityPlan);
                     if (!pairMouldResourceAllocationResult.isAllowed()) {
                         context.getShiftRemarkRuntime().recordMould(context, sku, pairMouldResourceAllocationResult, "NEW_SPEC_ALLOCATION");
                         rollbackMouldResourceAllocation(context, sku, mouldResourceAllocationResult);
@@ -7384,7 +7393,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 Date machineReadyTime = Objects.nonNull(selectedAvailabilityPlan)
                         ? selectedAvailabilityPlan.getMachineReadyTime()
                         : capacityCalculate.calculateStartTime(context, machineCode, endingTime);
-                List<LhShiftConfigVO> schedulingShifts = releasedContinuationReuse
+                List<LhShiftConfigVO> schedulingShifts = !shortageExpansion && releasedContinuationReuse
                         && Objects.isNull(assignmentPlan.getStructureSwitchShift())
                         ? this.resolveReleasedContinuationReuseShifts(dayContext)
                         : shifts;
@@ -7669,7 +7678,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                             MouldResourceAllocationResult reallocatedMouldResult =
                                     tryAllocateMouldResourceForAddMachine(
                                             context, sku, candidateMachine, originalAddMachineCount,
-                                            actualAllowedAddMachineCount, mouldChangeStartTime);
+                                            actualAllowedAddMachineCount, mouldChangeStartTime, selectedAvailabilityPlan);
                             if (!reallocatedMouldResult.isAllowed()) {
                                 context.getShiftRemarkRuntime().recordMould(context, sku, reallocatedMouldResult, "NEW_SPEC_ALLOCATION");
                                 excludedMachineCodes.add(machineCode);
@@ -7696,7 +7705,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                                 MouldResourceAllocationResult reallocatedPairMouldResult =
                                         tryAllocateMouldResourceForAddMachine(
                                                 context, sku, pairSingleControlMachine, originalAddMachineCount,
-                                                actualAllowedAddMachineCount, mouldChangeStartTime);
+                                                actualAllowedAddMachineCount, mouldChangeStartTime, selectedAvailabilityPlan);
                                 if (!reallocatedPairMouldResult.isAllowed()) {
                                     context.getShiftRemarkRuntime().recordMould(context, sku, reallocatedPairMouldResult, "NEW_SPEC_ALLOCATION");
                                     rollbackMouldResourceAllocation(
@@ -8270,19 +8279,26 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 Date actualFirstTime = firstInspectionAllocationPlan != null && firstInspectionAllocationPlan.isValid()
                         && firstInspectionAllocationPlan.getInspectionQty() > 0
                         ? firstInspectionAllocationPlan.getInspectionStartTime() : quantityStartTime;
-                LhShiftConfigVO actualFirstShift = sku.isEndingDeferredExpansion()
+                boolean earlyContinuation = EarlyProductionChecker.resolveEarlyContinuationMachineCap(
+                        context, sku, dayContext.getScheduleDate()) != null;
+                LhShiftConfigVO actualFirstShift = sku.isEndingDeferredExpansion() || earlyContinuation
                         ? NewSpecEmbryoAvailableTimeResolver.resolveProductionShift(
                         context.getScheduleWindowShifts(), actualFirstTime) : null;
                 LocalDate actualFirstDate = actualFirstShift == null ? null
                         : actualFirstShift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
-                if (!SkuEndingDeferredExpansionPolicy.allowsProposal(
+                // 正式首检或生产时刻顺延后重新核对归属日，沿同一失败分支退回本次预约。
+                boolean earlyDayFull = earlyContinuation && (actualFirstDate == null
+                        || (!actualFirstDate.equals(candidateWorkDate)
+                        && EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku, actualFirstDate)));
+                if (earlyDayFull || !SkuEndingDeferredExpansionPolicy.allowsProposal(
                         context, sku, dayContext.getScheduleDate(), actualFirstDate)) {
                     inspectionBalance.rollbackInspection(context, inspectionTime);
                     rollbackMouldChangeAllocation(context, sku, mouldChangeBalance, mouldChangeStartTime);
                     rollbackMouldResourceAllocation(context, sku, mouldResourceAllocationResult, pairMouldResourceAllocationResult);
                     excludedMachineCodes.add(machineCode);
                     candidateCache.removeMachine(machineCode);
-                    dailyDeferredReason = "SKU收尾延期增机实际开产日期须为当前首个可排业务日";
+                    dailyDeferredReason = earlyDayFull ? "续作提前增机实际开产日无可用月计划机台名额"
+                            : "SKU收尾延期增机实际开产日期须为当前首个可排业务日";
                     continue;
                 }
                 int candidateTargetQty = resolveCandidateTargetQty(
@@ -8376,7 +8392,13 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         ? maxQtyToWindowEnd
                         : resolveMachinePlanQty(context, sku, quantityPolicy, role, segment,
                                 candidateTargetQty, totalScheduledQty, maxQtyToWindowEnd, runtimeShiftCapacity);
-                if (!singleMachineWindowFill) {
+                if (shortageExpansion) {
+                    // 整机双侧各自生成结果，单侧预算先取整，奇数尾条保留未排。
+                    int sideBudget = wholeSingleControlUnit
+                            ? context.getShortageEndingAttemptQty() / 2 : context.getShortageEndingAttemptQty();
+                    machinePlanQty = Math.min(sideBudget, maxQtyToWindowEnd);
+                    machinePlanQty -= machinePlanQty % Math.max(1, machineMouldQty);
+                } else if (!singleMachineWindowFill) {
                     machinePlanQty = resolveDynamicMachinePlanQtyByDailyCapacity(
                             context, sku, candidates, excludedMachineCodes, quantityPolicy, segment,
                             candidateMachine, schedulingShifts, capacityCalculate, candidateTargetQty,
@@ -8589,8 +8611,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 // 后续失败、继续下一台或本 SKU 结束时必须恢复到业务目标，避免污染后续候选机台。
                 dynamicTargetQty = candidateTargetQty;
                 sku.setTargetScheduleQty(machinePlanQty);
-                takeoverReleasedContinuousPlaceholderIfNeeded(
-                        context, machineCode, schedulingShifts, deferredCompensationSkuList);
+                if (!shortageExpansion) {
+                    takeoverReleasedContinuousPlaceholderIfNeeded(
+                            context, machineCode, schedulingShifts, deferredCompensationSkuList);
+                }
                 LhShiftConfigVO inspectionSequenceShift = Objects.nonNull(firstInspectionAllocationPlan)
                         ? firstInspectionAllocationPlan.getCountingShift() : firstInspectionAttributionShift;
                 int inspectionSequenceBeforeBuild = FirstInspectionQtyUtil.resolveNextFirstInspectionSequence(
@@ -9181,7 +9205,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                  * 同SKU多机台收尾的班次分散/尾量归集已由续作阶段共用胎胚收尾均衡统一处理，
                  * 此处不再执行新增侧后置搬量，避免与均衡结果冲突；原方法逻辑保留供排查。
                  */
-                rebuildScheduledMachineCountMap(context, shifts);
+                this.rebuildScheduledMachineCountMap(context);
             }
             if (!scheduled && futureAddMachineDateDeferred) {
                 /*
@@ -11492,6 +11516,110 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             boolean sourceDayCrossDayPreparationAllowed,
             Date productionOccupationNotBeforeTime,
             boolean earliestLegalPreparation) {
+        MouldSelectionDecision active = context.getActiveMouldSelections().get(machine.getMachineCode());
+        if (active != null && active.matches(sku, machine.getMachineCode())
+                || context.isScheduleSubstitutionSku(sku)
+                || !CollectionUtils.isEmpty(context.resolveOnlySandBlastRequeueEvents(sku))) {
+            return this.resolveMachineAvailabilityPlanForSelection(context, sku, machine, dayContext, capacityCalculate, mouldChangeBalance, inspectionBalance,
+                    candidateProductionNotBeforeTime, productionNotBeforeTime, remainingQty, totalScheduledQty,
+                    addMachineProductionDate, isEnding, allowHistoryResidualLookback, sourceDayCrossDayPreparationAllowed,
+                    productionOccupationNotBeforeTime, earliestLegalPreparation);
+        }
+        Date resourceTime = context.isPreviousAlternateAction(sku, machine.getMachineCode()) || earliestLegalPreparation
+                ? LhScheduleTimeUtil.resolveWindowResourceReferenceTime(context, machine)
+                : LhScheduleTimeUtil.resolveDayResourceReferenceTime(
+                        context, dayContext.getDayShifts().get(0).getWorkDate(), machine);
+        resourceTime = this.resolveLaterTime(resourceTime, context.getPreviousAlternateCandidateAvailableTimeMap().get(sku));
+        List<MouldSelectionDecision> decisions = MouldSelectionPolicy.candidates(context, sku, machine, resourceTime);
+        NewSpecMachineAvailabilityPlan lastPlan = null;
+        List<String> fallbackReasons = new ArrayList<>();
+        for (MouldSelectionDecision decision : decisions) {
+            Map<String, MouldSelectionDecision> selected = new LinkedHashMap<>();
+            selected.put(machine.getMachineCode(), decision);
+            MachineScheduleDTO pair = this.resolveWholeSingleControlPairMachine(context, sku, machine);
+            if (pair != null) {
+                List<MouldSelectionDecision> pairDecisions = context.getMouldResourceContext()
+                        .previewSelectionCandidates(sku, pair, resourceTime, new LinkedHashSet<>(decision.getMouldCodes()));
+                MouldSelectionDecision pairDecision = pairDecisions.stream()
+                        .filter(candidate -> candidate.getActionType().equals(decision.getActionType())).findFirst().orElse(null);
+                if (pairDecision == null) {
+                    continue;
+                }
+                selected.put(pair.getMachineCode(), pairDecision);
+            }
+            try (MouldSelectionPolicy.Scope selectionScope = MouldSelectionPolicy.decisionScope(context, selected)) {
+                lastPlan = this.resolveMachineAvailabilityPlanForSelection(context, sku, machine, dayContext, capacityCalculate, mouldChangeBalance, inspectionBalance,
+                    candidateProductionNotBeforeTime, productionNotBeforeTime, remainingQty, totalScheduledQty,
+                    addMachineProductionDate, isEnding, allowHistoryResidualLookback, sourceDayCrossDayPreparationAllowed,
+                    productionOccupationNotBeforeTime, earliestLegalPreparation);
+                if (lastPlan != null && lastPlan.isAvailable()) {
+                    Date exactTime = lastPlan.getChangeoverStartTime() == null ? resourceTime : lastPlan.getChangeoverStartTime();
+                    boolean valid = selected.values().stream().allMatch(candidate -> context.getMouldResourceContext()
+                            .previewAllocate(sku.getMaterialCode(), candidate.getMachineCode(), exactTime).isAllowed());
+                    if (valid) {
+                        String fallbackReason = String.join("；", fallbackReasons);
+                        Map<String, MouldSelectionDecision> confirmed = new LinkedHashMap<>();
+                        selected.forEach((code, candidate) -> confirmed.put(code, candidate.atTime(exactTime, fallbackReason)));
+                        return lastPlan.withMouldSelections(confirmed);
+                    }
+                }
+                fallbackReasons.add(decision.getActionType() + "/" + decision.getMouldCodes() + ":"
+                        + (lastPlan == null ? "候选未形成" : lastPlan.isAvailable()
+                        ? "切换时刻资源复核失败" : lastPlan.getUnavailableReason()));
+                if (log.isDebugEnabled()) {
+                    log.debug("模具候选完整时间轴回退, factoryCode: {}, batchNo: {}, machineCode: {}, materialCode: {}, "
+                                    + "productStatus: {}, planId: {}, mouldCodes: {}, action: {}, reason: {}",
+                            context.getFactoryCode(), context.getBatchNo(), machine.getMachineCode(), sku.getMaterialCode(),
+                            sku.getProductStatus(), decision.getHistoricalPlanId(), decision.getMouldCodes(), decision.getActionType(),
+                            lastPlan == null ? "候选未形成" : lastPlan.getUnavailableReason());
+                }
+            }
+        }
+        return lastPlan != null && !lastPlan.isAvailable() ? lastPlan : this.unavailablePlan(machine,
+                ScheduleErrorCode.MOULD_CHANGE_ALLOCATION_FAILED.getLocalizedDescription(), resourceTime, resourceTime,
+                productionNotBeforeTime, candidateProductionNotBeforeTime);
+    }
+
+    /**
+     * 无副作用计算单台候选机台的真实可开产计划。
+     *
+     * @param context 排程上下文
+     * @param sku 当前SKU
+     * @param machine 候选机台
+     * @param dayContext 当前业务日
+     * @param capacityCalculate 机台就绪时间策略
+     * @param mouldChangeBalance 换模均衡策略
+     * @param inspectionBalance 首检均衡策略
+     * @param candidateProductionNotBeforeTime 候选预演生产门禁
+     * @param productionNotBeforeTime 正式生产门禁
+     * @param remainingQty 当前可排剩余量
+     * @param totalScheduledQty 当前SKU已排量
+     * @param addMachineProductionDate 当前机台生效日
+     * @param isEnding 是否收尾
+     * @param allowHistoryResidualLookback 是否允许历史剩余产能回看
+     * @param sourceDayCrossDayPreparationAllowed 是否允许目标日准备并在紧邻下一夜班生产
+     * @param productionOccupationNotBeforeTime 首检或正式生产不得早于的结构占用时刻
+     * @param earliestLegalPreparation true-保留最早合法准备时间，不为贴近未来生产下限主动延后
+     * @return 当前时间边界下的候选计划
+     */
+    private NewSpecMachineAvailabilityPlan resolveMachineAvailabilityPlanForSelection(
+            LhScheduleContext context,
+            SkuScheduleDTO sku,
+            MachineScheduleDTO machine,
+            DayScheduleContext dayContext,
+            ICapacityCalculateStrategy capacityCalculate,
+            IMouldChangeBalanceStrategy mouldChangeBalance,
+            IFirstInspectionBalanceStrategy inspectionBalance,
+            Date candidateProductionNotBeforeTime,
+            Date productionNotBeforeTime,
+            int remainingQty,
+            int totalScheduledQty,
+            LocalDate addMachineProductionDate,
+            boolean isEnding,
+            boolean allowHistoryResidualLookback,
+            boolean sourceDayCrossDayPreparationAllowed,
+            Date productionOccupationNotBeforeTime,
+            boolean earliestLegalPreparation) {
         try (StructureEndingContinuationPolicy.DeadlineScope deadlineScope =
                      StructureEndingContinuationPolicy.openDeadline(context, sku);
              LhShiftRemarkRuntime.Scope remarkScope = context.getShiftRemarkRuntime().openScope(sku, machine
@@ -12895,6 +13023,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      */
     private boolean resolvePreviousAlternateTypeBlock(LhScheduleContext context,
             MachineScheduleDTO machine, SkuScheduleDTO sku) {
+        MouldSelectionDecision selected = context.getActiveMouldSelections().get(machine.getMachineCode());
+        if (selected != null && selected.matches(sku, machine.getMachineCode())) {
+            return MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(selected.getActionType());
+        }
         if (context.isPreviousAlternateAction(sku, machine.getMachineCode())) {
             return MouldChangeTypeEnum.TYPE_BLOCK.getCode()
                     .equals(PreviousAlternateActionPlan.resolve(context,
@@ -13838,6 +13970,30 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             MachineScheduleDTO candidateMachine,
             int originalAddMachineCount,
             int actualAllowedAddMachineCount, Date resourceReferenceTime) {
+        return this.tryAllocateMouldResourceForAddMachine(context, sku, candidateMachine,
+                originalAddMachineCount, actualAllowedAddMachineCount, resourceReferenceTime, null);
+    }
+
+    /**
+     * 校验新增机台的模具资源并预占模具。
+     * <p>增机台会让同一SKU同时占用多台机台，必须按候选机台模数扣减可用模具数量。
+     * 如果模具不足，只能跳过当前候选机台继续尝试后续机台，不能强行生成不满足模具条件的排程结果。</p>
+     *
+     * @param context 排程上下文
+     * @param sku 当前SKU
+     * @param candidateMachine 候选机台
+     * @param originalAddMachineCount 原候选增机台数量
+     * @param actualAllowedAddMachineCount 已成功落地的增机台数量
+     * @param resourceReferenceTime 本次冻结或重新分配的实际切换时刻
+     * @param availabilityPlan 与当前动作共同冻结的模具计划，可为空
+     * @return 模具资源分配结果
+     */
+    private MouldResourceAllocationResult tryAllocateMouldResourceForAddMachine(
+            LhScheduleContext context,
+            SkuScheduleDTO sku,
+            MachineScheduleDTO candidateMachine,
+            int originalAddMachineCount,
+            int actualAllowedAddMachineCount, Date resourceReferenceTime, NewSpecMachineAvailabilityPlan availabilityPlan) {
         if (Objects.nonNull(context) && Objects.isNull(context.getCurrentScheduleDate())) {
             // 非日驱动调用没有明确业务日时，才允许按 SKU dayN 或窗口 T 日兜底初始化日期。
             refreshCurrentScheduleDate(context, null, sku, null);
@@ -13863,7 +14019,20 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
          * B 迁移预演只从协调器已排除占用、预占、禁用、不可用及转交模具后的剩余集合中分配。
          */
         MouldResourceAllocationResult allocationResult;
-        if (!CollectionUtils.isEmpty(onlySandBlastRequeueEvents)) {
+        MouldSelectionDecision selected = availabilityPlan == null ? null
+                : availabilityPlan.getMouldSelections().get(candidateMachine.getMachineCode());
+        if (selected != null && selected.matches(sku, candidateMachine.getMachineCode())) {
+            allocationResult = mouldResourceContext.tryAllocateExact(sku.getMaterialCode(), candidateMachine.getMachineCode(),
+                    selected.getMouldCodes(), resourceReferenceTime);
+            if (log.isInfoEnabled()) {
+                log.info("模具完整决定提交, factoryCode: {}, batchNo: {}, materialCode: {}, productStatus: {}, machineCode: {}, "
+                                + "planId: {}, original: {}, selected: {}, incoming: {}, sources: {}, action: {}, time: {}, allowed: {}, reason: {}",
+                        context.getFactoryCode(), context.getBatchNo(), sku.getMaterialCode(), sku.getProductStatus(),
+                        candidateMachine.getMachineCode(), selected.getHistoricalPlanId(), selected.getOriginalMouldCodes(),
+                        selected.getMouldCodes(), selected.getIncomingMouldCodes(), selected.getSources(), selected.getActionType(),
+                        resourceReferenceTime, allocationResult.isAllowed(), selected.getReason());
+            }
+        } else if (!CollectionUtils.isEmpty(onlySandBlastRequeueEvents)) {
             allocationResult = this.tryAllocateOnlySandBlastOriginalMould(
                     context, sku, candidateMachine, mouldResourceContext,
                     resourceReferenceTime);
@@ -16295,17 +16464,17 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
     }
 
     /**
-     * 基于当前排程结果重建结构/SKU已排机台统计。
+     * 按完整排程窗口重建逐日结构与 SKU 已排机台统计。
      *
      * @param context 排程上下文
-     * @param shifts 排程窗口班次
      */
-    private void rebuildScheduledMachineCountMap(LhScheduleContext context, List<LhShiftConfigVO> shifts) {
+    private void rebuildScheduledMachineCountMap(LhScheduleContext context) {
         if (Objects.isNull(context)) {
             return;
         }
-        // S4.5 与 S4.4 共用上下文重建入口，避免两个阶段统计续作占用机台的口径不一致。
-        int recordCount = context.rebuildScheduledMachineCountMaps(shifts);
+        // 重建会清空所有业务日的索引，单轮提交的班次无法覆盖其他班次已落实的机台。
+        int recordCount = context.rebuildScheduledMachineCountMaps(
+                LhScheduleTimeUtil.getScheduleShifts(context, context.getScheduleDate()));
         log.debug("提前生产已排机台统计重建完成, factoryCode: {}, resultCount: {}, recordDateCount: {}",
                 context.getFactoryCode(), context.getScheduleResultList().size(), recordCount);
     }
@@ -16907,19 +17076,12 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 context, sku.getMaterialCode(), sku.getProductStatus(), productionDate);
         targetTotalMachineCount = context.resolvePreviousAlternateMachineCount(
                 sku, actualProductionDate, targetTotalMachineCount);
-        // 已换活字块的补机只统计目标业务日；其他新增场景保持既有有效结果口径。
-        Set<String> forcedReleasedMachineCodeSet =
-                context.resolveForcedReleasedPhysicalMachineCodes(sku, actualProductionDate);
-        int existingMachineCount = !CollectionUtils.isEmpty(forcedReleasedMachineCodeSet)
-                ? context.getSkuScheduledMachineCountExcluding(
-                actualProductionDate, sku.getMaterialCode(), sku.getProductStatus(),
-                forcedReleasedMachineCodeSet)
-                : typeBlockScheduled
-                ? DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, actualProductionDate)
-                : countExistingSameMaterialResults(context, sku, null);
-        // 已落实的前置机台需求必须在数量分配时再次计入，避免候选预演与提交之间出现口径分歧。
-        existingMachineCount = DailyMachineExpansionPlanner.countCommittedMachineDemand(
-                context, sku, actualProductionDate, existingMachineCount);
+        Integer actualDayCap = EarlyProductionChecker.resolveEarlyContinuationMachineCap(context, sku, actualProductionDate);
+        if (actualDayCap != null) {
+            targetTotalMachineCount = Math.min(targetTotalMachineCount, actualDayCap);
+        }
+        int existingMachineCount = this.countCommittedMachinesForExpansion(
+                context, sku, actualProductionDate, typeBlockScheduled, actualDayCap != null);
         if (existingMachineCount >= targetTotalMachineCount) {
             segment.setExistingSameMaterialSatisfied(true);
             log.info("新增SKU已有同物料机台满足统一Map目标总机台数, factoryCode: {}, batchNo: {}, "
@@ -17041,12 +17203,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         if (!hasPositiveOriginalNewSpecDayPlan(context, sku, checkDateList)) {
             return false;
         }
-        // 欠产超过阈值时走强制增机台模式（spec 7），不用逐日后看判断是否跳过新增
-        int shortageAddMachineThreshold = DailyMachineExpansionPlanner.resolveShortageAddMachineThreshold(context);
-        int historyShortageQty = Math.max(0, sku.getMonthlyHistoryShortageQty());
-        if (shortageAddMachineThreshold > 0 && historyShortageQty > shortageAddMachineThreshold) {
-            return false;
-        }
+
         // 复用续作公共逐日后看判断，统一新增排产与续作的加机台口径，避免产能口径和末日处理不一致
         /*
          * 续作增机补偿的首次增机日可能位于窗口结束后第二天。保护判断必须与续作阶段使用
@@ -17297,19 +17454,13 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         }
         int dayNMachineCountCap = resolveNewSpecDayNMachineCountCap(
                 context, sku, requiredMachineCountDate);
-        // 已换活字块按实际业务日统计；其他新增场景复用既有有效结果去重口径。
-        Set<String> forcedReleasedMachineCodeSet =
-                context.resolveForcedReleasedPhysicalMachineCodes(sku, productionDate);
-        int existingMachineCount = !CollectionUtils.isEmpty(forcedReleasedMachineCodeSet)
-                ? context.getSkuScheduledMachineCountExcluding(
-                productionDate, sku.getMaterialCode(), sku.getProductStatus(),
-                forcedReleasedMachineCodeSet)
-                : DailyMachineExpansionPlanner.hasTypeBlockScheduledResult(context, sku)
-                ? DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, productionDate)
-                : this.countExistingSameMaterialResults(context, sku, null);
-        // 上限复核沿用原有效机台口径，并纳入同一需求的前置成功绑定。
-        existingMachineCount = DailyMachineExpansionPlanner.countCommittedMachineDemand(
-                context, sku, productionDate, existingMachineCount);
+        Integer actualDayCap = EarlyProductionChecker.resolveEarlyContinuationMachineCap(context, sku, productionDate);
+        if (actualDayCap != null) {
+            dayNMachineCountCap = Math.min(dayNMachineCountCap, actualDayCap);
+        }
+        int existingMachineCount = this.countCommittedMachinesForExpansion(context, sku, productionDate,
+                actualDayCap == null && DailyMachineExpansionPlanner.hasTypeBlockScheduledResult(context, sku),
+                actualDayCap != null);
         boolean reached = existingMachineCount >= dayNMachineCountCap;
         log.info("新增SKU统一Map目标机台数上限判断, factoryCode: {}, batchNo: {}, materialCode: {}, "
                         + "productStatus: {}, currentProductionDate: {}, requiredMachineCountDate: {}, "
@@ -17318,6 +17469,35 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 productionDate, requiredMachineCountDate, dayNMachineCountCap,
                 existingMachineCount, reached);
         return reached;
+    }
+
+    /**
+     * 按本次新增来源统计已落实台数，提前续作补机只比较实际业务日的有效物理机台。
+     *
+     * @param context 当前结果与前置绑定索引
+     * @param sku 本次新增来源
+     * @param actualProductionDate 实际开产业务日
+     * @param typeBlockScheduled 是否已有同料同状态的换活字块结果
+     * @param earlyContinuation 是否属于实际业务日受限的提前续作补机
+     * @return 已落实的物理机台数
+     */
+    private int countCommittedMachinesForExpansion(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate actualProductionDate, boolean typeBlockScheduled, boolean earlyContinuation) {
+        if (earlyContinuation) {
+            return DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, actualProductionDate);
+        }
+        Set<String> forcedReleasedMachineCodeSet =
+                context.resolveForcedReleasedPhysicalMachineCodes(sku, actualProductionDate);
+        int existingMachineCount = !CollectionUtils.isEmpty(forcedReleasedMachineCodeSet)
+                ? context.getSkuScheduledMachineCountExcluding(
+                actualProductionDate, sku.getMaterialCode(), sku.getProductStatus(),
+                forcedReleasedMachineCodeSet)
+                : typeBlockScheduled
+                ? DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, actualProductionDate)
+                : this.countExistingSameMaterialResults(context, sku, null);
+        // 已落实的前置机台需求必须在数量分配时再次计入，避免候选预演与提交之间出现口径分歧。
+        return DailyMachineExpansionPlanner.countCommittedMachineDemand(
+                context, sku, actualProductionDate, existingMachineCount);
     }
 
     /**
@@ -17380,6 +17560,9 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             int scheduledMachineCount) {
         if (Objects.isNull(sku)) {
             return null;
+        }
+        if (context != null && context.getShortageEndingAttemptQty() > 0) {
+            return context.getCurrentScheduleDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
         }
         // 已换活字块后的下一台按逐日索引确定，不把仅在其他业务日生产的机台算作当日供给。
         if (DailyMachineExpansionPlanner.hasTypeBlockScheduledResult(context, sku)) {
@@ -24422,6 +24605,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      * @return 本轮可继续排产量
      */
     private int resolveSchedulableRemainingQty(LhScheduleContext context, SkuScheduleDTO sku) {
+        if (context != null && context.getShortageEndingAttemptQty() > 0) {
+            return Math.min(context.getShortageEndingAttemptQty(),
+                    this.getTargetScheduleQtyResolver().previewProductionRemainingQty(context, sku));
+        }
         if (sku == null) {
             return 0;
         }
@@ -24808,7 +24995,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         }
         // S4.5新增排产入口试制量试参数拦截未排（未排数量恒为0）
         if (StringUtils.equals(
-                PendingSkuUnscheduledRule.NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON, reason)) {
+                PendingSkuUnscheduledRule.NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON, reason)
+                || StringUtils.equals(UnscheduledReasonEnum.TRIAL_MASS_TRIAL_BLOCKED.getSummary(), reason)) {
             return true;
         }
         // S4.3窗口无计划且无欠产余量未排（未排数量恒为0）

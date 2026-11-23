@@ -250,7 +250,7 @@ public class NewSpecMaterialEligibilityService {
                 && DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, date) > 0
                 && targetScheduleQtyResolver.previewProductionRemainingQty(context, sku) > 0;
         boolean normalDemand = continuation ? continuationDue : originalQty > 0 && (remainingQty > 0
-            || switchExpansion);
+            || switchExpansion || context.getShortageEndingAttemptQty() > 0);
         // 延期只补充正常来源；首次增机日期、提前生产及全部硬性前置门禁不能被跳过。
         boolean normalDeferred = Objects.nonNull(deferredTask) && deferredTask.getSku() == sku
                 && deferredTask.getSourcePhase() == DailySchedulePhase.NORMAL_RESOURCE_COMPETITION

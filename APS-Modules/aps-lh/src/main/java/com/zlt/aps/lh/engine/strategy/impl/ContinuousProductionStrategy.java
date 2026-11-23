@@ -5,6 +5,7 @@ package com.zlt.aps.lh.engine.strategy.impl;
 
 import com.zlt.aps.lh.service.impl.LhInventoryOverlapResolver;
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
+import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy.ContinuationEndingDecision;
 import com.zlt.aps.lh.engine.strategy.support.HistoricalBeforeRemainderPolicy;
 import com.zlt.aps.lh.engine.strategy.support.OffMachineDecision;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationEndingQuantityReachability;
@@ -45,6 +46,7 @@ import com.zlt.aps.lh.api.enums.TrialStatusEnum;
 import com.zlt.aps.lh.api.enums.UnscheduledReasonEnum;
 import com.zlt.aps.lh.component.CapsuleReplacementRuleService;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
 import com.zlt.aps.lh.component.OrderNoGenerator;
 import com.zlt.aps.lh.component.TargetScheduleQtyResolver;
@@ -818,6 +820,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
      */
     private int applySurplusEndingStrictTarget(LhScheduleContext context, SkuScheduleDTO sku,
             int strictTargetQty, String reason) {
+        sku.setCuringSurplusEnding(true);
         sku.setStrictTargetQty(true);
         int remainingQty = this.getTargetScheduleQtyResolver().applyProductionTargetState(
                 context, sku, strictTargetQty, reason);
@@ -1047,15 +1050,21 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                 this.prepareEmbryoFinishGroup(context, sourceSku, skuResults);
                 continue;
             }
+            boolean alternateBefore = this.hasOnlineAlternateBeforeRemainder(context, sourceSku, skuResults);
+            if (alternateBefore && this.prepareRemainderFinishGroup(context, sourceSku, skuResults, shifts, true)) {
+                continue;
+            }
             // 初排整组可清量不代表按逐日机台节奏仍可清量，先冻结受约束的降模选择。
             Map<LocalDate, ContinuationDayReduction> timedReductionPlan =
-                    this.resolveTimedReductionBeforeEnding(context, sourceSku, skuResults, shifts);
+                    alternateBefore ? this.buildMonthlyReductionPlan(context, sourceSku, skuResults, shifts,
+                            this.groupShiftsByWorkDate(shifts), true)
+                            : this.resolveTimedReductionBeforeEnding(context, sourceSku, skuResults, shifts);
             // 单机及受约束容量足够的组继续沿用原余量节点，已冻结时间下机的组不得重新进入。
             if (this.isContinuationRemainderFinish(context, sourceSku, skuResults)) {
                 this.prepareRemainderFinishGroup(context, sourceSku, skuResults, shifts);
                 continue;
             }
-            if (skuResults.size() <= 1) {
+            if (skuResults.size() <= 1 && timedReductionPlan.isEmpty()) {
                 continue;
             }
 
@@ -1070,7 +1079,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             logContinuationReduceSortRule(context, sourceSku, skuResults);
             // 目标机台数由初始化统一Map提供；仅T-1与T目标持平时保留T日MES原续作机台，不改写Map。
             // 收尾单机快捷分支只在统一Map明确目标不超过1台时命中，实际产能仍负责校验该机台能排多少量。
-            if (reduceEndingContinuationToSingleMachineWhenCovered(context, sourceSku, skuResults, shifts)) {
+            if (timedReductionPlan.isEmpty()
+                    && reduceEndingContinuationToSingleMachineWhenCovered(context, sourceSku, skuResults, shifts)) {
                 continue;
             }
             this.reduceContinuationMachinesByWorkDate(context, sourceSku, skuResults, shifts, timedReductionPlan);
@@ -3035,7 +3045,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
     }
 
     /**
-     * 在旧收尾及降模改变数量前，按转产优先及前结构正式窗口证据冻结原机、真实需求和既有增机资格。
+     * 在旧收尾及降模改变数量前，按前后结构存在性、转产及前结构正式窗口证据冻结原机、真实需求和既有增机资格。
+     * 该专用流程仅使用原dayN资格，新增净欠产追补不反向授予原机截短身份。
      *
      * @param context 尚未执行本规则限量的上下文
      * @param shifts 本轮正式班次
@@ -3046,29 +3057,35 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                 .filter(result -> !LhSingleControlMachineUtil.isVirtualMachineCode(result.getLhMachineCode()))
                 .collect(Collectors.groupingBy(result -> MonthPlanDateResolver.buildMaterialStatusKey(
                         result.getMaterialCode(), result.getProductStatus()), LinkedHashMap::new, Collectors.toList()));
-        Map<String, LhShiftConfigVO> endingShifts = new HashMap<>();
+        Map<String, ContinuationEndingDecision> decisionsByStructure = new HashMap<>();
         for (Map.Entry<String, List<LhScheduleResult>> entry : groups.entrySet()) {
-            if (context.getStructureEndingContinuationStates().containsKey(entry.getKey())) {
+            if (context.getStructureEndingContinuationStates().containsKey(entry.getKey())
+                    || context.getUnfulfilledStructureEndingSkuKeys().contains(entry.getKey())) {
                 continue;
             }
             SkuScheduleDTO source = this.resolveResultSourceSku(context, entry.getValue().get(0));
             if (source == null || this.hasSurplusEndingStatusSwitchDemand(context, source)) {
                 continue;
             }
-            Date ending = StructureEndingContinuationPolicy.resolveEndingTime(context, source.getStructureName());
-            if (!endingShifts.containsKey(source.getStructureName())) {
-                endingShifts.put(source.getStructureName(), StructureEndingContinuationPolicy
-                        .resolveEndingShift(context, ending));
+            String structureName = source.getStructureName();
+            ContinuationEndingDecision decision = decisionsByStructure.computeIfAbsent(structureName,
+                    name -> StructureEndingContinuationPolicy.evaluateContinuationEnding(context, name));
+            if (decision.getSkipReason() != null) {
+                PriorityTraceLogHelper.appendProcessLog(context, "结构非收尾，跳过续作增机回补",
+                        String.format("工厂=%s，日期=%s，批次=%s，物料=%s，状态=%s，结构=%s，关联前结构=%s，ENDING_TIME=%s，原因=%s",
+                                context.getFactoryCode(), context.getScheduleDate(), context.getBatchNo(),
+                                source.getMaterialCode(), source.getProductStatus(), structureName,
+                                context.getStructureContinuationPreviousStructureMap().get(structureName),
+                                decision.getEndingTime(), decision.getSkipReason()));
+                continue;
             }
-            LhShiftConfigVO endingShift = endingShifts.get(source.getStructureName());
-            if (endingShift == null || this.getTargetScheduleQtyResolver()
-                    .previewProductionRemainingQty(context, source) <= 0) {
+            if (this.getTargetScheduleQtyResolver().previewProductionRemainingQty(context, source) <= 0) {
                 continue;
             }
             StructureEndingContinuationState state = new StructureEndingContinuationState();
             state.setSourceSku(source);
-            state.setEndingTime(ending);
-            state.setFirstDeadline(StructureEndingContinuationPolicy.firstDeadline(endingShift));
+            state.setEndingTime(decision.getEndingTime());
+            state.setFirstDeadline(StructureEndingContinuationPolicy.firstDeadline(decision.getEndingShift()));
             state.setFinalDeadline(LhScheduleTimeUtil.addDays(state.getFirstDeadline(), 1));
             List<LhScheduleResult> originals = new ArrayList<>(entry.getValue());
             originals.sort(this.buildContinuationReduceRemoveComparator(context, source));
@@ -3078,36 +3095,19 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                     LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode()))
                     .collect(Collectors.toCollection(LinkedHashSet::new)));
             state.setOriginalMachineCount(state.getOriginalPhysicalMachines().size());
-            // 普通目标及首次增机日仍读原dayN和原机集合，不用截短之后的释放数量重算资格。
-            LocalDate firstDate = this.resolveContinuationAddMachineProductionDate(context, source);
-            int required = this.resolveContinuationDayMinimumMachineCount(context, source, firstDate, originals);
-            EndingDeferredExpansionDecision deferred = SkuEndingDeferredExpansionPolicy.evaluate(context, source);
             int originalPlanned = originals.stream().mapToInt(ShiftFieldUtil::resolveScheduledQty).sum();
             int originalBudget = this.shouldUseActualSurplusForDayNCompensation(source)
                     ? source.getSurplusQty() : this.getTargetScheduleQtyResolver()
                             .previewProductionRemainingQty(context, source);
             if (originalBudget > originalPlanned) {
-                if (deferred.isApplicable()) {
-                    if (deferred.needsExpansion()) {
-                        state.setDeferredExpansion(true);
-                        state.setFirstExpansionDate(this.resolveShiftWorkDate(shifts.get(0)));
-                        state.setOrdinaryAdditionalMachines(1);
-                    }
-                } else if (firstDate != null && required > state.getOriginalMachineCount()) {
-                    state.setFirstExpansionDate(firstDate);
-                    state.setOrdinaryAdditionalMachines(required - state.getOriginalMachineCount());
-                    shifts.stream().map(this::resolveShiftWorkDate).filter(Objects::nonNull).distinct()
-                            .filter(date -> !date.isBefore(firstDate)).forEach(date ->
-                            state.getOrdinaryAdditionalByDate().put(date, Math.max(0,
-                                    this.resolveContinuationDayMinimumMachineCount(context, source, date, originals)
-                                            - state.getOriginalMachineCount())));
-                    state.setOrdinaryAdditionalMachines(Math.max(state.getOrdinaryAdditionalMachines(),
-                            state.getOrdinaryAdditionalByDate().values().stream().mapToInt(Integer::intValue)
-                                    .max().orElse(0)));
-                }
+                this.freezeWindowExpansion(context, state, shifts);
             }
             structureEndingAdmissionService.freezeHistoricalEligibility(context, state);
             if (state.getOrdinaryAdditionalMachines() <= 0 && state.getHistoricalPlanIds().isEmpty()) {
+                PriorityTraceLogHelper.appendProcessLog(context, "结构收尾续作保留原机",
+                        String.format("工厂=%s，批次=%s，物料=%s，状态=%s，原机=%s，原排量=%s，原因=窗口内无有效增机需求",
+                                context.getFactoryCode(), context.getBatchNo(), source.getMaterialCode(),
+                                source.getProductStatus(), state.getOriginalPhysicalMachines(), originalPlanned));
                 continue;
             }
             state.setOriginalSeeds(originals.stream().map(result -> BeanUtil.copyProperties(result,
@@ -3119,13 +3119,72 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                     context.getFactoryCode(), context.getScheduleDate(), context.getBatchNo(), source.getMaterialCode(),
                     source.getProductStatus(), source.getStructureName(),
                     context.getStructureContinuationPreviousStructureMap().get(source.getStructureName()),
-                    ending, state.getFirstDeadline(),
+                    state.getEndingTime(), state.getFirstDeadline(),
                     state.getFinalDeadline(), state.getOriginalPhysicalMachines(), originalPlanned, originalBudget,
                     state.getOrdinaryAdditionalMachines(), state.getFirstExpansionDate(), state.getHistoricalPlanIds());
             PriorityTraceLogHelper.appendProcessLog(context, "结构收尾续作资格冻结", detail);
             log.info("结构收尾续作资格冻结, {}", detail);
         }
         StructureEndingContinuationPolicy.rebuildHistoricalIndex(context);
+    }
+
+    /**
+     * 在原机截短前按正式业务日冻结增机缺口。普通续作已释放的机台退出后续判断，停产保机仍占一份。
+     *
+     * @param context 普通续作已生成原机结果的上下文
+     * @param state 尚未登记的物料状态及原物理机台
+     * @param shifts 正式窗口班次
+     */
+    private void freezeWindowExpansion(LhScheduleContext context, StructureEndingContinuationState state,
+            List<LhShiftConfigVO> shifts) {
+        SkuScheduleDTO source = state.getSourceSku();
+        EndingDeferredExpansionDecision deferred = SkuEndingDeferredExpansionPolicy.evaluate(context, source);
+        if (deferred.isApplicable() && !deferred.needsExpansion()) {
+            return;
+        }
+        List<LhScheduleResult> active = new ArrayList<>(state.getOriginalResults());
+        List<LhScheduleResult> previousKept = Collections.emptyList();
+        List<LhScheduleResult> previousHeld = Collections.emptyList();
+        boolean strict = ProductionQuantityPolicy.from(source, false).isStrictUpperLimit();
+        int remaining = source.resolveTargetScheduleQty();
+        LocalDate lastDate = this.resolveShiftWorkDate(shifts.get(shifts.size() - 1));
+        for (Map.Entry<LocalDate, List<LhShiftConfigVO>> day : this.groupShiftsByWorkDate(shifts).entrySet()) {
+            LocalDate date = day.getKey();
+            Set<String> released = DailyMachineExpansionPlanner.resolveReleasedDemandMachines(context, source, date);
+            active.removeIf(result -> released.contains(
+                    LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode())));
+            int activeCount = this.countDistinctPhysicalMachineCount(active);
+            int target = ShortageMachineDemandCalculator.resolveBaseMachineCount(
+                    context, source.getMaterialCode(), source.getProductStatus(), date);
+            int gap = target - activeCount;
+            if (gap > 0 && (deferred.isApplicable() || DailyMachineExpansionPlanner.hasBasePlanNextDayDemand(
+                    this.lhDailyMouldCalcService, context, source, date, activeCount))) {
+                if (state.getFirstExpansionDate() == null) {
+                    state.setFirstExpansionDate(date);
+                    state.setOriginalMachineCount(activeCount);
+                }
+                int allowed = deferred.isApplicable() ? 1 : gap;
+                state.getOrdinaryAdditionalByDate().put(date, allowed);
+                state.setOrdinaryAdditionalMachines(Math.max(state.getOrdinaryAdditionalMachines(), allowed));
+                state.setDeferredExpansion(deferred.isApplicable());
+            }
+            // 末日已经完成缺口判断，后续原机基线无需再推演。
+            if (date.equals(lastDate)) {
+                break;
+            }
+            // 原机足以全部保留时无需选机；只有当日实际需要减机才试算保留和保机集合。
+            if (activeCount > this.resolveContinuationDayMinimumMachineCount(context, source, date, active)) {
+                ContinuationDayReduction decision = this.selectContinuationDayReduction(context, source, active,
+                        date, remaining, strict, previousKept, previousHeld);
+                previousKept = decision.keptResults;
+                previousHeld = decision.stopHoldResults;
+                active = this.mergeContinuationOccupiedResults(active, previousKept, previousHeld);
+            } else {
+                previousKept = active;
+                previousHeld = Collections.emptyList();
+            }
+            remaining = Math.max(0, remaining - this.sumScheduledQtyByShifts(active, day.getValue()));
+        }
     }
 
     /**
@@ -3254,10 +3313,10 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             return;
         }
         LocalDate firstDate = state.getFirstExpansionDate();
+        int firstDayGap = state.getOrdinaryAdditionalByDate().getOrDefault(firstDate, 0);
         SkuScheduleDTO candidate = this.copyContinuousCompensationSku(context, source, remaining,
-                state.getOrdinaryAdditionalMachines(), firstDate, state.getOriginalMachineCount(),
-                state.getOriginalMachineCount() + state.getOrdinaryAdditionalMachines(),
-                state.getOrdinaryAdditionalMachines(),
+                firstDayGap, firstDate, state.getOriginalMachineCount(),
+                state.getOriginalMachineCount() + firstDayGap, firstDayGap,
                 this.resolveContinuationDayPlanQtyByDate(context, source, firstDate), null);
         if (state.getLegalTargetQty() != null) {
             candidate.setTargetScheduleQty(state.getLegalTargetQty());
@@ -3718,8 +3777,62 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
      */
     private void prepareRemainderFinishGroup(LhScheduleContext context, SkuScheduleDTO sourceSku,
             List<LhScheduleResult> results, List<LhShiftConfigVO> shifts) {
-        // 先按物理机台实际分配单位确定唯一总目标，L/R同步两侧不能沿用单侧模数1。
-        int strictTargetQty = this.resolveRemainderFinishTargetQty(context, sourceSku, results);
+        this.prepareRemainderFinishGroup(context, sourceSku, results, shifts, false);
+    }
+
+    /**
+     * 构造原机组，历史前料须在严格目标和参与集合写入上下文前证明本窗可完成。
+     *
+     * @param context 当前窗口和真实设备视图
+     * @param sourceSku 共享消费账本的来源
+     * @param results 原机结果
+     * @param shifts 正式窗口班次
+     * @param requireWindowFinish 是否以本窗清量作为保机条件
+     * @return 是否已登记正式收尾组
+     */
+    private boolean prepareRemainderFinishGroup(LhScheduleContext context, SkuScheduleDTO sourceSku,
+            List<LhScheduleResult> results, List<LhShiftConfigVO> shifts, boolean requireWindowFinish) {
+        List<LhScheduleResult> participatingResults = new ArrayList<>(results);
+        if (requireWindowFinish) {
+            // 同组可能含按历史身份恢复的前料，只用原始MES确认的生产侧证明窗口能力。
+            Set<String> wholeSides = this.resolveWholeSingleControlMachineCodes(context, results);
+            participatingResults.removeIf(result -> !this.matchesOnlineBefore(context, sourceSku, result.getLhMachineCode())
+                    || (wholeSides.contains(result.getLhMachineCode()) && !this.matchesOnlineBefore(context, sourceSku,
+                    LhSingleControlMachineUtil.resolvePairMachineCode(result.getLhMachineCode()))));
+            if (participatingResults.isEmpty()) {
+                log.info("前日交替前料按月计划降模，MES无完整生产单元, 工厂={}, 批次={}, 物料={}, 状态={}, 原机={}",
+                        context.getFactoryCode(), context.getBatchNo(), sourceSku.getMaterialCode(),
+                        sourceSku.getProductStatus(), this.joinMachineCodes(results));
+                return false;
+            }
+        }
+        int strictTargetQty = this.resolveRemainderFinishTargetQty(context, sourceSku, participatingResults);
+        participatingResults.sort(this.buildContinuationReduceRemoveComparator(context, sourceSku));
+        ContinuationRemainderFinishGroup group = new ContinuationRemainderFinishGroup();
+        group.setSourceSku(sourceSku);
+        group.setOriginalResults(new ArrayList<>(results));
+        group.setParticipatingResults(participatingResults);
+        group.setStopHoldResults(Collections.emptyList());
+        if (requireWindowFinish) {
+            int remaining = this.getTargetScheduleQtyResolver().previewOrdinaryRemainingAtTarget(
+                    context, sourceSku, strictTargetQty);
+            int budget = this.resolveOriginalFinishBudget(context, sourceSku, results, remaining);
+            group.setFinalTargetQty(remaining);
+            try (LhRepairEndingDeferralPolicy.Scope scope = LhRepairEndingDeferralPolicy.openContinuationScope(context, group)) {
+                ContinuationFinishScheduleResult preview = this.calculateRepairCheckedFinishPlan(
+                        context, group, shifts, budget, false, scope).plan;
+                String decision = String.format("工厂=%s, 批次=%s, T日=%s, 物料=%s, 状态=%s, 原机=%s, "
+                                + "待排=%s, 试排=%s, 缺口=%s, 分流=%s", context.getFactoryCode(), context.getBatchNo(),
+                        this.resolveShiftWorkDate(shifts.get(0)), sourceSku.getMaterialCode(), sourceSku.getProductStatus(),
+                        this.joinMachineCodes(participatingResults), budget, budget - preview.getRemainingQty(), preview.getRemainingQty(),
+                        preview.getRemainingQty() == 0 ? "原机错开收尾" : "月计划逐日降模");
+                PriorityTraceLogHelper.appendProcessLog(context, "前日交替前料窗口试排", decision);
+                log.info("前日交替前料窗口试排, {}", decision);
+                if (preview.getRemainingQty() > 0) {
+                    return false;
+                }
+            }
+        }
         // 同组结果可能引用不同SKU副本，必须同步控量身份，防止后处理按旧副本再次补量。
         Set<SkuScheduleDTO> sourceSkus = Collections.newSetFromMap(
                 new IdentityHashMap<SkuScheduleDTO, Boolean>(results.size() + 1));
@@ -3729,14 +3842,6 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         for (SkuScheduleDTO alias : sourceSkus) {
             this.applySurplusEndingStrictTarget(context, alias, strictTargetQty, "续作余量归整后节点收尾严格上限");
         }
-        // 先按下机顺序登记；T日双机2.2保留该角色，其他大余量场景在收尾日确定后按原规则排序。
-        List<LhScheduleResult> participatingResults = new ArrayList<>(results);
-        participatingResults.sort(this.buildContinuationReduceRemoveComparator(context, sourceSku));
-        ContinuationRemainderFinishGroup group = new ContinuationRemainderFinishGroup();
-        group.setSourceSku(sourceSku);
-        group.setOriginalResults(new ArrayList<>(results));
-        group.setParticipatingResults(participatingResults);
-        group.setStopHoldResults(Collections.emptyList());
         context.getContinuationRemainderFinishGroups().add(group);
         // 提前屏蔽日标准和旧胎胚均衡，不能等新结果提交后才标记。
         context.getContinuationSurplusEndingAllocatedResults().addAll(results);
@@ -3744,10 +3849,11 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                         + "参与机台=%s, 原始余量=%s, 合法总目标=%s, 数量规则=实际模数及单控配对，历史身份不豁免, "
                         + "规则=余量收尾不按月计划目标台数降模",
                 context.getFactoryCode(), context.getBatchNo(), sourceSku.getMaterialCode(), sourceSku.getProductStatus(),
-                this.resolveShiftWorkDate(shifts.get(0)), this.countDistinctPhysicalMachineCount(results),
+                this.resolveShiftWorkDate(shifts.get(0)), this.countDistinctPhysicalMachineCount(participatingResults),
                 this.joinMachineCodes(participatingResults), sourceSku.getSurplusQty(), strictTargetQty);
         PriorityTraceLogHelper.appendProcessLog(context, "续作余量收尾参与机台", detail);
         log.info("续作余量收尾参与机台, {}", detail);
+        return true;
     }
 
     /**
@@ -3863,12 +3969,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             targetQty = this.getTargetScheduleQtyResolver().resolveSharedEmbryoEndingBudget(
                     context, sourceSku, group.getOriginalResults());
         } else {
-            int fixedQty = context.getScheduleResultList().stream()
-                    .filter(result -> !group.getOriginalResults().contains(result))
-                    .filter(result -> StringUtils.equals(sourceSku.getMaterialCode(), result.getMaterialCode())
-                            && StringUtils.equals(sourceSku.getProductStatus(), result.getProductStatus()))
-                    .mapToInt(ShiftFieldUtil::resolveScheduledQty).sum();
-            targetQty = Math.max(0, finalTargetQty - fixedQty);
+            targetQty = this.resolveOriginalFinishBudget(context, sourceSku, group.getOriginalResults(), finalTargetQty);
         }
         group.setFinalTargetQty(finalTargetQty);
         group.setAllocationBudgetQty(targetQty);
@@ -3888,10 +3989,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         }
         boolean previousAlternateSegmentFinish = this.hasDeferredPreviousAlternateRelease(context, group);
         try (LhRepairEndingDeferralPolicy.Scope repairScope = LhRepairEndingDeferralPolicy.openContinuationScope(context, group)) {
-            RemainderFinishCalculation calculation = this.calculateRemainderFinishPlan(context, group, shifts, targetQty, embryoEnding);
-            while (repairScope.restoreUnprovenRepairs(calculation.profiles, calculation.plan)) {
-                calculation = this.calculateRemainderFinishPlan(context, group, shifts, targetQty, embryoEnding);
-            }
+            RemainderFinishCalculation calculation = this.calculateRepairCheckedFinishPlan(
+                    context, group, shifts, targetQty, embryoEnding, repairScope);
             List<ContinuationEndingMachineProfile> profiles = calculation.profiles;
             ContinuationFinishScheduleResult calculated = calculation.plan;
             Map<String, Date> nextActions = calculation.nextActions;
@@ -3936,6 +4035,45 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
     }
 
     /**
+     * 从可消费余额中扣除同物料状态组外已经固定的排量。
+     *
+     * @param context 排程结果视图
+     * @param sku 来源物料
+     * @param originals 当前组可重新分配的结果
+     * @param remaining 严格目标对应的未消费量
+     * @return 原机可分配的净预算
+     */
+    private int resolveOriginalFinishBudget(LhScheduleContext context, SkuScheduleDTO sku,
+            List<LhScheduleResult> originals, int remaining) {
+        int fixed = context.getScheduleResultList().stream()
+                .filter(row -> StringUtils.equals(sku.getMaterialCode(), row.getMaterialCode())
+                        && StringUtils.equals(sku.getProductStatus(), row.getProductStatus()))
+                .filter(row -> !originals.contains(row)).mapToInt(ShiftFieldUtil::resolveScheduledQty).sum();
+        return Math.max(0, remaining - fixed);
+    }
+
+    /**
+     * 使用相同节点和维修延期证明计算原机方案，调用方决定是否提交。
+     *
+     * @param context 批次上下文
+     * @param group 原机组
+     * @param shifts 窗口班次
+     * @param budget 组内待排量
+     * @param embryoEnding 是否为胎胚份额收尾
+     * @param scope 临时维修视图
+     * @return 满足维修约束的独立计算结果
+     */
+    private RemainderFinishCalculation calculateRepairCheckedFinishPlan(LhScheduleContext context,
+            ContinuationRemainderFinishGroup group, List<LhShiftConfigVO> shifts, int budget, boolean embryoEnding,
+            LhRepairEndingDeferralPolicy.Scope scope) {
+        RemainderFinishCalculation calculation;
+        do {
+            calculation = this.calculateRemainderFinishPlan(context, group, shifts, budget, embryoEnding);
+        } while (scope.restoreUnprovenRepairs(calculation.profiles, calculation.plan));
+        return calculation;
+    }
+
+    /**
      * 按当前设备视图生成收尾计划，试算阶段只构造容量画像，不提交数量或资源。
      *
      * @param context 当前设备视图及资源状态
@@ -3968,6 +4106,13 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                 }
             }
             MachineCleaningWindowDTO sandBlast = context.getOnlySandBlastContinuationReleaseWindowMap().get(result.getLhMachineCode());
+            if (sandBlast == null) {
+                // 降模资格试排早于正式喷砂下机登记，读取已确定且无替代模具的喷砂起点。
+                MachineCleaningWindowDTO pending = context.getContinuationSandBlastWindowMap().get(result.getLhMachineCode());
+                if (pending != null && StringUtils.isEmpty(pending.getReplacementMouldCode())) {
+                    sandBlast = pending;
+                }
+            }
             if (Objects.nonNull(sandBlast)) {
                 cutoffs.merge(result.getLhMachineCode(), sandBlast.getCleanStartTime(),
                         (first, second) -> first.before(second) ? first : second);
@@ -4447,6 +4592,52 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
     }
 
     /**
+     * 核对运行侧的原始MES在机身份，避免历史推定的前料增加试排产能。
+     *
+     * @param context 当前批次的在机快照
+     * @param sku 普通续作前料
+     * @param machineCode 待核对的机台或运行侧
+     * @return 物料及产品状态是否与MES一致
+     */
+    private boolean matchesOnlineBefore(LhScheduleContext context, SkuScheduleDTO sku, String machineCode) {
+        LhMachineOnlineInfo online = context.getMachineOnlineInfoMap().get(machineCode);
+        return online != null && StringUtils.equals(sku.getMaterialCode(), online.getMaterialCode())
+                && StringUtils.equals(sku.getProductStatus(), online.getProductStatus());
+    }
+
+    /**
+     * 判断普通续作组是否仍需用原机排完前日交替指定前料。
+     *
+     * @param context 已冻结交替事件和原始在机快照的上下文
+     * @param sourceSku 组内共享余量的来源物料
+     * @param results 本组各原机的续作结果
+     * @return 指定前料与实际在机身份一致且仍有可排余量时返回真
+     */
+    private boolean hasOnlineAlternateBeforeRemainder(LhScheduleContext context, SkuScheduleDTO sourceSku,
+            List<LhScheduleResult> results) {
+        if (context.getPreviousAlternateReleaseEventMap().isEmpty() || sourceSku.getSurplusQty() <= 0
+                || sourceSku.isStrictNewSpecShortageOnly()) {
+            return false;
+        }
+        for (LhScheduleResult result : results) {
+            String machineCode = result.getLhMachineCode();
+            PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(machineCode);
+            // 历史推定的前料不能代替真正的MES在机快照；历史计划状态属于后料，不参与前料匹配。
+            if (event != null && event.getPlan() != null && !event.isBeforeMaterialNotScheduled()
+                    && !event.isOriginalMouldsTransferred() && this.matchesOnlineBefore(context, sourceSku, machineCode)
+                    && StringUtils.equals(sourceSku.getMaterialCode(), event.getPlan().getBeforeMaterialCode())
+                    && StringUtils.equals(sourceSku.getMaterialCode(), event.getMaterialCode())
+                    && StringUtils.equals(sourceSku.getProductStatus(), event.getProductStatus())) {
+                return this.getTargetScheduleQtyResolver().previewProductionRemainingQty(context, sourceSku) > 0
+                        && !this.hasSurplusEndingStatusSwitchDemand(context, sourceSku)
+                        && results.stream().noneMatch(original ->
+                        this.getTargetScheduleQtyResolver().isEmbryoStockEnding(context, original));
+            }
+        }
+        return false;
+    }
+
+    /**
      * 在余量收尾准入前按真实逐日降模节奏试算容量，无法清量时冻结普通时间下机身份。
      * 生产段结束后的尾部零目标由余量节点处理，真实减机仍进入完整逐日试算。
      * 选机及容量试算不提交生产或资源；分流成立后仅校正来源身份及原余量账本。
@@ -4469,6 +4660,23 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         if (!this.hasContinuationReductionBeforePlanEnd(context, sourceSku, days.keySet(), physicalMachineCount)) {
             return Collections.emptyMap();
         }
+        return this.buildMonthlyReductionPlan(context, sourceSku, results, shifts, days, false);
+    }
+
+    /**
+     * 按月计划逐日选择原机并分配同一份合法预算。
+     *
+     * @param context 当前排程上下文
+     * @param sourceSku 来源物料
+     * @param results 原机续作行
+     * @param shifts 排程窗口
+     * @param days 按业务日期分组的窗口班次
+     * @param windowUnfinished 原机错开试排已证实本窗有缺口
+     * @return 逐日保留、保机及下机方案
+     */
+    private Map<LocalDate, ContinuationDayReduction> buildMonthlyReductionPlan(LhScheduleContext context,
+            SkuScheduleDTO sourceSku, List<LhScheduleResult> results, List<LhShiftConfigVO> shifts,
+            Map<LocalDate, List<LhShiftConfigVO>> days, boolean windowUnfinished) {
         Map<LocalDate, ContinuationDayReduction> plan = new LinkedHashMap<>(days.size());
         List<LhScheduleResult> activeResults = new ArrayList<>(results);
         List<LhScheduleResult> previousProductionResults = new ArrayList<>();
@@ -4513,12 +4721,11 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                         && Collections.disjoint(previousHeldResults, sides)
                         && sides.stream().noneMatch(result -> context.isContinuousStopHoldDate(
                                 result.getLhMachineCode(), productionDate.minusDays(1)));
-                boolean removed = Collections.disjoint(occupiedResults, sides);
                 int dayCapacity = 0;
                 for (LhShiftConfigVO shift : entry.getValue()) {
-                    // 待减机台不再计入整日容量；降模日前已经开始的夜班仍属于合法生产前缀。
+                    // 业务日从所属首班开始，待减机台没有当日生产容量；独立保机仍保留首个边界夜班。
                     boolean retainedNight = shift.isNightShift() && !productionDate.equals(firstDate)
-                            && (firstHoldDay || removed);
+                            && firstHoldDay;
                     if (producing || retainedNight) {
                         dayCapacity += profile.getCapacities()[shifts.indexOf(shift)];
                     }
@@ -4532,14 +4739,15 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             previousHeldResults = selection.stopHoldResults;
             activeResults = occupiedResults;
         }
+        // 保留机台能清量的组沿用既有余量节点；其余组按冻结的日末角色分配边界班次。
         boolean timedReduction = hasRelease && constrainedCapacity < targetQty;
         String detail = String.format("工厂=%s, 批次=%s, 物料=%s, 状态=%s, 合法余量=%s, "
-                        + "逐日降模后容量=%s, 存在释放需求=%s, 转按时间下机=%s",
+                        + "逐日保留及保机容量=%s, 存在释放需求=%s, 转按时间下机=%s",
                 context.getFactoryCode(), context.getBatchNo(), sourceSku.getMaterialCode(),
                 sourceSku.getProductStatus(), targetQty, constrainedCapacity, hasRelease, timedReduction);
         log.info("续作降模后收尾资格, {}", detail);
         PriorityTraceLogHelper.appendProcessLog(context, "续作降模后收尾资格", detail);
-        if (!timedReduction) {
+        if (!timedReduction && !windowUnfinished) {
             return Collections.emptyMap();
         }
         // 同组来源副本共用冻结结论，防止时间下机请求及后处理读取未校正的初排收尾标记。
@@ -4552,12 +4760,121 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             if (alias.isStrictTargetQty() && !ProductionQuantityPolicy.from(alias, false).isStrictUpperLimit()) {
                 // 撤销预计收尾带来的严格目标身份，防止普通满产下限把真实余量账本抬高到整窗产能。
                 alias.setStrictTargetQty(false);
-                this.getTargetScheduleQtyResolver().applyProductionTargetState(
-                        context, alias, alias.getSurplusQty(), "降模后恢复非收尾续作余量");
             }
+            this.getTargetScheduleQtyResolver().applyProductionTargetState(context, alias, targetQty,
+                    "日末降模按整组合法余量分配");
         }
+        int budget = this.resolveOriginalFinishBudget(context, sourceSku, results,
+                this.getTargetScheduleQtyResolver().previewEffectiveProductionRemainingQty(context, sourceSku));
+        this.allocateReductionShifts(context, plan, profiles, shifts, budget);
         results.forEach(result -> result.setIsEnd("0"));
         return plan;
+    }
+
+    /**
+     * 按日末角色和班次时间分配同一份余量。边界夜班先给待减机台，最后保留的机台承接尾量。
+     * 只写独立试算结果，正式逐日降模应用同一份班量，预演和正式扣账不重复分配。
+     *
+     * @param context 排程窗口及禁换模配置
+     * @param plan 已冻结的逐日保留、保机及释放角色
+     * @param profiles 每台物理机台包含硬占用及两侧共同容量的画像
+     * @param shifts 按时间排列的窗口班次
+     * @param budget 扣除固定计划后的合法可分配余量
+     */
+    private void allocateReductionShifts(LhScheduleContext context, Map<LocalDate, ContinuationDayReduction> plan,
+            List<ContinuationEndingMachineProfile> profiles, List<LhShiftConfigVO> shifts, int budget) {
+        Map<LhScheduleResult, LhScheduleResult> projected = new IdentityHashMap<>();
+        Map<LhScheduleResult, ContinuationEndingMachineProfile> bySide = new IdentityHashMap<>();
+        for (ContinuationEndingMachineProfile profile : profiles) {
+            for (LhScheduleResult side : profile.getOriginals()) {
+                projected.put(side, new LhScheduleResult());
+                bySide.put(side, profile);
+            }
+        }
+        int remaining = budget;
+        for (Map.Entry<LocalDate, List<LhShiftConfigVO>> day : this.groupShiftsByWorkDate(shifts).entrySet()) {
+            ContinuationDayReduction selection = plan.get(day.getKey());
+            selection.productionPlan = projected;
+            // 释放排序已经按物理机台冻结，最后一台接完尾量即可在日内自然下机。
+            List<ContinuationEndingMachineProfile> removed = selection.reduction.getResults().stream()
+                    .filter(side -> !selection.keptResults.contains(side) && !selection.stopHoldResults.contains(side))
+                    .map(bySide::get).distinct().collect(Collectors.toList());
+            ContinuationEndingMachineProfile lastCarrier = selection.requiredMachineCount == 0
+                    && selection.keptResults.isEmpty() && selection.stopHoldResults.isEmpty() && !removed.isEmpty()
+                    ? removed.get(removed.size() - 1) : null;
+            List<ContinuationEndingMachineProfile> ordered = new ArrayList<>(removed);
+            selection.keptResults.stream().map(bySide::get).distinct().forEach(ordered::add);
+            selection.stopHoldResults.stream().map(bySide::get).distinct().forEach(ordered::add);
+            ContinuationDayReduction yesterday = plan.get(day.getKey().minusDays(1));
+            for (LhShiftConfigVO shift : day.getValue()) {
+                int position = shifts.indexOf(shift);
+                LhShiftConfigVO previous = position > 0 ? shifts.get(position - 1) : null;
+                for (ContinuationEndingMachineProfile profile : ordered) {
+                    LhScheduleResult side = profile.getOriginals().get(0);
+                    List<LhScheduleResult> sides = profile.getOriginals().stream()
+                            .map(projected::get).collect(Collectors.toList());
+                    if (!selection.keptResults.contains(side) && profile != lastCarrier) {
+                        boolean held = selection.stopHoldResults.contains(side);
+                        boolean canProduce = held
+                                ? shift.isNightShift() && yesterday != null && !yesterday.stopHoldResults.contains(side)
+                                && !context.isContinuousStopHoldDate(side.getLhMachineCode(), day.getKey().minusDays(1))
+                                : this.canContinueIntoReductionNight(context, previous, shift, sides);
+                        if (!canProduce) {
+                            continue;
+                        }
+                    }
+                    int capacity = profile.getCapacities()[position];
+                    int quantity = Math.min(remaining, capacity);
+                    if (quantity < capacity) {
+                        quantity -= quantity % profile.getMultiple();
+                    }
+                    profile.writeShiftPlan(sides, position, quantity);
+                    remaining -= quantity;
+                    if (profile == lastCarrier && remaining == 0 && quantity > 0) {
+                        selection.completedCarrier.addAll(profile.getOriginals());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 依据上一中班的实际完成时间判断待减物理机台能否续作紧邻的禁换夜班。
+     *
+     * @param context 排程批次的禁换时段配置
+     * @param previous 前一实际班次，窗口首班时为空
+     * @param shift 待分配班次
+     * @param sides 已按时间顺序试算的运行侧
+     * @return 前料实际完工在禁换时段且紧邻夜班时为真
+     */
+    private boolean canContinueIntoReductionNight(LhScheduleContext context, LhShiftConfigVO previous,
+            LhShiftConfigVO shift, List<LhScheduleResult> sides) {
+        if (!this.isAfternoonToNoMouldChangeNightShift(context, previous, shift)
+                || !Objects.equals(previous.getShiftEndDateTime(), shift.getShiftStartDateTime())) {
+            return false;
+        }
+        Date completed = sides.stream().map(side -> ShiftFieldUtil.getShiftEndTime(side, previous.getShiftIndex()))
+                .filter(Objects::nonNull).max(Date::compareTo).orElse(null);
+        return completed != null && LhScheduleTimeUtil.isNoMouldChangeTime(context, completed);
+    }
+
+    /**
+     * 复制本业务日已分配的班量及真实起止，保留降模日前已经提交的结果。
+     *
+     * @param context 当前排程上下文
+     * @param result 正式续作结果
+     * @param shifts 本业务日班次
+     * @param selection 本日冻结的同组分配
+     */
+    private void applyReductionShiftPlan(LhScheduleContext context, LhScheduleResult result,
+            List<LhShiftConfigVO> shifts, ContinuationDayReduction selection) {
+        LhScheduleResult planned = selection.productionPlan.get(result);
+        for (LhShiftConfigVO shift : shifts) {
+            int index = shift.getShiftIndex();
+            this.setShiftPlanQty(result, index, this.resolveShiftPlanQty(planned, index),
+                    ShiftFieldUtil.getShiftStartTime(planned, index), ShiftFieldUtil.getShiftEndTime(planned, index));
+        }
+        this.refreshResultSummary(context, result, shifts);
     }
 
     /**
@@ -4584,7 +4901,10 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             }
             int targetMachineCount = this.lhDailyMouldCalcService.getRequiredMachineCount(context,
                     sourceSku.getMaterialCode(), sourceSku.getProductStatus(), productionDate);
-            if (targetMachineCount >= physicalMachineCount) {
+            int retentionTarget = ShortageMachineDemandCalculator.resolveRetentionMachineCount(context,
+                    this.lhDailyMouldCalcService.getDailyMouldSummary(context, sourceSku.getMaterialCode(),
+                            sourceSku.getProductStatus()), productionDate);
+            if (Math.max(targetMachineCount, retentionTarget) >= physicalMachineCount) {
                 continue;
             }
             // 零目标落在最后正计划日之后时，原机承担已准入的余量；其他下降仍按原降模节奏评估。
@@ -4666,6 +4986,14 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
          * 本日应生产的物理机台数。
          */
         private final int requiredMachineCount;
+        /**
+         * 按日末角色共用的逐班计划，仅在分流到时间下机时生成。
+         */
+        private Map<LhScheduleResult, LhScheduleResult> productionPlan;
+        /**
+         * 在本日承接最后余量并实际完成的运行侧。
+         */
+        private final Set<LhScheduleResult> completedCarrier = Collections.newSetFromMap(new IdentityHashMap<>());
         /**
          * 既有降模排序选出的候选及决策原因。
          */
@@ -4802,7 +5130,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             applyContinuationDayAllocation(context, sourceSku, activeResults, keptResults, capacityMap,
                     demandQty, effectiveDemandQty, remainingTargetQty, productionDate, dayShifts, shifts,
                     recoverable, false, true,
-                    stopHoldResults, reduction.getResults());
+                    stopHoldResults, reduction.getResults(), selection);
             this.appendContinuousStopHoldExemptionAnalysis(context, exemptedStopHoldResults, dayShifts);
             int actualTodayQty = sumScheduledQtyByShifts(activeResults, dayShifts);
             rollingDiffQty = effectiveDemandQty - actualTodayQty;
@@ -5236,6 +5564,10 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         int currentRequiredMachineCount = resolveContinuationDayMinimumMachineCount(
                 context, sourceSku, productionDate, activeResults);
         int currentPhysicalMachineCount = this.countDistinctPhysicalMachineCount(activeResults);
+        int retentionTarget = ShortageMachineDemandCalculator.resolveRetentionMachineCount(context,
+                this.lhDailyMouldCalcService.getDailyMouldSummary(context, sourceSku.getMaterialCode(),
+                        sourceSku.getProductStatus()), productionDate);
+        currentRequiredMachineCount = Math.max(currentRequiredMachineCount, Math.min(currentPhysicalMachineCount, retentionTarget));
         boolean strictTargetReleaseProtected = this.shouldProtectStrictTargetFromFullRelease(
                 currentRequiredMachineCount, remainingTargetQty,
                 strictUpperLimit, currentPhysicalMachineCount);
@@ -7353,6 +7685,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             TimedMachineOffRequest request = new TimedMachineOffRequest();
             request.setSourceSku(sourceSku);
             request.setStartDate(startDate);
+            request.setReductionProductionAllocated(context.getContinuationTimedReductionSkus().contains(sourceSku));
             request.setProfile(profile);
             context.getTimedMachineOffRequests().add(request);
         }
@@ -8107,6 +8440,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
      * @param dailyStandardMachineCountDecision true-普通续作已按日标准量确定最终机台数
      * @param stopHoldResults 当日停产保机结果
      * @param reductionResults 本轮选机快照，只按生产和保机处置过滤，不重新选择
+     * @param selection 本日角色及可选的整组余量分配
      */
     private void applyContinuationDayAllocation(LhScheduleContext context,
                                                 SkuScheduleDTO sourceSku,
@@ -8123,7 +8457,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                                                 boolean keepAllActiveMachinesForCurrentDay,
                                                 boolean dailyStandardMachineCountDecision,
                                                 List<LhScheduleResult> stopHoldResults,
-                                                List<LhScheduleResult> reductionResults) {
+                                                List<LhScheduleResult> reductionResults,
+                                                ContinuationDayReduction selection) {
         boolean ending = hasEndingResult(activeResults);
         ProductionQuantityPolicy policy = ProductionQuantityPolicy.from(sourceSku, ending);
         boolean fillKeptMachineCapacity = !ending
@@ -8154,7 +8489,12 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             int machineCapacity = Math.max(0, capacityMap.getOrDefault(result, 0));
             // 班次量、胶囊上限和起止时间仍由现有重分配入口统一计算。
             int allocation = dayAllocationMap.get(result);
-            redistributeShiftQty(context, result, dayShifts, allocation);
+            if (selection.productionPlan != null) {
+                this.applyReductionShiftPlan(context, result, dayShifts, selection);
+                allocation = this.sumScheduledQtyByShifts(Collections.singletonList(result), dayShifts);
+            } else {
+                redistributeShiftQty(context, result, dayShifts, allocation);
+            }
             remainingDemandQty = Math.max(0, remainingDemandQty - allocation);
             if (fillKeptMachineCapacity && effectiveDemandQty <= 0 && allocation > 0) {
                 log.info("续作非收尾零dayN保留机台继续满产, 日期: {}, materialCode: {}, machineCode: {}, "
@@ -8173,6 +8513,9 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         }
         // 停产保机首日从早班开始，保留前置夜班原续作量；连续保机后续日清空夜、早、中三班。
         for (LhScheduleResult result : stopHoldResults) {
+            if (selection.productionPlan != null) {
+                this.applyReductionShiftPlan(context, result, dayShifts, selection);
+            }
             List<LhShiftConfigVO> stopHoldShifts = this.registerContinuousStopHoldShifts(
                     context, result, productionDate, dayShifts);
             redistributeShiftQty(context, result, stopHoldShifts, 0);
@@ -8203,6 +8546,11 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         // 真正释放候选已确定，保存清零前画像供余量收尾后的独立时间服务使用。
         this.prepareTimedMachineOffRequests(context, sourceSku, activeResults, removedResults,
                 allShifts, productionDate);
+        if (!selection.completedCarrier.isEmpty()) {
+            context.getTimedMachineOffRequests().stream()
+                    .filter(request -> selection.completedCarrier.contains(request.getProfile().getOriginals().get(0)))
+                    .forEach(request -> request.setReleasedOnCompletion(true));
+        }
         Map<LhScheduleResult, Integer> firstPositiveShiftBeforeOfflineMap =
                 new IdentityHashMap<LhScheduleResult, Integer>(removedResults.size());
         Map<LhScheduleResult, Integer> lastPositiveShiftBeforeOfflineMap =
@@ -8254,7 +8602,16 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             if (occupiedResults.contains(result) || supplementResults.contains(result)) {
                 continue;
             }
-            if (dailyStandardMachineCountDecision) {
+            if (selection.productionPlan != null) {
+                // 释放后续班次，恢复本日已按同组合法预算确定的边界夜班或末台生产段。
+                this.clearContinuationShiftsFromDate(context, result, allShifts, productionDate);
+                this.applyReductionShiftPlan(context, result, dayShifts, selection);
+                log.info("续作日末降模前料分配, 批次={}, 物料={}, 状态={}, 机台={}, 业务日={}, 当日排量={}, 末台清量={}",
+                        context.getBatchNo(), sourceSku.getMaterialCode(), sourceSku.getProductStatus(),
+                        result.getLhMachineCode(), productionDate,
+                        this.sumScheduledQtyByShifts(Collections.singletonList(result), dayShifts),
+                        selection.completedCarrier.contains(result));
+            } else if (dailyStandardMachineCountDecision) {
                 // 先清空当前业务日及后续班次，再仅恢复中班后紧接的不可换模边界晚班；早班、中班必须真实释放。
                 clearContinuationShiftsFromDate(context, result, allShifts, productionDate);
                 LocalDate releaseWorkDate = resolveLastPlannedShiftWorkDate(result, allShifts);
@@ -9965,7 +10322,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             }
             // 新场景的日标准有效产能已在整窗试算中计入，禁止后处理再次补量或重新分摊。
             if (context.getSharedEmbryoStockEndingMachineQuotaMap().containsKey(result)
-                    || context.getContinuationSurplusEndingAllocatedResults().contains(result)) {
+                    || context.getContinuationSurplusEndingAllocatedResults().contains(result)
+                    || context.getContinuationTimedReductionSkus().contains(this.resolveResultSourceSku(context, result))) {
                 continue;
             }
             int shiftCapacity = Objects.isNull(result.getSingleMouldShiftQty())
@@ -11585,10 +11943,8 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
             int requiredMachineCount = resolveContinuationDayMinimumMachineCount(
                     context, sourceSku, firstAddMachineProductionDate, continuousMachineResults);
             int shortageMachineCount = Math.max(0, requiredMachineCount - activeMachineCount);
-            // Map目标总机台数已被续作机台满足时（含目标为0、requiredMachineCount<=activeMachineCount），
-            // 任何模式（含历史欠产超阈值的强制增机模式）都禁止再生成新增补偿：
-            // 历史欠产只影响目标量/账本，不得突破统一Map目标总机台数（如 3302002563 dayN=66,66,66
-            // 一台 K1303 已满足，却因欠产 470>阈值 100 仍多开 K1201）。
+            // 普通补偿只补月计划缺口，欠产额外开机延后到置换结束。
+            // 历史欠产不能在补偿阶段再次扩大台数或数量账本，零目标仍沿用原有收尾规则。
             if (isContinuationDayMachineCountSatisfied(
                     context, sourceSku, activeMachineCount, requiredMachineCount)) {
                 log.info("续作加机台需求跳过，已有续作机台满足统一Map目标总机台数, materialCode: {}, "
@@ -12750,6 +13106,7 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
 
     /**
      * 按实际喷砂来源幂等生成原机原模恢复候选，复用来源需求的共享账本。
+     * 已预留跨机转移时跳过原机恢复，由普通共享需求及历史指定后料承接剩余量。
      *
      * @param context 喷砂释放事件及数量账本
      * @param sourceSku 已存在的同物料状态需求
@@ -12762,6 +13119,11 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                 .getOnlySandBlastContinuationReleaseWindowMap()
                 .get(releasedMachineCode);
         if (Objects.isNull(releaseWindow) || Objects.isNull(releaseWindow.getCleanStartTime())) {
+            return false;
+        }
+        if (context.getCleaningPlanRuntimeState().getCrossMachineTransferSources().containsKey(releasedMachineCode)) {
+            // 剩余量继续由历史后料共享账本承接，不能再建立抢回原模的原机恢复任务。
+            context.getCleaningPlanRuntimeState().getPendingRecoveryMachineCodes().remove(releasedMachineCode);
             return false;
         }
         int productionRemainingQty = getTargetScheduleQtyResolver()
@@ -13016,25 +13378,6 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
         LocalDate firstAddMachineDate = DailyMachineExpansionPlanner.resolveFirstDailyLookAheadAddMachineDate(
                 this.lhDailyMouldCalcService, context, sourceSku, activeMachineCount,
                 ScheduleTypeEnum.CONTINUOUS.getCode(), startDate, earlyProductionMaxDate);
-        if (Objects.nonNull(firstAddMachineDate) || !isContinuationForcedShortageMode(context, sourceSku)) {
-            return firstAddMachineDate;
-        }
-        /*
-         * 欠产超阈值只决定“必须继续尝试增机”，不能丢失增机的业务生效日期。
-         * 日期仍按同一套原始 dayN 逐日后看规则计算，避免补偿 SKU 进入 S4.5 后
-         * 被已经消费为 0 的日计划剩余额度顺延到更晚日期。
-         */
-        firstAddMachineDate = DailyMachineExpansionPlanner.resolveFirstDailyLookAheadAddMachineDate(
-                this.lhDailyMouldCalcService, context, sourceSku, activeMachineCount,
-                ScheduleTypeEnum.CONTINUOUS.getCode(), startDate, earlyProductionMaxDate);
-        if (Objects.nonNull(firstAddMachineDate)) {
-            log.info("续作强制增机补偿对齐原始dayN首次增机日期, scheduleDate: {}, materialCode: {}, "
-                            + "historyShortageQty: {}, threshold: {}, activeMachineCount: {}, firstAddMachineDate: {}",
-                    LhScheduleTimeUtil.formatDate(context.getScheduleDate()), sourceSku.getMaterialCode(),
-                    Math.max(0, sourceSku.getMonthlyHistoryShortageQty()),
-                    Math.max(0, DailyMachineExpansionPlanner.resolveShortageAddMachineThreshold(context)),
-                    activeMachineCount, firstAddMachineDate);
-        }
         return firstAddMachineDate;
     }
 
@@ -13106,13 +13449,6 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                 || CollectionUtils.isEmpty(sourceSku.getDailyPlanQuotaMap())) {
             return 0;
         }
-        if (isContinuationForcedShortageMode(context, sourceSku)) {
-            /*
-             * 强制增机仍按窗口后剩余欠产回落到阈值的既有目标量控制；
-             * 首次增机日期仅负责时间轴对齐，不能把强制补偿量收窄为 dayN 差额。
-             */
-            return 0;
-        }
         int dailyStandardQty = resolveContinuationDailyStandardQty(context, sourceSku);
         if (dailyStandardQty <= 0) {
             dailyStandardQty = Math.max(0, sourceSku.getShiftCapacity()) * LhScheduleConstant.DEFAULT_SHIFTS_PER_DAY;
@@ -13138,23 +13474,6 @@ public class ContinuousProductionStrategy implements IProductionStrategy {
                     formatDailyPlanQuotaSummary(sourceSku));
         }
         return compensationQty;
-    }
-
-    /**
-     * 判断续作 SKU 是否进入欠产超阈值的强制增机模式。
-     *
-     * @param context 排程上下文
-     * @param sourceSku 来源续作 SKU
-     * @return true-欠产超过有效阈值；false-未进入强制增机模式
-     */
-    private boolean isContinuationForcedShortageMode(LhScheduleContext context,
-                                                      SkuScheduleDTO sourceSku) {
-        if (Objects.isNull(context) || Objects.isNull(sourceSku)) {
-            return false;
-        }
-        int threshold = Math.max(0, DailyMachineExpansionPlanner.resolveShortageAddMachineThreshold(context));
-        int historyShortageQty = Math.max(0, sourceSku.getMonthlyHistoryShortageQty());
-        return threshold > 0 && historyShortageQty > threshold;
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.util.ActualMouldPlanSupport;
+
 import cn.hutool.core.date.DateUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
@@ -156,6 +158,12 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
 
     @Resource
     private LhMouldChangePlanEntityMapper lhMouldChangePlanMapper;
+
+    /**
+     * 读取本批自动排程保存的换模输出记录。
+     */
+    @Resource
+    private LhScheduleProcessLogMapper processLogMapper;
 
     @Resource
     private LhScheduleResultMapper lhScheduleResultMapper;
@@ -900,6 +908,9 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
     /**
      * 解析模具交替计划最终使用的模具号。
      *
+     * <p>精确关联自动排程正量动作的01/02计划优先保留实际完整模具组，不读取最新MES或随机配置覆盖。
+     * 以下推算仅适用于未匹配自动动作的原有手工、导入及插单等计划，保持其原有行为。</p>
+     *
      * <p>换活字块计划优先直接使用匹配到的在机模具号：单控机台（编码以 L/R 结尾）只取
      * 本侧在机模具号，双模机台按物理机台整机口径取；未匹配到有效在机模具号时，保留并
      * 归一化计划原模具号作为兜底；
@@ -921,7 +932,16 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
             return planList == null ? Collections.emptyList() : planList;
         }
 
+        Set<LhMouldChangePlan> actualPlans = this.resolveActualMouldPlans(planList);
+        if (!actualPlans.isEmpty()) {
+            String mouldPrefix = I18nUtil.getMessage(REMARK_MOULD_CODE_KEY);
+            actualPlans.forEach(plan -> plan.setRemark(Arrays.stream(StringUtils.defaultString(plan.getRemark()).split("；"))
+                    .filter(item -> !item.startsWith(mouldPrefix) && !item.startsWith("模具号"))
+                    .collect(Collectors.joining("；"))));
+            this.appendBaseRemarks(new ArrayList<>(actualPlans));
+        }
         List<LhMouldChangePlan> mouldResolutionPlanList = planList.stream()
+                .filter(plan -> !actualPlans.contains(plan))
                 .filter(Objects::nonNull)
                 // 离机喷砂原机已换料，刷新不得补回离机模具或覆盖组合备注。
                 .filter(plan -> !LhCleaningPlanFinalizer.isOnlySandBlastSourcePresentation(plan))
@@ -1019,6 +1039,29 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
     }
 
     /**
+     * 批量读取同工厂同批次的自动结果，一次建立动作索引；不逐计划查询或读取最新 MES。
+     *
+     * @param plans 待刷新计划
+     * @return 有自动动作来源而应受保护的计划集合
+     */
+    private Set<LhMouldChangePlan> resolveActualMouldPlans(List<LhMouldChangePlan> plans) {
+        List<LhMouldChangePlan> candidates = plans.stream().filter(ActualMouldPlanSupport::isProductionChange)
+                .filter(plan -> StringUtils.isNotBlank(plan.getFactoryCode()) && StringUtils.isNotBlank(plan.getLhResultBatchNo())
+                        && plan.getScheduleDate() != null && plan.getPlanDate() != null).collect(Collectors.toList());
+        if (candidates.isEmpty() || lhScheduleResultMapper == null) {
+            return Collections.emptySet();
+        }
+        Set<String> factories = candidates.stream().map(LhMouldChangePlan::getFactoryCode).collect(Collectors.toSet());
+        Set<String> batches = candidates.stream().map(LhMouldChangePlan::getLhResultBatchNo).collect(Collectors.toSet());
+        Set<Date> dates = candidates.stream().map(LhMouldChangePlan::getScheduleDate).collect(Collectors.toSet());
+        List<LhScheduleResult> results = lhScheduleResultMapper.selectList(new LambdaQueryWrapper<LhScheduleResult>()
+                .in(LhScheduleResult::getFactoryCode, factories).in(LhScheduleResult::getBatchNo, batches)
+                .in(LhScheduleResult::getScheduleDate, dates).eq(LhScheduleResult::getDataSource, "0")
+                .eq(LhScheduleResult::getIsChangeMould, "1"));
+        return ActualMouldPlanSupport.apply(candidates, results);
+    }
+
+    /**
      * 补齐已有实际模具计划的基础备注，并按完整项保留原业务说明。
      * 基础备注先于业务追加说明展示，重复收口时同一项只保留一次。
      *
@@ -1042,6 +1085,29 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
                     .distinct().collect(Collectors.joining("；"));
             plan.setRemark(mergedRemark);
         });
+    }
+
+    /**
+     * 同步换模计划备注中的模具号项，保证字段留空时也能去掉旧模具号。
+     *
+     * @param planList 模具号已确定的换模计划
+     */
+    @Override
+    public void synchronizeMouldCodeRemarks(List<LhMouldChangePlan> planList) {
+        if (CollectionUtils.isEmpty(planList)) {
+            return;
+        }
+        String mouldPrefix = I18nUtil.getMessage(REMARK_MOULD_CODE_KEY);
+        for (LhMouldChangePlan plan : planList) {
+            List<String> remarkParts = Arrays.stream(StringUtils.defaultString(plan.getRemark()).split("；"))
+                    .filter(StringUtils::isNotBlank)
+                    .filter(part -> !StringUtils.startsWithAny(part, mouldPrefix, "模具号：", "模具号:"))
+                    .collect(Collectors.toList());
+            if (StringUtils.isNotBlank(plan.getMouldCode())) {
+                remarkParts.add(mouldPrefix + plan.getMouldCode());
+            }
+            plan.setRemark(String.join("；", remarkParts));
+        }
     }
 
     /**
@@ -1482,8 +1548,19 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
             return;
         }
 
-        List<LhMouldChangePlan> list = this.resolveMouldCode(planList);
-        this.baseDao.updateBatch(list);
+        Set<String> generated = processLogMapper.selectList(new LambdaQueryWrapper<LhScheduleProcessLog>()
+                .select(LhScheduleProcessLog::getLogDetail)
+                .eq(LhScheduleProcessLog::getBusiCode, factoryCode)
+                .eq(LhScheduleProcessLog::getBatchNo, lhResultBatchNo)
+                .eq(LhScheduleProcessLog::getTitle, ActualMouldPlanSupport.REGULAR_OUTPUT_TITLE))
+                .stream().map(LhScheduleProcessLog::getLogDetail).collect(Collectors.toSet());
+        Map<Boolean, List<LhMouldChangePlan>> byOrigin = planList.stream().collect(Collectors.partitioningBy(plan ->
+                MouldChangeTypeEnum.REGULAR.getCode().equals(plan.getChangeMouldType())
+                        && generated.contains(ActualMouldPlanSupport.regularOutputSnapshot(plan))));
+        // 仅保护本轮实际保存的指定输出，其余计划沿用刷新入口原有行为。
+        this.resolveMouldCode(byOrigin.get(false));
+        this.synchronizeMouldCodeRemarks(byOrigin.get(true));
+        this.baseDao.updateBatch(planList);
     }
 
     /**
@@ -2324,7 +2401,8 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
      * 排程发布
      * 校验规则：
      * 1. 未勾选记录时返回提示
-     * 2. 勾选记录中包含历史记录（排程日期早于当前日期）时返回明确提示
+     * 2. 勾选记录中包含历史记录（排程日期早于当前日期）时返回明确提示；
+     *    分厂开启SYS0302013开关时临时放开该分厂的历史记录发布
      * 3. 已发布的数据不允许重复发布
      * 4. 班次为空的数据不允许发布
      */
@@ -2350,12 +2428,17 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
             }
 
             // 校验是否包含历史记录（排程日期早于当前日期）
+            // SYS0302013开关打开的分厂临时放开历史记录发布（供MES验证历史数据下发），开关关闭或未配置时仍拦截
             Date today = DateUtil.beginOfDay(new Date());
             List<LhMouldChangePlan> historyList = planList.stream()
                     .filter(item -> item.getScheduleDate() != null && item.getScheduleDate().before(today))
                     .collect(Collectors.toList());
-            if (CollectionUtils.isNotEmpty(historyList)) {
-                String historyDetails = historyList.stream()
+            // 剔除已开启历史发布开关的分厂记录，剩余的历史记录仍拦截
+            List<LhMouldChangePlan> blockedHistoryList = historyList.stream()
+                    .filter(item -> !lhParamsService.isMouldChangeIssueAllowHistory(item.getFactoryCode()))
+                    .collect(Collectors.toList());
+            if (CollectionUtils.isNotEmpty(blockedHistoryList)) {
+                String historyDetails = blockedHistoryList.stream()
                         .map(item -> String.format("%s/%s",
                                 StringUtil.isNotBlank(item.getLhResultBatchNo()) ? item.getLhResultBatchNo() : "-",
                                 StringUtil.isNotBlank(item.getOrderNo()) ? item.getOrderNo() : "-"))
@@ -2363,6 +2446,14 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
                 String msg = I18nUtil.getMessage("ui.data.alert.lhMouldChangePlan.hasHistoryData");
                 msg = StringUtils.format(msg, historyDetails);
                 return AjaxResult.error(msg);
+            }
+            if (CollectionUtils.isNotEmpty(historyList)) {
+                // 开关放开的历史记录发布留痕，便于验证结束后追溯
+                log.warn("SYS0302013开关放开历史记录发布: 批次/订单={}", historyList.stream()
+                        .map(item -> String.format("%s/%s",
+                                StringUtil.isNotBlank(item.getLhResultBatchNo()) ? item.getLhResultBatchNo() : "-",
+                                StringUtil.isNotBlank(item.getOrderNo()) ? item.getOrderNo() : "-"))
+                        .collect(Collectors.joining("; ")));
             }
 
             // 全量发布说明：发布范围为该排程日期+工厂下全部记录（不区分发布状态），
@@ -2397,7 +2488,9 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
                 moldAlterPlan.setPlanSpecDesc(plan.getAfterMaterialDesc());
                 moldAlterPlan.setChangeMoldType(plan.getChangeMouldType());
                 moldAlterPlan.setMoldNo(plan.getMouldCode());
-                moldAlterPlan.setScheduleDate(plan.getScheduleDate());
+                // MES中间表MOLD_ALTER_PLAN的SCHEDULE_DATE列按MES侧历史逻辑存计划日期（非排程日期），
+                // 故下发时将模具交替计划的计划日期PLAN_DATE赋给SCHEDULE_DATE，MES按计划日期消费
+                moldAlterPlan.setScheduleDate(plan.getPlanDate());
                 moldAlterPlanList.add(moldAlterPlan);
             }
 

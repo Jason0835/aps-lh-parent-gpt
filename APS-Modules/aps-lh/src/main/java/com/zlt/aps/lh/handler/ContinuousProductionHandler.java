@@ -14,6 +14,7 @@ import com.zlt.aps.lh.engine.strategy.impl.NewSpecProductionStrategy;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
 import com.zlt.aps.lh.service.impl.LhEquipmentPlanScheduleService;
 import com.zlt.aps.lh.service.impl.PreviousAlternatePlanReuseService;
+import com.zlt.aps.lh.service.impl.SprayMouldCrossMachineTransferService;
 import com.zlt.aps.lh.service.impl.TimedMachineOffShiftService;
 import com.zlt.aps.lh.service.impl.TimedMachineOffLoadPreviewService;
 import com.zlt.aps.lh.service.impl.TimedMachineOffCleaningHandoffService;
@@ -46,6 +47,12 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
 
     @Resource
     private ScheduleStrategyFactory strategyFactory;
+
+    /**
+     * 在备用模具准备前建立原模转移的联合回滚边界。
+     */
+    @Resource
+    private SprayMouldCrossMachineTransferService sprayMouldCrossMachineTransferService;
 
     /**
      * 在所有实机来源和历史关系就绪后统一冻结胎胚库存份额。
@@ -98,6 +105,35 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
                 context.getFactoryCode(), LhScheduleTimeUtil.formatDate(context.getScheduleTargetDate()),
                 context.getContinuousSkuList().size(), context.getNewSpecSkuList().size(),
                 context.getScheduleResultList().size());
+        this.prepareInputs(context);
+        sprayMouldCrossMachineTransferService.execute(context, () -> this.scheduleContinuousAndReuse(context));
+
+        // 历史联合承接确认或回滚结束后再恢复，避免换活字块和结构切换先占用原机。
+        newSpecProductionStrategy.schedulePrioritySandBlastRecoveries(context,
+                strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
+                strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy());
+
+        // S4.4.5 先按最终释放时间尝试共模换活字块（含结构候选），再将真实剩余需求交给结构切换。
+        typeBlockProductionStrategy.scheduleTypeBlockChange(context);
+
+        // 换活字块可能移出或回写待新增SKU，需重新构建结构视图供 S4.5 新增排序使用。
+        context.rebuildStructureSkuMapFromPending(context.getNewSpecSkuList());
+        log.info("换活字块衔接排产完成, 排程结果数: {}, 待新增SKU: {}",
+                context.getScheduleResultList().size(), context.getNewSpecSkuList().size());
+
+        // S4.4.6 续作后全量启用机台排序日志：排序逻辑不变，只展示均衡和换活字块后的真实机台状态。
+        strategyFactory.getMachineMatchStrategy().traceEnabledMachineSort(context);
+    }
+
+    /**
+     * 在阶段快照之前一次性确认在机、独立调整、历史关系及胎胚份额。
+     *
+     * @param context 已归集需求的批次上下文
+     */
+    public void prepareInputs(LhScheduleContext context) {
+        if (context.isContinuationInputsPrepared()) {
+            return;
+        }
         // S4.4正式排产前校验真实在机模具，失败时不进入续作、换活字块及新增排产链路。
         continuationOnlineMouldValidator.validate(context);
         // 历史资格、释放排序与正式承接必须看到同一份独立调整需求。
@@ -106,6 +142,15 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
         previousAlternatePlanReuseService.prepareReleaseEvents(context);
         targetScheduleQtyResolver.initializeRealMachineEmbryoAllocations(context);
         previousAlternateMachineOrderService.initializePreviousAlternateMachineOrder(context);
+        context.setContinuationInputsPrepared(true);
+    }
+
+    /**
+     * 完成备用模具准备、续作计算和历史承接，供跨机转移整体提交或恢复。
+     *
+     * @param context 本批共享排程状态
+     */
+    private void scheduleContinuousAndReuse(LhScheduleContext context) {
         // 指定后料先保护空闲模具，后续喷砂置换只能使用未预留的完整组。
         previousAlternatePlanReuseService.prepareSandBlastMouldReservations(context);
         ISkuPriorityStrategy priorityStrategy = strategyFactory.getSkuPriorityStrategy();
@@ -149,21 +194,6 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
         // 联合尝试确认后再释放预留，失败历史留下的空闲组交还受影响喷砂来源。
         previousAlternatePlanReuseService.completeSandBlastMouldReservations(context);
 
-        // 历史联合承接确认或回滚结束后再恢复，避免换活字块和结构切换先占用原机。
-        newSpecProductionStrategy.schedulePrioritySandBlastRecoveries(context,
-                strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
-                strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy());
-
-        // S4.4.5 先按最终释放时间尝试共模换活字块（含结构候选），再将真实剩余需求交给结构切换。
-        typeBlockProductionStrategy.scheduleTypeBlockChange(context);
-
-        // 换活字块可能移出或回写待新增SKU，需重新构建结构视图供 S4.5 新增排序使用。
-        context.rebuildStructureSkuMapFromPending(context.getNewSpecSkuList());
-        log.info("换活字块衔接排产完成, 排程结果数: {}, 待新增SKU: {}",
-                context.getScheduleResultList().size(), context.getNewSpecSkuList().size());
-
-        // S4.4.6 续作后全量启用机台排序日志：排序逻辑不变，只展示均衡和换活字块后的真实机台状态。
-        strategyFactory.getMachineMatchStrategy().traceEnabledMachineSort(context);
     }
 
     @Override

@@ -87,10 +87,10 @@ public final class PreviousAlternateActionPlan implements Serializable {
     public static PreviousAlternateActionPlan resolve(LhScheduleContext context,
             PreviousAlternatePlanReleaseEvent event) {
         if (event.getExecutionPlan() != null) {
-            return event.getExecutionPlan().getAction();
+            return applySelection(context, event, event.getExecutionPlan().getAction());
         }
         if (Objects.nonNull(event.getActualActionPlan())) {
-            return event.getActualActionPlan();
+            return applySelection(context, event, event.getActualActionPlan());
         }
         Set<String> originalMoulds = event.getOriginalMouldCodes().stream()
                 .filter(StringUtils::isNotBlank).map(String::trim)
@@ -132,7 +132,22 @@ public final class PreviousAlternateActionPlan implements Serializable {
                 resolveBeforeProductStatus(context, event));
         // 仅缓存固定输入事实；候选选定模具与资源仍由既有预演快照和重放机制维护。
         event.setActualActionPlan(action);
-        return action;
+        return applySelection(context, event, action);
+    }
+
+    /**
+     * 将局部完整组的实际类型应用到只读动作，不改写历史事实缓存。
+     *
+     * @param context 当前候选作用域
+     * @param event 历史事件
+     * @param original 原事实动作
+     * @return 当前候选实际动作
+     */
+    private static PreviousAlternateActionPlan applySelection(LhScheduleContext context,
+            PreviousAlternatePlanReleaseEvent event, PreviousAlternateActionPlan original) {
+        MouldSelectionDecision selected = context.getActiveMouldSelections().get(event.getMachineCode());
+        return selected != null && selected.matches(event.getPlan().getAfterMaterialCode(), event.getMachineCode())
+                ? original.withActionType(selected.getActionType(), selected.getReason()) : original;
     }
 
     /**
@@ -144,6 +159,18 @@ public final class PreviousAlternateActionPlan implements Serializable {
     public PreviousAlternateActionPlan withRegularReplacement(String reason) {
         return new PreviousAlternateActionPlan(MouldChangeTypeEnum.REGULAR.getCode(),
                 originalMouldCodes, reason, beforeMaterialCode, beforeProductStatus);
+    }
+
+    /**
+     * 根据完整时间轴确认的动作生成快照，保留原料身份与原装机事实。
+     *
+     * @param actionType 实际01或02类型
+     * @param reason 实际动作选择原因
+     * @return 可随组合重放的实际动作
+     */
+    public PreviousAlternateActionPlan withActionType(String actionType, String reason) {
+        return new PreviousAlternateActionPlan(actionType, originalMouldCodes, reason,
+                beforeMaterialCode, beforeProductStatus);
     }
 
     /**

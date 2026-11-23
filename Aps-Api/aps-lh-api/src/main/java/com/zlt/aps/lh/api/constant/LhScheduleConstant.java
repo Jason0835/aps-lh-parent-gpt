@@ -642,6 +642,11 @@ public final class LhScheduleConstant {
     public static final String PRIORITY_CONTINUATION_MACHINE_PREFIXES = "K21,K22";
 
     /**
+     * 轻量化物流的默认成型机前缀及按优先级排列的硫化机前缀。
+     */
+    public static final String LIGHTWEIGHT_LOGISTICS_CONFIG = "H11,H12,H13~K11,K12,K13,K14";
+
+    /**
      * 收尾落在夜班或错开模具交替自动补量开关默认值（0-关闭，1-开启）
      */
     public static final int ENDING_AUTO_FILL_ENABLED = 1;

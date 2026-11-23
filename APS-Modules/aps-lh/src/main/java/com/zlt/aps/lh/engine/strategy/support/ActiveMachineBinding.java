@@ -1,5 +1,7 @@
 package com.zlt.aps.lh.engine.strategy.support;
 
+import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 
@@ -47,6 +49,31 @@ public class ActiveMachineBinding {
      * 独立结构切换前置绑定，后续班次只能续排该绑定，不重复换模或首检。
      */
     private boolean structureSwitchBinding;
+
+    /**
+     * 核实本绑定的主侧和配对侧仍保留原结果且机台未换料。
+     *
+     * @param context 当前资源及结果
+     * @return 绑定是否仍可续排
+     */
+    public boolean isCurrent(LhScheduleContext context) {
+        return this.isCurrentSide(context, machineCode, scheduleResult)
+                && (!this.hasPairMachine() || this.isCurrentSide(context, pairMachineCode, pairScheduleResult));
+    }
+
+    /**
+     * 按结果对象身份检查单侧占用，排除已回滚或已换料的机台。
+     *
+     * @param context 当前资源及结果
+     * @param code 运行态机台编号
+     * @param result 本绑定原结果
+     * @return 当前侧仍有效时为真
+     */
+    private boolean isCurrentSide(LhScheduleContext context, String code, LhScheduleResult result) {
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(code);
+        return machine != null && Objects.equals(machine.getCurrentMaterialCode(), sku.getMaterialCode())
+                && result != null && context.getScheduleResultList().stream().anyMatch(row -> row == result);
+    }
 
     /**
      * 判断当前绑定是否由独立结构切换步骤提交。

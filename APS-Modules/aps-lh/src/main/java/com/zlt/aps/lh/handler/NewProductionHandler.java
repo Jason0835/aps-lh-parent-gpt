@@ -49,8 +49,7 @@ import java.util.stream.Collectors;
  *
  * <p>注意：试制、量试、小批量、正规 SKU 的差异主要在排序 tie-break、单控机台约束、
  * 严格目标量和班次补满策略中体现，不应在本 Handler 中新增并行业务分支；
- * 唯一例外是硫化参数 SYS0311004=0 时在入口统一拦截试制、量试 SKU 的真实机台排产
- * （续作排产不受该参数影响），同时在拦截前冻结未命中前日指定交替的候选，供 S4.5.3 虚拟机台最终兜底。</p>
+ * 有正硫化余量的试制量试退出普通新增竞争，续作链和前日指定实机先承接，虚拟阶段按最终结果补量。</p>
  *
  * @author APS
  */
@@ -81,6 +80,7 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
 
         this.prepareCandidateSnapshots(context);
         this.excludeTrialMassTrialNewSpecSkus(context);
+        this.captureShortageEndingSources(context);
 
         try {
             // 获取 S4.5 新增排产策略；特殊材料置换由本 Handler 完成后的独立 S4.5.1 步骤执行。
@@ -181,23 +181,32 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
     }
 
     /**
-     * SYS0311004=0时拦截新增排产链路中的试制、量试SKU。
+     * 普通新增出队前保存候选身份。只按硫化余量作为收尾目标的来源允许后置处理。
      *
-     * <p>硫化参数SYS0311004只控制新增排产：参数=0时施工阶段为试制（01）、量试（02）的SKU
-     * 不得通过新增排产上机；续作排产、同物料多状态续作切换和续作加机台补偿（续作衍生）
-     * 均不受该参数影响。前日指定交替残量仅退出普通竞争，不清零数量或覆盖未排原因。
-     * 其他SKU在S4.5入口统一执行拦截：</p>
-     * <ul>
-     *   <li>命中SKU写未排记录（按物料+产品状态去重替换，未排数量为0）；</li>
-     *   <li>目标量清零、移出结构待排池、全量SKU复合索引和活跃胎胚清单，语义与S4.3准入拦截清理一致；</li>
-     *   <li>按对象身份从新增待排列表移除，避免DTO值相等误删同键其它副本。</li>
-     * </ul>
+     * @param context 已完成续作及专项阶段的上下文
+     */
+    private void captureShortageEndingSources(LhScheduleContext context) {
+        List<SkuScheduleDTO> sources = new ArrayList<>(context.getNewSpecSkuList());
+        for (SkuScheduleDTO sku : sources) {
+            if (sku != null && sku.getSurplusQty() > 0 && !sku.isStrictNewSpecShortageOnly()
+                    && !context.isFutureOnlyEarlyProductionCandidate(sku)
+                    && !targetScheduleQtyResolver.isEmbryoStockEnding(context, sku)
+                    && (sku.getSurplusQty() >= sku.getEmbryoStock() || targetScheduleQtyResolver.isSharedEmbryoInWindow(context, sku))
+                    && strategyFactory.getEndingJudgmentStrategy().isCurrentWindowEnding(context, sku)) {
+                sku.setCuringSurplusEnding(true);
+            }
+        }
+        context.setShortageExpansionSources(sources);
+    }
+
+    /**
+     * 移出不能参与普通实机新增的试制量试候选。已登记虚拟候选保留硫化余量，
+     * 指定交替保留原机绑定，续作增机补偿仍由续作规则承接。
      *
      * @param context 排程上下文
      */
     private void excludeTrialMassTrialNewSpecSkus(LhScheduleContext context) {
-        if (PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                || CollectionUtils.isEmpty(context.getNewSpecSkuList())) {
+        if (CollectionUtils.isEmpty(context.getNewSpecSkuList())) {
             return;
         }
         // 指定链已执行完整窗口，仅退出普通新增竞争；续作补偿继续沿用已有独立豁免。
@@ -229,27 +238,27 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
         for (int index = 0; index < blockedSkuList.size(); index++) {
             this.appendOrReplaceUnscheduledResult(
                     context, blockedSkuList.get(index), blockedResultList.get(index));
-            this.cleanupExcludedTrialSku(context, blockedSkuList.get(index));
+            this.cleanupExcludedTrialSku(context, blockedSkuList.get(index),
+                    blockedResultList.get(index).getUnscheduledReason());
         }
-        log.info("新增排产试制量试参数拦截完成, factoryCode: {}, batchNo: {}, blockedCount: {}, "
-                        + "remainingNewSpecCount: {}, reason: {}",
+        log.info("试制量试退出普通实机新增完成, factoryCode: {}, batchNo: {}, blockedCount: {}, "
+                        + "remainingNewSpecCount: {}",
                 context.getFactoryCode(), context.getBatchNo(), blockedSkuList.size(),
-                context.getNewSpecSkuList().size(),
-                PendingSkuUnscheduledRule.NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON);
+                context.getNewSpecSkuList().size());
     }
 
     /**
-     * 开关关闭时结束指定试制量试的普通新增竞争，保留原机跨日绑定共用的数量和索引。
+     * 结束指定试制量试的普通新增竞争，保留原机跨日绑定共用的数量和索引。
      * @param context 已完成前日指定承接的上下文
      */
     private void detachPreviousAlternateTrialSkus(LhScheduleContext context) {
         List<SkuScheduleDTO> specifiedSkus = context.getNewSpecSkuList().stream()
                 .filter(context::hasPreviousAlternateTrialPlan)
-                .filter(sku -> !sku.isContinuousCompensationSku())
+                .filter(sku -> PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku))
                 .collect(Collectors.toList());
         specifiedSkus.forEach(context::removePendingSkuFromStructureMap);
         context.getNewSpecSkuList().removeIf(sku -> context.hasPreviousAlternateTrialPlan(sku)
-                && !sku.isContinuousCompensationSku());
+                && PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku));
         if (!CollectionUtils.isEmpty(specifiedSkus)) {
             log.info("前日指定交替试制量试退出普通新增竞争, factoryCode: {}, batchNo: {}, skuCount: {}, "
                             + "保留原机绑定和数量账本，最终按真实结果收口未排",
@@ -259,11 +268,9 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
 
     /**
      * 冻结本次新增排产归集形成的试制/量试候选。
-     * <p>调用时点必须早于SYS0311004参数拦截，保证参数未配置或为0时，SKU只退出真实机台
-     * 新增排产；其中命中前日指定交替的SKU由统一登记方法排除虚拟机资格。</p>
+     * 在退出普通实机竞争前保留候选，指定交替已排数量由虚拟阶段统一扣除。
      *
      * @param context 排程上下文
-     * @return void
      */
     private void captureTrialVirtualMachineCandidates(LhScheduleContext context) {
         if (CollectionUtils.isEmpty(context.getNewSpecSkuList())) {
@@ -280,23 +287,23 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
     }
 
     /**
-     * 清理被参数拦截的试制、量试SKU运行态。
+     * 清理退出普通新增的试制量试实机运行态。
      *
      * <p>清理语义与S4.3新增准入拦截（cleanupBlockedSku）保持一致：目标量清零、
      * 移出结构待排池、全量SKU复合索引和活跃胎胚清单，保证后续换活字块、
      * 特殊材料置换等阶段不再找回该SKU。</p>
      *
      * @param context 排程上下文
-     * @param sku 被拦截的试制、量试SKU
+     * @param sku 退出普通新增的试制量试来源
+     * @param reason 本次普通实机退出原因
      */
-    private void cleanupExcludedTrialSku(LhScheduleContext context, SkuScheduleDTO sku) {
+    private void cleanupExcludedTrialSku(LhScheduleContext context, SkuScheduleDTO sku, String reason) {
         sku.setTargetScheduleQty(0);
         sku.setRemainingScheduleQty(0);
         context.removePendingSkuFromStructureMap(sku);
         context.getAllSkuScheduleDtoMap().remove(MonthPlanDateResolver.buildMaterialStatusKey(
                 sku.getMaterialCode(), sku.getProductStatus()));
-        targetScheduleQtyResolver.removeActiveEmbryoSku(context, sku,
-                PendingSkuUnscheduledRule.NEW_SPEC_TRIAL_EXCLUSION_UNSCHEDULED_REASON);
+        targetScheduleQtyResolver.removeActiveEmbryoSku(context, sku, reason);
     }
 
     /**
@@ -306,7 +313,8 @@ public class NewProductionHandler extends AbsScheduleStepHandler {
      * 已写入同键未排；本方法保持列表位置并替换为本次参数拦截结果，避免同一SKU重复落库。</p>
      *
      * @param context 排程上下文
-     * @param unscheduledResult 参数拦截生成的未排结果
+     * @param sku 退出普通新增的需求来源
+     * @param unscheduledResult 实机准入生成的未排结果
      */
     private void appendOrReplaceUnscheduledResult(LhScheduleContext context,
                                                   SkuScheduleDTO sku,

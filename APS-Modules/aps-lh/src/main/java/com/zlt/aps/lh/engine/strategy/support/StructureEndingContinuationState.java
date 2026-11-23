@@ -66,7 +66,7 @@ public class StructureEndingContinuationState {
      */
     private Map<LocalDate, Integer> ordinaryAdditionalByDate = new LinkedHashMap<>();
     /**
-     * 截短原机前的原机数量，不能随第一步技术释放减少。
+     * 截短前首个普通增机日仍承接的原物理机台数；仅有历史指定增机时记录原组物理台数。
      */
     private int originalMachineCount;
     /**

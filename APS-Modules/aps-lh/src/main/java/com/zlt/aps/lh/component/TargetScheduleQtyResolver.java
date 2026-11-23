@@ -355,20 +355,48 @@ public class TargetScheduleQtyResolver {
         Map<String, Integer> remainingQtyMap = context.getSkuProductionRemainingQtyMap();
         Map<String, Integer> targetQtyMap = context.getSkuProductionTargetQtyMap();
         Integer oldRemainingQtyValue = remainingQtyMap.get(skuKey);
-        int oldRemainingQty = Math.max(0, Objects.isNull(oldRemainingQtyValue)
-                ? resolveInitialProductionRemainingQty(sku, resolvedTargetQty) : oldRemainingQtyValue);
         Integer oldTargetQtyValue = targetQtyMap.get(skuKey);
-        int oldTargetQty = Math.max(oldRemainingQty,
-                Objects.isNull(oldTargetQtyValue) ? oldRemainingQty : oldTargetQtyValue);
-        int consumedQty = Math.max(0, oldTargetQty - oldRemainingQty);
+        int consumedQty = this.resolveOrdinaryConsumedQty(sku, resolvedTargetQty, oldRemainingQtyValue, oldTargetQtyValue);
         int synchronizedRemainingQty = Math.max(0, resolvedTargetQty - consumedQty);
         targetQtyMap.put(skuKey, resolvedTargetQty);
         remainingQtyMap.put(skuKey, synchronizedRemainingQty);
         log.info("SKU实际消费账本同步, materialCode: {}, productStatus: {}, reason: {}, "
                         + "原账本目标: {}, 原账本剩余: {}, 已消费: {}, 新账本目标: {}, 同步后剩余: {}",
-                sku.getMaterialCode(), sku.getProductStatus(), reason, oldTargetQty,
+                sku.getMaterialCode(), sku.getProductStatus(), reason, oldTargetQtyValue,
                 oldRemainingQtyValue, consumedQty, resolvedTargetQty, synchronizedRemainingQty);
         return synchronizedRemainingQty;
+    }
+
+    /**
+     * 预估普通原机组切换为严格目标后的可消费余额，与正式同步共用已消费量口径。
+     *
+     * @param context 尚未提交本组结果的排程上下文
+     * @param sku 普通硫化余量来源
+     * @param targetQty 按真实原机数量单位归整的目标
+     * @return 扣除历史实际消费后的可分配余额
+     */
+    public int previewOrdinaryRemainingAtTarget(LhScheduleContext context, SkuScheduleDTO sku, int targetQty) {
+        String key = this.buildSkuKey(sku);
+        int consumed = this.resolveOrdinaryConsumedQty(sku, targetQty, context.getSkuProductionRemainingQtyMap().get(key),
+                context.getSkuProductionTargetQtyMap().get(key));
+        return Math.max(0, targetQty - consumed);
+    }
+
+    /**
+     * 按调整前的账本计算已消费量，尚未建立旧目标时没有历史消费。
+     *
+     * @param sku 来源物料
+     * @param targetQty 拟同步目标
+     * @param oldRemaining 旧账本余额
+     * @param oldTarget 旧账本总目标
+     * @return 已实际消费的数量
+     */
+    private int resolveOrdinaryConsumedQty(SkuScheduleDTO sku, int targetQty, Integer oldRemaining, Integer oldTarget) {
+        if (oldTarget == null) {
+            return 0;
+        }
+        int remaining = oldRemaining == null ? this.resolveInitialProductionRemainingQty(sku, targetQty) : oldRemaining;
+        return Math.max(0, oldTarget - Math.max(0, remaining));
     }
 
     /**
@@ -3510,6 +3538,7 @@ public class TargetScheduleQtyResolver {
             // 当前提案机台已确定，后续同次严格余量判断必须立即使用相同数量单位。
             sku.setMouldQty(endingMouldQty);
         }
+        sku.setCuringSurplusEnding(endingBaseQty == surplusQty && surplusQty > 0);
         int endingTargetQty = ShiftCapacityResolverUtil.roundUpQtyToMouldMultiple(endingBaseQty, endingMouldQty);
         String direction = endingTargetQty > currentTargetQty ? "上调"
                 : endingTargetQty < currentTargetQty ? "下调" : "保持";
@@ -3797,30 +3826,18 @@ public class TargetScheduleQtyResolver {
             return false;
         }
         if (StringUtils.equals(ScheduleTypeEnum.CONTINUOUS.getCode(), sku.getScheduleType())) {
-            MachineScheduleDTO machine = context.getMachineScheduleMap().get(sku.getContinuousMachineCode());
-            List<LhShiftConfigVO> shifts = this.resolveScheduleShifts(context);
-            if (Objects.isNull(machine) || CollectionUtils.isEmpty(shifts)
-                    || !MachineStatusUtil.isEnabled(machine.getStatus())
-                    || LhSingleControlMachineUtil.isVirtualMachineCode(machine.getMachineCode())) {
-                return false;
-            }
-            // 原机预计释放时间属于本SKU自身，不能把它当作新增等待窗口而误判续作无产能。
-            Date startTime = shifts.get(0).getShiftStartDateTime();
-            return this.calcMachineAvailableCapacityByStartTime(context, sku, machine,
-                    startTime, startTime, shifts, ScheduleTypeEnum.CONTINUOUS.getCode()) > 0;
+            return this.hasContinuationWindowCapacity(context, sku, sku.getContinuousMachineCode());
         }
-        if (PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)
-                && !PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                && !sku.isContinuousCompensationSku() && !context.hasPreviousAlternateTrialPlan(sku)) {
+        boolean specifiedOnly = PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)
+                || StringUtils.equals(SkuScheduleSourceTypeEnum.PREVIOUS_ALTERNATE_TRIAL.getCode(), sku.getSourceType());
+        if (specifiedOnly && this.hasSameMaterialTrialCarrier(context, sku)) {
+            return true;
+        }
+        if (specifiedOnly && !context.hasPreviousAlternateTrialPlan(sku)) {
             return false;
         }
         IMachineMatchStrategy matchStrategy = this.getMachineMatchStrategy();
         List<MachineScheduleDTO> machines = matchStrategy.matchMachines(context, sku);
-        boolean specifiedOnly = StringUtils.equals(
-                SkuScheduleSourceTypeEnum.PREVIOUS_ALTERNATE_TRIAL.getCode(), sku.getSourceType())
-                || (PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)
-                && !PendingSkuUnscheduledRule.isTrialMassTrialSchedulingEnabled(context)
-                && !sku.isContinuousCompensationSku());
         return !CollectionUtils.isEmpty(machines) && machines.stream()
                 .filter(Objects::nonNull)
                 .filter(machine -> MachineStatusUtil.isEnabled(machine.getStatus()))
@@ -3829,6 +3846,51 @@ public class TargetScheduleQtyResolver {
                         .anyMatch(plan -> context.isEligiblePreviousAlternateCombination(
                                 sku, plan, machine.getMachineCode())))
                 .anyMatch(machine -> this.calcMachineAvailableCapacityInWindow(context, sku, machine) > 0);
+    }
+
+    /**
+     * 在冻结胎胚份额前核对多状态切换的原机承载能力，状态链仍按最终正规续作结果提交。
+     *
+     * @param context 已完成续作和新增分类的批次
+     * @param sku 可能参加同物料状态切换的试制量试来源
+     * @return 正规续作原机具备该状态的窗口产能时返回 true
+     */
+    private boolean hasSameMaterialTrialCarrier(LhScheduleContext context, SkuScheduleDTO sku) {
+        if (!TrialStatusEnum.isTrialStatus(sku.getProductStatus())
+                || context.getNewSpecSkuList().stream().noneMatch(candidate -> candidate == sku)) {
+            return false;
+        }
+        return context.getContinuousSkuList().stream().filter(Objects::nonNull)
+                .filter(source -> StringUtils.equals(source.getMaterialCode(), sku.getMaterialCode()))
+                .filter(source -> TrialStatusEnum.FORMAL.getCode().equals(StringUtils.defaultIfBlank(
+                        source.getProductStatus(), TrialStatusEnum.FORMAL.getCode())))
+                .filter(source -> source.resolveTargetScheduleQty() > 0)
+                .map(SkuScheduleDTO::getContinuousMachineCode)
+                .filter(code -> StringUtils.isEmpty(sku.getPreferredContinuousMachineCode())
+                        || StringUtils.equals(code, sku.getPreferredContinuousMachineCode()))
+                .anyMatch(code -> this.hasContinuationWindowCapacity(context, sku, code));
+    }
+
+    /**
+     * 按续作口径确认原实机在本窗口有正产能。
+     *
+     * @param context 当前实机与班次上下文
+     * @param sku 原机匹配的物料
+     * @param machineCode 原机运行侧编码
+     * @return 原实机启用且窗口可排正数量时返回true
+     */
+    public boolean hasContinuationWindowCapacity(LhScheduleContext context, SkuScheduleDTO sku, String machineCode) {
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+        List<LhShiftConfigVO> shifts = this.resolveScheduleShifts(context);
+        if (Objects.isNull(machine) || CollectionUtils.isEmpty(shifts)
+                || !MachineStatusUtil.isEnabled(machine.getStatus())
+                || LhSingleControlMachineUtil.isVirtualMachineCode(machine.getMachineCode())) {
+            return false;
+        }
+        // 原机预计释放时间属于本SKU自身，续作按窗口起点测算。
+        Date startTime = shifts.get(0).getShiftStartDateTime();
+        return this.calcMachineAvailableCapacityByStartTime(context, sku, machine,
+                startTime, startTime, shifts, ScheduleTypeEnum.CONTINUOUS.getCode()) > 0;
     }
 
     private void refreshActiveEmbryoSkuMap(LhScheduleContext context, SkuScheduleDTO currentSku) {

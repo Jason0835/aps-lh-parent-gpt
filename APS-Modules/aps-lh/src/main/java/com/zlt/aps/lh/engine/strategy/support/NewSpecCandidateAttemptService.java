@@ -279,6 +279,15 @@ public class NewSpecCandidateAttemptService {
         EarlyProductionDecision earlyProductionDecision =
                 Objects.isNull(earlyProductionPlan)
                         ? null : earlyProductionPlan.getDecision();
+        if (earlyProductionDecision != null && earlyProductionDecision.isAllowed()
+                && earlyProductionDecision.isEarlyProduction()) {
+            StructureMachineLimitDecision reservation = StructureSwitchEarlyMachineReservation.evaluate(context,
+                    availabilityPlan.getStructureSwitchPlan(), candidate.getSku(), matchResult.getMachine().getMachineCode(),
+                    earlyProductionDecision.getFuturePlanDate(), availabilityPlan.getStructureOccupationShifts());
+            if (reservation != null) {
+                return reservation;
+            }
+        }
         StructureMachineLimitDecision firstDecision = null;
         // 预演和提交均校验原首检班次，不能因为候选在下一业务日竞争而漏检历史名额。
         for (LhShiftConfigVO occupationShift : availabilityPlan.getStructureOccupationShifts()) {

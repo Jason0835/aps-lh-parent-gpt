@@ -10,6 +10,7 @@ import com.zlt.aps.common.core.utils.BigDecimalUtils;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
+import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionShiftAllocation;
@@ -410,11 +411,26 @@ public final class FirstInspectionAllocationUtil {
         } else if (productionReadyForward && inspectionNotBeforeTime.after(changeoverEndTime)) {
             inspectionReferenceTime = inspectionNotBeforeTime;
         }
+        boolean trialChangeover = sku != null && ConstructionStageEnum.TRIAL.getCode().equals(sku.getConstructionStage())
+                && (changeoverQuantity || (context != null && context.isPreviousAlternateAction(sku, machineCode)))
+                && (ScheduleTypeEnum.NEW_SPEC.getCode().equals(scheduleType)
+                || ScheduleTypeEnum.TYPE_BLOCK.getCode().equals(scheduleType));
+        // 零条数或固定时长的首检也须在中班开始，不能只校验后续计件分摊。
+        if (trialChangeover) {
+            Date allowed = resolveTrialInspectionStart(orderedShifts, inspectionReferenceTime);
+            if (allowed == null || (fixedDurationSeconds > 0L && allowed.after(inspectionReferenceTime))) {
+                return FirstInspectionAllocationPlan.invalid("试制切换缺少合法中班首检时段", null, inspectionReferenceTime);
+            }
+            if (allowed.after(inspectionReferenceTime)) {
+                inspectionReferenceTime = resolveLaterTime(allowed, inspectionNotBeforeTime);
+                forwardInspection = true;
+            }
+        }
         LhShiftConfigVO countingShift = fixedDurationSeconds > 0L
                 ? FirstInspectionQtyUtil.resolveAttributionShift(orderedShifts, inspectionReferenceTime)
                 : FirstInspectionQtyUtil.resolveFirstInspectionAttributionShift(
                         context, sku, orderedShifts, inspectionReferenceTime, scheduleType);
-        if (timingMode == FirstInspectionTimingMode.INCLUDED_IN_CHANGEOVER_AFTER_REPAIR) {
+        if (!forwardInspection && timingMode == FirstInspectionTimingMode.INCLUDED_IN_CHANGEOVER_AFTER_REPAIR) {
             // 维修换模首检位于切换尾段，班末完成的首检按该班顺序取参数，不能借用下一夜班顺序。
             countingShift = FirstInspectionQtyUtil.resolveChangeoverCompletionShift(orderedShifts, changeoverEndTime);
         }
@@ -485,6 +501,19 @@ public final class FirstInspectionAllocationUtil {
         Date inspectionEndTime = forwardInspection
                 ? new Date(inspectionStartTime.getTime() + durationMillis)
                 : inspectionReferenceTime;
+
+        if (trialChangeover && !forwardInspection) {
+            Date allowed = resolveTrialInspectionStart(orderedShifts, inspectionStartTime);
+            if (allowed == null || (fixedDurationSeconds > 0L && allowed.after(inspectionStartTime))) {
+                return FirstInspectionAllocationPlan.invalid("试制切换缺少合法中班首检时段", countingShift, inspectionStartTime);
+            }
+            if (allowed.after(inspectionStartTime)) {
+                // 换模完成可以在中班，倒推的首检却在早班；重算完整区间及新班次的计数和容量。
+                return buildPlan(context, sku, shifts, changeoverEndTime, resolveLaterTime(allowed, inspectionNotBeforeTime),
+                        shiftCapacity, remainingQty, scheduleType, machineCode, availableCapacityMap,
+                        FirstInspectionTimingMode.START_AT_OCCUPATION_BOUNDARY, fixedDurationSeconds, changeoverQuantity);
+            }
+        }
 
         if (timingMode == FirstInspectionTimingMode.INCLUDED_IN_CHANGEOVER_AFTER_REPAIR
                 && inspectionNotBeforeTime != null && inspectionStartTime.before(inspectionNotBeforeTime)) {
@@ -742,8 +771,7 @@ public final class FirstInspectionAllocationUtil {
                 && allocationPlan.getInspectionEndTime() != null
                 && allocationPlan.getInspectionEndTime().after(changeoverEndTime)) {
             decision = FirstInspectionTimingModeDecision.of(FirstInspectionTimingMode.START_AT_OCCUPATION_BOUNDARY,
-                    includedRepairReady != null ? "维修预热或真实门禁后完整首检，不重新换模"
-                            : "盘点禁产，受影响的同一次首检在盘点后执行，不重新换模");
+                    "按实际占用下限正向执行完整首检，不重新换模");
         }
         Date formalProductionStartTime = isForwardTimingMode(decision.getTimingMode())
                         ? resolveLaterTime(
@@ -759,6 +787,22 @@ public final class FirstInspectionAllocationUtil {
                 FirstInspectionQtyUtil.resolveAttributionShift(
                         shifts, allocationPlan.getInspectionQty() > 0
                                 ? allocationPlan.getInspectionStartTime() : formalProductionStartTime));
+    }
+
+    /**
+     * 将早班的试制首检推至同一业务日中班，其他时刻交由原时间窗校验。
+     *
+     * @param shifts 完整排程班次
+     * @param proposedStart 待核验的首检起点
+     * @return 最早允许时刻，早班缺少对应中班时返回空
+     */
+    private static Date resolveTrialInspectionStart(List<LhShiftConfigVO> shifts, Date proposedStart) {
+        LhShiftConfigVO shift = FirstInspectionQtyUtil.resolveAttributionShift(shifts, proposedStart);
+        if (shift == null || !shift.isMorningShift()) {
+            return proposedStart;
+        }
+        LhShiftConfigVO afternoon = FirstInspectionQtyUtil.resolveAfternoonShiftOnSameWorkDate(shifts, shift);
+        return afternoon == null ? null : afternoon.getShiftStartDateTime();
     }
 
     /**

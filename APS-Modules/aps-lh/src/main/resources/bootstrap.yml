@@ -44,6 +44,9 @@ spring:
         refresh-enabled: true
 
 aps:
+  month-plan:
+    # 首个可提前计划日期默认关闭；开启后按窗口无正计划条件返回日期并输出匹配日志。
+    early-production-first-date-enabled: true
   lh:
     validation:
       # 续作在机模具校验默认开启；仅隔离验证时允许临时关闭。

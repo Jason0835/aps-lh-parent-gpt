@@ -57,6 +57,39 @@ public interface MachineAssignmentPolicy<C, T extends ScheduleTaskDraftModel, P>
     }
 
     /**
+     * 滚动重算模式下重放冻结班次的轻量关账与收尾确认。
+     *
+     * <p>冻结班跳过工装台账准备、计划量重算、机台分配、原地扩增与备库新行，
+     * 仅执行轻量关账并推进收尾确认状态；不扣减成型余量额度台账。</p>
+     *
+     * @param context          排程上下文
+     * @param shiftOrder       当前冻结班次序号
+     * @param frozenShiftTasks 当前冻结班次任务列表
+     * @param runtimeStockMap  当前运行态库存映射
+     */
+    default void replayFrozenShift(C context, int shiftOrder, List<T> frozenShiftTasks,
+                                   Map<String, BigDecimal> runtimeStockMap) {
+        // 默认不执行冻结班重放，保持整批排程原行为。
+    }
+
+    /**
+     * 滚动重算模式下进入起始重算班次 K 之前一次性校准接班基线。
+     *
+     * <p>该方法在读取班前可用工装之前执行，用于将运行时库存覆写为 K 班实测接班净库存、
+     * 重算 K 班可用工装并将 1..K-1 保留事实已排米数单点扣入成型余量额度台账。</p>
+     *
+     * @param context          排程上下文
+     * @param startShiftOrder  起始重算班次序号 K
+     * @param availableToolQty 当前上下文记录的可用工装数量
+     * @param runtimeStockMap  当前运行态库存映射
+     * @return 校准后的 K 班可用工装数量
+     */
+    default BigDecimal applyRecalcBaseline(C context, int startShiftOrder, BigDecimal availableToolQty,
+                                           Map<String, BigDecimal> runtimeStockMap) {
+        return availableToolQty;
+    }
+
+    /**
      * 在机台分配开始前建立班次级成型需求快照，供各班次计划量计算前的工装释放使用。
      *
      * @param context 排程上下文

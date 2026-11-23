@@ -569,6 +569,25 @@ public class EngineConstants {
     /** 胎圈实验规格提前排产班数默认值：2班（与 SYS1101033 默认值一致，保证不配置时行为零变化） */
     public static final int DEFAULT_TQ_EXPERIMENT_SPEC_ADVANCE_SHIFT_COUNT = 2;
 
+    /**
+     * SYS1101055：胎圈班内生产顺序对齐胎面开关（2026-11-22 新增），1=启用，0/未配置=历史口径，默认0。
+     *
+     * <p>启用后 S5.96 班内生产顺序终算的排序链对齐胎面 TmDefaultTaskSortStrategy 口径：</p>
+     * <ul>
+     *   <li>第0档：停放临界守卫（补下个班第一顺位且下班开工库存&lt;0 的规格强制最前，保留不断料硬约束）；</li>
+     *   <li>①最晚开工时间升序：班次动态供应时长 − 停放时长(SYS1101038×8H) − 本班计划量÷默认速度
+     *       （默认速度=机台定额÷8，定额缺失回退 SYS maxClassOutput 默认3000；同班次内班次开始时间
+     *       为常数故以相对偏移排序，与胎面绝对时间排序等价）；</li>
+     *   <li>②英寸聚集（保留为次级键，业务确认换产代价 英寸&gt;口型&gt;规格）；</li>
+     *   <li>③主胶料组内最早供应时长（主胶料=GLUE_CODE首值，组级代表值口径与胎面一致）；</li>
+     *   <li>④主胶料分组；⑤基部胶相似度降序（GLUE_CODE 多值集合交集累计计分，
+     *       镜像胎面 TmGlueSimilarityUtils）；⑥口型聚集；⑦beadCode 稳定兜底。</li>
+     * </ul>
+     *
+     * <p>关闭（默认）保持历史口径（英寸→停放临界→班次动态供应时长），行为与改造前逐字节一致。</p>
+     */
+    public static String TQ_PRODUCE_ORDER_ALIGN_TM = "SYS1101055";
+
     /** SYS1101017：库消比高阈值，默认2.0 */
     public static String TQ_STOCK_CONSUME_RATIO_HIGH = "SYS1101017";
 

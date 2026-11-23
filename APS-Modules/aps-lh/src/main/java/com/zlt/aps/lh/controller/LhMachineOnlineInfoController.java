@@ -2,9 +2,11 @@ package com.zlt.aps.lh.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.ruoyi.common.core.utils.PageUtils;
+import com.ruoyi.common.core.web.domain.AjaxResult;
 import com.ruoyi.common.core.web.page.TableDataInfo;
 import com.ruoyi.common.log.annotation.Log;
 import com.ruoyi.common.log.enums.BusinessType;
+import com.ruoyi.common.security.annotation.RequiresPermissions;
 import com.zlt.aps.lh.api.domain.entity.LhMachineOnlineInfo;
 import com.zlt.aps.lh.mapper.LhMachineOnlineInfoMapper;
 import com.zlt.aps.lh.service.ILhMachineOnlineInfoService;
@@ -58,6 +60,16 @@ public class LhMachineOnlineInfoController extends AbstractDocBizController<LhMa
     @Override
     public LhMachineOnlineInfo getInfo(@PathVariable("billId") Long billId) {
         return super.getInfo(billId);
+    }
+
+    @Log(title = "ui.data.column.lhMachineOnlineInfo.modelName", businessType = BusinessType.UPDATE)
+    @ApiOperation("编辑在机模号")
+    @RequiresPermissions("lh:lhMachineOnlineInfo:edit")
+    @PostMapping("/save")
+    @Override
+    public AjaxResult save(@RequestBody LhMachineOnlineInfo entity) {
+        lhMachineOnlineInfoService.updateInMachineMouldCode(entity);
+        return AjaxResult.success();
     }
 
     @Log(title = "ui.data.column.lhMachineOnlineInfo.modelName", businessType = BusinessType.EXPORT)

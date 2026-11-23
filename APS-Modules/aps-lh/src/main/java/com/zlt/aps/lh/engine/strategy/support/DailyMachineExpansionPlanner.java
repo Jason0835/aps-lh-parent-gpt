@@ -9,6 +9,7 @@ import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.api.enums.SkuTagEnum;
 import com.zlt.aps.lh.component.EarlyProductionQuantityCalculator;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleConfig;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.handler.SkuMonthPlanCalculator;
@@ -739,6 +740,43 @@ public final class DailyMachineExpansionPlanner {
             String scheduleType,
             LocalDate startDate,
             LocalDate specifiedScanEndDate) {
+        return resolveFirstDailyLookAheadAddMachineDate(dailyMouldCalcService, context, sku,
+                activeMachineCount, scheduleType, startDate, specifiedScanEndDate, true);
+    }
+
+    /**
+     * 按原始dayN冻结结构收尾专用流程准入，欠产追补不反向触发该流程的原机截短。
+     *
+     * @param service 统一目标维度查询服务
+     * @param context 排程上下文
+     * @param sku 原续作来源
+     * @param activeMachineCount 截短前原机台数
+     * @param scanEndDate 原有扫描截止日
+     * @return 原始月计划首次增机日，无缺口时为空
+     */
+    public static LocalDate resolveFirstBasePlanAddMachineDate(ILhDailyMouldCalcService service,
+            LhScheduleContext context, SkuScheduleDTO sku, int activeMachineCount, LocalDate scanEndDate) {
+        return resolveFirstDailyLookAheadAddMachineDate(service, context, sku, activeMachineCount,
+                ScheduleTypeEnum.CONTINUOUS.getCode(), null, scanEndDate, false);
+    }
+
+    /**
+     * 在同一日期扫描及维度校验下解析有效目标或原始准入目标，避免维护两套后看算法。
+     *
+     * @param dailyMouldCalcService 目标查询服务
+     * @param context 排程上下文
+     * @param sku 当前来源
+     * @param activeMachineCount 当前有效机台数
+     * @param scheduleType 排程类型，仅用于日志
+     * @param startDate 最早参与日期
+     * @param specifiedScanEndDate 指定扫描截止日
+     * @param includeShortageDemand 是否包含追补，仅原dayN专用准入为false
+     * @return 首次存在合法缺口的日期，无缺口时为空
+     */
+    private static LocalDate resolveFirstDailyLookAheadAddMachineDate(
+            ILhDailyMouldCalcService dailyMouldCalcService, LhScheduleContext context, SkuScheduleDTO sku,
+            int activeMachineCount, String scheduleType, LocalDate startDate,
+            LocalDate specifiedScanEndDate, boolean includeShortageDemand) {
         if (sku != null && sku.isEndingDeferredExpansion()) {
             return SkuEndingDeferredExpansionPolicy.resolveAttemptDate(context, sku, startDate);
         }
@@ -767,16 +805,20 @@ public final class DailyMachineExpansionPlanner {
                         context, sku.getMaterialCode(), sku.getProductStatus(), productionDate);
                 continue;
             }
-            int targetMachineCount = dailyMouldCalcService.getRequiredMachineCount(
+            int targetMachineCount = includeShortageDemand
+                    ? dailyMouldCalcService.getRequiredMachineCount(
+                    context, sku.getMaterialCode(), sku.getProductStatus(), productionDate)
+                    : ShortageMachineDemandCalculator.resolveBaseMachineCount(
                     context, sku.getMaterialCode(), sku.getProductStatus(), productionDate);
             boolean addMachine = targetMachineCount > Math.max(0, activeMachineCount)
                     && isNextDayMachineDemandUnmet(dailyMouldCalcService, context, sku,
-                    productionDate, activeMachineCount, null);
+                    productionDate, activeMachineCount, null, includeShortageDemand);
             log.info("统一Map增机台逐日判断, factoryCode: {}, batchNo: {}, materialCode: {}, productStatus: {}, "
                             + "scheduleType: {}, productionDate: {}, targetMachineCount: {}, "
-                            + "currentEffectiveMachineCount: {}, addMachine: {}",
+                            + "currentEffectiveMachineCount: {}, addMachine: {}, includeShortageDemand: {}",
                     context.getFactoryCode(), context.getBatchNo(), sku.getMaterialCode(), sku.getProductStatus(),
-                    scheduleType, productionDate, targetMachineCount, activeMachineCount, addMachine);
+                    scheduleType, productionDate, targetMachineCount, activeMachineCount, addMachine,
+                    includeShortageDemand);
             if (addMachine) {
                 return productionDate;
             }
@@ -785,7 +827,23 @@ public final class DailyMachineExpansionPlanner {
     }
 
     /**
+     * 按基础月计划核对正式窗口增机所需的次日需求，供原机限量前判断准入。
+     *
+     * @param service 目标机台数查询服务
+     * @param context 排程上下文
+     * @param sku 续作来源
+     * @param date 正式窗口业务日
+     * @param activeCount 当天保留的物理机台数
+     * @return 满足普通增机次日条件时返回真
+     */
+    public static boolean hasBasePlanNextDayDemand(ILhDailyMouldCalcService service, LhScheduleContext context,
+            SkuScheduleDTO sku, LocalDate date, int activeCount) {
+        return isNextDayMachineDemandUnmet(service, context, sku, date, activeCount, null, false);
+    }
+
+    /**
      * 核对窗口内普通增机的次日需求，防止仅凭当天目标差额恢复MES已提前减少的机台。
+     * 累计净欠产的独立后置增机不参与普通次日后看。
      * 首台、已批准的提前生产和窗口外计划来源仍由原准入处理；次日Map缺失时不授予普通增机资格。
      *
      * @param service 统一目标机台数查询服务
@@ -802,6 +860,25 @@ public final class DailyMachineExpansionPlanner {
                                                        LocalDate productionDate,
                                                        int activeMachineCount,
                                                        EarlyProductionRuntimePlan previewPlan) {
+        return isNextDayMachineDemandUnmet(service, context, sku, productionDate,
+                activeMachineCount, previewPlan, true);
+    }
+
+    /**
+     * 按调用方的目标视图执行次日门禁，原dayN准入不消费追补身份。
+     *
+     * @param service 目标维度及有效目标查询服务
+     * @param context 排程上下文
+     * @param sku 当前来源
+     * @param productionDate 需求业务日
+     * @param activeMachineCount 有效物理机台数
+     * @param previewPlan 已批准的提前生产预览
+     * @param includeShortageDemand 是否允许读取追补目标
+     * @return 次日仍缺机或已有允许当前日增机的独立依据时为true
+     */
+    private static boolean isNextDayMachineDemandUnmet(ILhDailyMouldCalcService service,
+            LhScheduleContext context, SkuScheduleDTO sku, LocalDate productionDate,
+            int activeMachineCount, EarlyProductionRuntimePlan previewPlan, boolean includeShortageDemand) {
         EarlyProductionRuntimePlan runtimePlan = context.getEarlyProductionRuntimePlan(sku);
         if (Objects.nonNull(previewPlan) || (Objects.nonNull(runtimePlan) && runtimePlan.isActive())) {
             // 已批准的提前生产按冻结来源日及投影执行，不能重新按窗口内普通需求推迟或撤销。
@@ -819,7 +896,9 @@ public final class DailyMachineExpansionPlanner {
             service.getRequiredMachineCount(context, sku.getMaterialCode(), sku.getProductStatus(), nextDate);
             return false;
         }
-        int nextTargetMachineCount = service.getRequiredMachineCount(
+        int nextTargetMachineCount = includeShortageDemand
+                ? service.getRequiredMachineCount(context, sku.getMaterialCode(), sku.getProductStatus(), nextDate)
+                : ShortageMachineDemandCalculator.resolveBaseMachineCount(
                 context, sku.getMaterialCode(), sku.getProductStatus(), nextDate);
         boolean unmet = nextTargetMachineCount > activeMachineCount;
         if (!unmet && log.isInfoEnabled()) {

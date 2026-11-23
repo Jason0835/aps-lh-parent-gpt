@@ -45,7 +45,14 @@ public interface ILhMouldChangePlanService extends IDocService<LhMouldChangePlan
     void appendBaseRemarks(List<LhMouldChangePlan> planList);
 
     /**
-     * 刷新指定分厂、排程日期和硫化结果批次的模具号。
+     * 用换模计划已确定的模具号同步备注项，保留其余业务说明。
+     *
+     * @param planList 模具号已经收口的换模计划
+     */
+    void synchronizeMouldCodeRemarks(List<LhMouldChangePlan> planList);
+
+    /**
+     * 刷新指定分厂、排程日期和硫化结果批次的模具号，自动换模保留保存值。
      *
      * @param factoryCode     工厂编码
      * @param scheduleDate    排程日期

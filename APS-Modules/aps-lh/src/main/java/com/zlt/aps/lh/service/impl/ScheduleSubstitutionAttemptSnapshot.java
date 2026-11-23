@@ -99,6 +99,10 @@ final class ScheduleSubstitutionAttemptSnapshot {
     /** 公共设备计划全部状态，包含0判定缓存、待复评、候选时间计划、安排记录和版本。 */
     private EquipmentPlanRuntimeState equipmentPlanRuntimeState;
     /**
+     * 候选前的精度维修延期诊断状态，仅用于日志去重，失败预演不得遗留诊断事实。
+     */
+    private Map<Long, Date> precisionDeferredDates;
+    /**
      * 候选可改变的故障迁移进度；固定维修来源和禁产窗口不随候选撤销。
      */
     private Map<String, ContinuationTemporaryFaultTransferEvent> repairTransferEventMap;
@@ -511,6 +515,9 @@ final class ScheduleSubstitutionAttemptSnapshot {
         snapshot.dailyMaintenanceCountMap =
                 new LinkedHashMap<String, Integer>(context.getDailyMaintenanceCountMap());
         snapshot.equipmentPlanRuntimeState = context.getEquipmentPlanRuntimeState().copy();
+        snapshot.precisionDeferredDates = new LinkedHashMap<>();
+        context.getRepairPlanRuntimeState().getPrecisionDeferredDates().forEach((planId, date) ->
+                snapshot.precisionDeferredDates.put(planId, RepairPlanRuntimeState.copyDate(date)));
         snapshot.repairTransferEventMap = context.getContinuationTemporaryFaultTransferEventMap().entrySet().stream()
                 .collect(Collectors.toMap(Map.Entry::getKey,
                         entry -> RepairPlanRuntimeState.copyEvent(entry.getValue()),
@@ -801,6 +808,9 @@ final class ScheduleSubstitutionAttemptSnapshot {
         context.setDailyMaintenanceCountMap(
                 new LinkedHashMap<String, Integer>(dailyMaintenanceCountMap));
         context.setEquipmentPlanRuntimeState(equipmentPlanRuntimeState.copy());
+        context.getRepairPlanRuntimeState().getPrecisionDeferredDates().clear();
+        precisionDeferredDates.forEach((planId, date) -> context.getRepairPlanRuntimeState()
+                .getPrecisionDeferredDates().put(planId, RepairPlanRuntimeState.copyDate(date)));
         context.getRepairPlanRuntimeState().restoreTransferProgress(repairTransferEventMap);
         context.setCleaningPlanRuntimeState(cleaningPlanRuntimeState.copy());
         context.setContinuousProductionConsumptionMap(new IdentityHashMap<>(continuousProductionConsumptionMap));
@@ -951,7 +961,13 @@ final class ScheduleSubstitutionAttemptSnapshot {
         }
     }
 
-    private static Map<String, MachineScheduleDTO> copyMachineScheduleMap(
+    /**
+     * 深复制机台可变窗口与容量，供候选及续作前置阶段共同恢复。
+     *
+     * @param sourceMap 原机台状态
+     * @return 可独立修改的机台状态副本
+     */
+    static Map<String, MachineScheduleDTO> copyMachineScheduleMap(
             Map<String, MachineScheduleDTO> sourceMap) {
         Map<String, MachineScheduleDTO> targetMap =
                 new LinkedHashMap<String, MachineScheduleDTO>(Math.max(16, sourceMap.size() * 2));

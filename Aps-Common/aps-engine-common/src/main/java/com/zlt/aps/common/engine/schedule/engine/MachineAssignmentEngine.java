@@ -57,11 +57,15 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                 .collect(Collectors.groupingBy(task -> this.normalizeShiftOrder(task.getShiftOrder(),
                         context.getMaxShiftOrder()),
                         TreeMap::new, Collectors.toList()));
+        ScheduleRecalcScope recalcScope = context.getRecalcScope() == null
+                ? ScheduleRecalcScope.full() : context.getRecalcScope();
         int maxShiftOrder = this.resolveMaxShiftOrder(context, shiftTaskMap, shiftToolDemandMap);
-        // 进度上报：本次需要分配的任务总数，与逐班分配循环使用同一过滤口径（排除来源解释任务）。
+        // 进度上报：本次需要分配的任务总数，与逐班分配循环使用同一过滤口径（排除来源解释任务及冻结班任务）。
         int totalAssignableCount = (int) taskDraftList.stream()
                 .filter(Objects::nonNull)
                 .filter(task -> !Boolean.TRUE.equals(task.getSourceExplainTask()))
+                .filter(task -> !recalcScope.isFrozen(
+                        this.normalizeShiftOrder(task.getShiftOrder(), context.getMaxShiftOrder())))
                 .filter(policy::isMachineAssignmentRequired)
                 .count();
         int assignedCount = 0;
@@ -70,6 +74,20 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
         String batchNo = context.getBatchNo();
         for (int shiftOrder = 1; shiftOrder <= maxShiftOrder; shiftOrder++) {
             long shiftStartMs = System.currentTimeMillis();
+            if (recalcScope.isFrozen(shiftOrder)) {
+                List<T> frozenShiftTasks = context.isTwoPhaseEnabled()
+                        ? this.resolveTwoPhaseShiftTasks(context, shiftOrder)
+                        : shiftTaskMap.getOrDefault(shiftOrder, Collections.emptyList());
+                policy.replayFrozenShift(context, shiftOrder, frozenShiftTasks, runtimeStockMap);
+                this.clearTailQuotaReservations(context);
+                policy.reportAssignProgress(context, assignedCount, totalAssignableCount);
+                continue;
+            }
+            if (recalcScope.isRecalcStart(shiftOrder)) {
+                BigDecimal calibratedToolQty = policy.applyRecalcBaseline(
+                        context, shiftOrder, context.getCurrentAvailableToolQty(), runtimeStockMap);
+                context.setCurrentAvailableToolQty(calibratedToolQty);
+            }
             BigDecimal availableToolQtyBeforeShift = context.getCurrentAvailableToolQty();
             List<ScheduleShiftToolDemand> currentShiftDemandList = shiftToolDemandMap.getOrDefault(
                     shiftOrder, Collections.emptyList());

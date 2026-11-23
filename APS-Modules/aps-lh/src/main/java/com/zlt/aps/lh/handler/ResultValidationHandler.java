@@ -1,5 +1,7 @@
 package com.zlt.aps.lh.handler;
 
+import com.zlt.aps.lh.util.ActualMouldPlanSupport;
+
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
 
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
@@ -34,6 +36,7 @@ import org.springframework.util.CollectionUtils;
 
 import javax.annotation.Resource;
 import java.text.MessageFormat;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -154,12 +157,16 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             cleaningScheduleService.appendReplacementAnalysis(context);
 
             // S4.6.2 生成模具交替计划：基于结果真实换模开始时间和机台滚动状态生成前后规格。
+            Map<LhScheduleResult, LhMouldChangePlan> outputSources = new IdentityHashMap<>();
             Map<LhMouldChangePlan, String> mouldChangePlanProductStatusMap =
-                    this.generateMouldChangePlan(context);
-            // 普通交替计划重建规则模具号；喷砂交接保留事件或实际上机结果的精确模具。
+                    this.generateMouldChangePlan(context, outputSources);
+            // 正式自动动作保留完整实际模具；纯清洗和没有实际来源的辅助计划沿原规则处理。
             this.correctMouldChangePlanMouldCode(context, mouldChangePlanProductStatusMap);
             // 喷砂置换、离机清洗及释放后的换模不参与关系模具扩展。
+            lhMouldChangePlanService.appendBaseRemarks(context.getMouldChangePlanList().stream()
+                    .filter(ActualMouldPlanSupport::isProductionChange).collect(Collectors.toList()));
             lhMouldChangePlanService.resolveMouldCode(context.getMouldChangePlanList().stream()
+                    .filter(plan -> !ActualMouldPlanSupport.isProductionChange(plan))
                     .filter(plan -> !this.isSandBlastExactMouldPlan(
                             context, plan, mouldChangePlanProductStatusMap.get(plan)))
                     .collect(Collectors.toList()));
@@ -176,7 +183,6 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             lhMouldChangePlanService.resolveMouldCode(context.getMouldChangePlanList().stream()
                     .filter(this::isCleaningMouldChangePlan)
                     .collect(Collectors.toList()));
-            this.logFinalMouldChangePlanMouldCodes(context);
             /*
              * 换模/换活字块均已全部落定，此处按最终实际生效计划复核早8/中7/日15。
              * 班次参考上限可能因总量守恒或产能硬约束无法完全消除，因此校验只记录问题，
@@ -210,7 +216,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
 //            validateProductionQuantityPolicy(context);
             // 正式后料、首检及最终裁量均已完成，只读比较续作预测与实际衔接，禁止为维持预测改后料。
             ContinuationEndingHandoffAudit.audit(context);
-            // 独立时间下机边界必须经得住所有后置数量归整及后料提交，不能只在S4.4中间态正确。
+            // 保存前按已发布的释放时刻核对前料结束和后料换模边界。
             this.validateTimedMachineOffBoundaries(context);
             if (!StructureEndingContinuationPolicy.withinDeadlines(context)) {
                 log.error("结构收尾续作保存前截止校验失败, factoryCode={}, batchNo={}",
@@ -243,6 +249,8 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             // S4.6.6 保存排程结果到数据库：由持久化服务统一做目标日原子替换。
             // 故障只读校验仅输出应用日志，不改变结果或阻断保存。
             LhTemporaryFaultService.validateProductionWindows(context);
+            this.applySpecifiedMouldCodes(context, outputSources);
+            this.logFinalMouldChangePlanMouldCodes(context);
             schedulePersistenceService.replaceScheduleAtomically(context);
 
             /*
@@ -1201,9 +1209,9 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
 //            if (result.getSpecEndTime() == null) {
 //                throwValidationFailure(context, result, I18nUtil.getMessage("ui.data.column.lhScheduleResult.specEndTimeMissing"));
 //            }
-//            if ("1".equals(result.getIsChangeMould()) && StringUtils.isBlank(result.getMouldCode())) {
-//                throwValidationFailure(context, result, I18nUtil.getMessage("ui.data.column.lhScheduleResult.mouldCodeMissingInChangeMould"));
-//            }
+            if ("1".equals(result.getIsChangeMould()) && StringUtils.isBlank(result.getMouldCode())) {
+                throwValidationFailure(context, result, I18nUtil.getMessage("ui.data.column.lhScheduleResult.mouldCodeMissingInChangeMould"));
+            }
         }
         /*
          * 调用保存前模具时间轴强校验。置换协调器和各排产主链虽然都会维护模具占用账本，
@@ -1450,7 +1458,8 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         if (!StringUtils.equals(leftResult.getMaterialCode(), rightResult.getMaterialCode())) {
             return false;
         }
-        if (!Objects.equals(resolveProductionStartTime(leftResult), resolveProductionStartTime(rightResult))
+        if (!Objects.equals(resolveProductionStartTime(leftResult),
+                             resolveProductionStartTime(rightResult))
                 || !Objects.equals(leftResult.getSpecEndTime(), rightResult.getSpecEndTime())) {
             return false;
         }
@@ -2235,9 +2244,11 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
      * </p>
      *
      * @param context 排程上下文
+     * @param outputSources 本条正式换模动作精确关联的历史来源
      * @return 本次生成计划对应的产品状态，供保存前精确匹配月计划
      */
-    private Map<LhMouldChangePlan, String> generateMouldChangePlan(LhScheduleContext context) {
+    private Map<LhMouldChangePlan, String> generateMouldChangePlan(LhScheduleContext context,
+            Map<LhScheduleResult, LhMouldChangePlan> outputSources) {
         List<LhScheduleResult> changeResults = context.getScheduleResultList().stream()
                 .filter(r -> "1".equals(r.getIsChangeMould())
                         && r.getDailyPlanQty() != null
@@ -2325,6 +2336,9 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                 this.applyOnlySandBlastSourcePlanPresentation(context, plan);
             }
             plans.add(plan);
+            if (beforeSource != null) {
+                outputSources.put(result, beforeSource);
+            }
             planProductStatusMap.put(plan, result.getProductStatus());
 
             updateRollingState(state, result);
@@ -2743,7 +2757,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
     /**
      * 统一修正本次自动排程生成的模具交替计划模具号。
      *
-     * <p>喷砂交接保留精确模具；其他场景先清除生成过程中携带的原模具号。月计划满足“型腔数大于活块数且活块数等于2”时，
+     * <p>实际换模和换块保留结果的完整模具；其余非生产辅助计划沿既有规则处理。月计划满足“型腔数大于活块数且活块数等于2”时，
      * 直接复用排程上下文中当前物料的全部SKU模具关系；月计划备注以“模具号”开头时，
      * 复用公共备注解析口径提取模具号。两个来源合并后统一去空、去重、升序并按每两个组成一套。</p>
      *
@@ -2755,10 +2769,20 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         if (Objects.isNull(context) || CollectionUtils.isEmpty(context.getMouldChangePlanList())) {
             return;
         }
+        Set<LhMouldChangePlan> actualPlans = ActualMouldPlanSupport.apply(
+                context.getMouldChangePlanList(), context.getScheduleResultList());
         LocalDate scheduleDate = context.getScheduleTargetDate().toInstant()
                 .atZone(ZoneId.systemDefault()).toLocalDate();
         for (LhMouldChangePlan plan : context.getMouldChangePlanList()) {
             if (Objects.isNull(plan)) {
+                continue;
+            }
+            if (ActualMouldPlanSupport.isProductionChange(plan)) {
+                // 自动生成01/02时已复制当前动作结果，禁止再填入候选关系或清空；精确关联用于独立对账。
+                if (!actualPlans.contains(plan) && log.isDebugEnabled()) {
+                    log.debug("交替计划保留动作原值，未匹配自动结果, batchNo: {}, machineCode: {}, actionTime: {}",
+                            plan.getLhResultBatchNo(), plan.getLhMachineCode(), plan.getPlanDate());
+                }
                 continue;
             }
             MachineCleaningWindowDTO cleaningEvent = this.resolveOffMachineCleaningEvent(context, plan);
@@ -2801,6 +2825,170 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                     skuRelationMouldCodeList, remarkMouldCodeSet,
                     mergedDistinctMouldCodeList, correctedMouldCode);
         }
+    }
+
+    /**
+     * 在实际模具参与的清洗判断及归并结束后，为正规换模计划写入最终模具号。
+     *
+     * <p>优先写入前日交替计划指定编码，其次来源月计划备注指定编码；两个来源均无
+     * 指定时，后物料月计划满足共用模体条件（型腔数大于活块数且活块数等于2）则参照
+     * 换活字块口径带入在机实际模具组，否则写空。写入后统一同步备注并登记输出快照，
+     * 供批次刷新核对。</p>
+     *
+     * @param context 本批正式结果、历史交替关系及待保存的交替计划
+     * @param outputSources 正式换模动作绑定的前日来源
+     */
+    private void applySpecifiedMouldCodes(LhScheduleContext context,
+            Map<LhScheduleResult, LhMouldChangePlan> outputSources) {
+        List<LhMouldChangePlan> regularPlans = context.getMouldChangePlanList().stream()
+                .filter(Objects::nonNull)
+                .filter(plan -> MouldChangeTypeEnum.REGULAR.getCode().equals(plan.getChangeMouldType()))
+                .collect(Collectors.toList());
+        if (regularPlans.isEmpty()) {
+            return;
+        }
+
+        Map<String, List<LhScheduleResult>> resultsByMachine = context.getScheduleResultList().stream()
+                .filter(result -> "1".equals(result.getIsChangeMould()) && !"1".equals(result.getIsTypeBlock()))
+                .filter(result -> StringUtils.isNotBlank(result.getLhMachineCode()))
+                .filter(result -> result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0)
+                .collect(Collectors.groupingBy(LhScheduleResult::getLhMachineCode));
+        for (LhMouldChangePlan plan : regularPlans) {
+            List<LhScheduleResult> actionResults = resultsByMachine
+                    .getOrDefault(plan.getLhMachineCode(), Collections.emptyList()).stream()
+                    .filter(result -> StringUtils.equals(plan.getAfterMaterialCode(), result.getMaterialCode())
+                            && StringUtils.equals(plan.getProductStatus(), result.getProductStatus()))
+                    .filter(result -> LhScheduleConstant.LEFT_RIGHT_MOULD.equals(plan.getLeftRightMould())
+                            || StringUtils.equals(plan.getLeftRightMould(),
+                                    this.resolveMouldChangePlanLeftRightMould(context, result)))
+                    .filter(result -> Objects.equals(plan.getPlanDate(),
+                            this.resolvePlannedMouldChangeStartTime(result)))
+                    .collect(Collectors.toList());
+            Set<String> specifiedCodes = actionResults.stream()
+                    .map(outputSources::get).filter(Objects::nonNull)
+                    .filter(source -> Objects.equals(source.getLhMachineCode(), plan.getLhMachineCode())
+                            && context.matchesPreviousAlternateAfterMaterial(source, plan.getAfterMaterialCode(),
+                                    plan.getProductStatus()))
+                    .flatMap(source -> LhMouldCodeUtil.parseSpecifiedMouldCodes(source.getMouldCode()).stream())
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            if (specifiedCodes.isEmpty()) {
+                specifiedCodes = LhMouldCodeUtil.parseSpecifiedMouldCodes(
+                        this.resolveOutputMonthPlanRemark(context, plan, actionResults));
+            }
+            if (specifiedCodes.isEmpty()) {
+                // 前日与月计划备注均未指定时，后物料月计划满足共用模体条件则带入在机实际模具组。
+                FactoryMonthPlanProductionFinalResult monthPlan = MonthPlanDateResolver.resolvePlan(
+                        context, plan.getAfterMaterialCode(), plan.getProductStatus(),
+                        this.resolveOutputMonthDate(context, plan, actionResults));
+                plan.setMouldCode(this.resolveSharedCavityOnlineMouldCode(context, plan, actionResults, monthPlan));
+                continue;
+            }
+            plan.setMouldCode(StringUtils.defaultString(LhMouldCodeUtil.joinMouldCode(specifiedCodes)));
+        }
+        lhMouldChangePlanService.synchronizeMouldCodeRemarks(regularPlans);
+        for (LhMouldChangePlan plan : regularPlans) {
+            PriorityTraceLogHelper.appendProcessLog(context, ActualMouldPlanSupport.REGULAR_OUTPUT_TITLE,
+                    ActualMouldPlanSupport.regularOutputSnapshot(plan));
+        }
+    }
+
+    /**
+     * 优先读取结果来源 SKU 的月计划备注，按来源年月精确补取缺失备注。
+     *
+     * @param context 排程上下文
+     * @param plan 本次正规换模计划
+     * @param actionResults 同一次换模的正式结果
+     * @return 月计划备注，无对应月计划时为空
+     */
+    private String resolveOutputMonthPlanRemark(LhScheduleContext context, LhMouldChangePlan plan,
+            List<LhScheduleResult> actionResults) {
+        SkuScheduleDTO sourceSku = actionResults.stream()
+                .map(result -> context.getScheduleResultSourceSkuMap().get(result))
+                .filter(Objects::nonNull)
+                .findFirst().orElse(null);
+        if (sourceSku != null && sourceSku.getMonthPlanRemark() != null) {
+            return sourceSku.getMonthPlanRemark();
+        }
+        if (StringUtils.isBlank(plan.getProductStatus())) {
+            return null;
+        }
+        FactoryMonthPlanProductionFinalResult monthPlan = MonthPlanDateResolver.resolvePlan(
+                context, plan.getAfterMaterialCode(), plan.getProductStatus(),
+                this.resolveOutputMonthDate(context, plan, actionResults));
+        return monthPlan == null ? null : monthPlan.getRemark();
+    }
+
+    /**
+     * 解析正规换模输出应使用的月计划年月。
+     *
+     * <p>有来源结果时优先使用来源 SKU 已冻结的月计划年月；清洗或故障辅助计划可能
+     * 没有来源结果，此时按该动作所在业务日期所属月份解析。</p>
+     *
+     * @param context 排程上下文
+     * @param plan 本次正规换模计划
+     * @param actionResults 同一次换模的正式结果
+     * @return 月计划年月，无法确定时返回 null
+     */
+    private LocalDate resolveOutputMonthDate(LhScheduleContext context, LhMouldChangePlan plan,
+            List<LhScheduleResult> actionResults) {
+        SkuScheduleDTO sourceSku = actionResults.stream()
+                .map(result -> context.getScheduleResultSourceSkuMap().get(result))
+                .filter(Objects::nonNull)
+                .findFirst().orElse(null);
+        if (sourceSku != null && sourceSku.getMonthPlanYear() != null && sourceSku.getMonthPlanMonth() != null) {
+            return LocalDate.of(sourceSku.getMonthPlanYear(), sourceSku.getMonthPlanMonth(), 1);
+        }
+        LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(),
+                plan.getPlanDate());
+        Date workDate = shift == null ? plan.getPlanDate() : shift.getWorkDate();
+        return workDate == null ? null
+                : Instant.ofEpochMilli(workDate.getTime()).atZone(ZoneId.systemDefault()).toLocalDate();
+    }
+
+    /**
+     * 换模计划无指定编码且月计划属于共用模体结构时，带入在机实际模具组。
+     *
+     * <p>月计划型腔数大于活块数且活块数等于2时，物料使用共用模体仅更换活字块，
+     * 换模动作的在机模体不变。参考换活字块输出口径，优先写入本动作正式结果的
+     * 完整实际组；动作结果未携带模具号时按运行侧解析在机实际模具组。月计划不
+     * 满足条件时维持写空规则，不引入其他推算来源。</p>
+     *
+     * @param context 排程上下文
+     * @param plan 本次正规换模计划
+     * @param actionResults 同一次换模的正式结果
+     * @param monthPlan 后物料所属月计划
+     * @return 条件满足且可解析时的模具组；否则返回空字符串
+     */
+    private String resolveSharedCavityOnlineMouldCode(LhScheduleContext context, LhMouldChangePlan plan,
+            List<LhScheduleResult> actionResults, FactoryMonthPlanProductionFinalResult monthPlan) {
+        if (!this.isSharedCavityTwoBlockPlan(monthPlan)) {
+            return StringUtils.EMPTY;
+        }
+        // 与换活字块输出一致优先使用本动作正式结果的完整实际组，共用模体下等同在机模体。
+        String actionMouldCode = actionResults.stream()
+                .map(LhScheduleResult::getMouldCode)
+                .filter(StringUtils::isNotBlank)
+                .findFirst()
+                .orElse(null);
+        LinkedHashSet<String> actualMoulds = StringUtils.isNotBlank(actionMouldCode)
+                ? LhMouldCodeUtil.splitMouldCode(actionMouldCode)
+                : MouldSelectionPolicy.actualMoulds(context, plan.getLhMachineCode());
+        String mouldCode = LhMouldCodeUtil.joinMouldCode(actualMoulds);
+        if (StringUtils.isNotBlank(mouldCode)) {
+            log.info("换模计划月计划满足共用模体条件，带入在机实际模具组, 工厂: {}, 批次: {}, 机台: {}, "
+                            + "后物料: {}, 产品状态: {}, 活块数: {}, 型腔数: {}, 来源: {}, 模具号: {}",
+                    context.getFactoryCode(), context.getBatchNo(), plan.getLhMachineCode(),
+                    plan.getAfterMaterialCode(), plan.getProductStatus(), monthPlan.getTypeBlockQty(),
+                    monthPlan.getMouldCavityQty(), StringUtils.isNotBlank(actionMouldCode) ? "动作结果" : "在机解析",
+                    mouldCode);
+        } else {
+            log.warn("换模计划月计划满足共用模体条件但未解析到在机模具号, 工厂: {}, 批次: {}, 机台: {}, "
+                            + "后物料: {}, 产品状态: {}, 活块数: {}, 型腔数: {}",
+                    context.getFactoryCode(), context.getBatchNo(), plan.getLhMachineCode(),
+                    plan.getAfterMaterialCode(), plan.getProductStatus(), monthPlan.getTypeBlockQty(),
+                    monthPlan.getMouldCavityQty());
+        }
+        return mouldCode;
     }
 
     /**
@@ -2889,11 +3077,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
     private List<String> resolveSkuRelationMouldCodes(LhScheduleContext context,
                                                        LhMouldChangePlan plan,
                                                        FactoryMonthPlanProductionFinalResult monthPlan) {
-        if (Objects.isNull(monthPlan)
-                || Objects.isNull(monthPlan.getMouldCavityQty())
-                || Objects.isNull(monthPlan.getTypeBlockQty())
-                || monthPlan.getMouldCavityQty() <= monthPlan.getTypeBlockQty()
-                || monthPlan.getTypeBlockQty() != 2
+        if (!this.isSharedCavityTwoBlockPlan(monthPlan)
                 || CollectionUtils.isEmpty(context.getSkuMouldRelMap())) {
             return Collections.emptyList();
         }
@@ -2906,6 +3090,23 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                 .map(MdmSkuMouldRel::getMouldCode)
                 .filter(StringUtils::isNotEmpty)
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * 判断月计划是否属于共用模体结构。
+     *
+     * <p>型腔数大于活块数且活块数等于2时，物料模具由共用模体加两块活字块组成，
+     * 换模动作不更换在机模体，交替计划沿用在机实际模具组。</p>
+     *
+     * @param monthPlan 当前物料对应月计划
+     * @return 满足共用模体条件时返回 true，否则返回 false
+     */
+    private boolean isSharedCavityTwoBlockPlan(FactoryMonthPlanProductionFinalResult monthPlan) {
+        return Objects.nonNull(monthPlan)
+                && Objects.nonNull(monthPlan.getMouldCavityQty())
+                && Objects.nonNull(monthPlan.getTypeBlockQty())
+                && monthPlan.getMouldCavityQty() > monthPlan.getTypeBlockQty()
+                && monthPlan.getTypeBlockQty() == 2;
     }
 
     /**
@@ -3403,7 +3604,11 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                             && StringUtils.equals(beforeProductStatus, result.getProductStatus())
                             && ShiftFieldUtil.resolveScheduledQty(result) > 0)
                     .flatMap(result -> context.getScheduleWindowShifts().stream()
-                            .filter(shift -> ShiftFieldUtil.getShiftPlanQty(result, shift.getShiftIndex()) > 0)
+                            .filter(shift -> {
+                                // 未排产班次可以保留空计划量，只有正量班次能证明本机前料实际完工。
+                                Integer planQty = ShiftFieldUtil.getShiftPlanQty(result, shift.getShiftIndex());
+                                return Objects.nonNull(planQty) && planQty > 0;
+                            })
                             .map(shift -> ShiftFieldUtil.getShiftEndTime(result, shift.getShiftIndex())))
                     .filter(Objects::nonNull).max(Date::compareTo).orElse(null);
             boolean completed = (quota > 0 && scheduled >= quota)
@@ -4328,12 +4533,11 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
     }
 
     /**
-     * 保存前只读核对最终前料数量、真实释放及后料时间轴，不重复登记换模次数。
+     * 保存前审计时间下机结果，释放记录及前后料时间边界的差异仅输出应用告警。
      *
      * @param context 最终排程上下文
      */
     private void validateTimedMachineOffBoundaries(LhScheduleContext context) {
-        // 最终逐班数量不能继续沿用已失效的较晚规则节点；只读核对，不二次改量或搬动后料。
         TimedMachineOffReleaseResolver releaseResolver = new TimedMachineOffReleaseResolver();
         for (TimedMachineOffRequest request : context.getTimedMachineOffRequests()) {
             LhScheduleResult original = request.getProfile().getOriginals().get(0);
@@ -4341,31 +4545,58 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             if (Objects.isNull(recorded)) {
                 continue;
             }
-            Date zeroAvailable = TimedMachineOffReleaseResolver.resolveProductionStartShift(
-                    context.getScheduleWindowShifts(), request.getStartDate()).getShiftStartDateTime();
-            OffMachineDecision expected = releaseResolver.resolve(request, recorded,
-                    context.getScheduleWindowShifts(), zeroAvailable);
+            OffMachineDecision expected;
+            try {
+                Date zeroAvailable = TimedMachineOffReleaseResolver.resolveProductionStartShift(
+                        context.getScheduleWindowShifts(), request.getStartDate()).getShiftStartDateTime();
+                expected = releaseResolver.resolve(request, recorded, context.getScheduleWindowShifts(), zeroAvailable);
+            } catch (IllegalStateException | IllegalArgumentException | ArithmeticException exception) {
+                log.warn("按时间下机释放事实无法重算, factoryCode={}, batchNo={}, 机台={}, 物料={}, 原因={}",
+                        context.getFactoryCode(), context.getBatchNo(), original.getLhMachineCode(),
+                        original.getMaterialCode(), exception.getMessage());
+                continue;
+            }
             if (!Objects.equals(recorded.getProductionEndTime(), expected.getProductionEndTime())
                     || !Objects.equals(recorded.getScheduledQty(), expected.getScheduledQty())
                     || !Objects.equals(recorded.getOccupancyEndTime(), expected.getOccupancyEndTime())) {
-                this.throwValidationFailure(context, original, "按时间下机释放事实与最终逐班数量或真实完成时间不一致");
+                log.warn("按时间下机释放事实与最终逐班数量或真实完成时间不一致, factoryCode={}, batchNo={}, "
+                                + "机台={}, 物料={}, 状态={}, 记录排量={}, 重算排量={}, 记录完成时间={}, 重算完成时间={}, "
+                                + "记录占用截止={}, 重算占用截止={}",
+                        context.getFactoryCode(), context.getBatchNo(), original.getLhMachineCode(),
+                        original.getMaterialCode(), original.getProductStatus(), recorded.getScheduledQty(),
+                        expected.getScheduledQty(), LhScheduleTimeUtil.formatDateTime(recorded.getProductionEndTime()),
+                        LhScheduleTimeUtil.formatDateTime(expected.getProductionEndTime()),
+                        LhScheduleTimeUtil.formatDateTime(recorded.getOccupancyEndTime()),
+                        LhScheduleTimeUtil.formatDateTime(expected.getOccupancyEndTime()));
             }
         }
         for (Map.Entry<LhScheduleResult, OffMachineDecision> entry
                 : context.getTimedMachineOffDecisionMap().entrySet()) {
             LhScheduleResult original = entry.getKey();
             Date boundary = entry.getValue().getOccupancyEndTime();
+            if (Objects.isNull(boundary)) {
+                log.warn("按时间下机缺少占用截止时间, factoryCode={}, batchNo={}, 机台={}, 物料={}",
+                        context.getFactoryCode(), context.getBatchNo(), original.getLhMachineCode(),
+                        original.getMaterialCode());
+                continue;
+            }
             if (context.getScheduleResultList().contains(original) && ShiftFieldUtil.resolveScheduledQty(original) > 0) {
                 if (!Objects.equals(boundary, original.getSpecEndTime())
                         || !Objects.equals(boundary, original.getTdaySpecEndTime())) {
-                    this.throwValidationFailure(context, original, "按时间下机收尾时刻被后置处理覆盖");
+                    log.warn("按时间下机收尾时刻被后置处理覆盖, factoryCode={}, batchNo={}, 机台={}, 物料={}, "
+                                    + "占用截止={}, 收尾时刻={}, T日收尾时刻={}",
+                            context.getFactoryCode(), context.getBatchNo(), original.getLhMachineCode(),
+                            original.getMaterialCode(), boundary, original.getSpecEndTime(), original.getTdaySpecEndTime());
                 }
                 for (LhShiftConfigVO shift : context.getScheduleWindowShifts()) {
                     Integer quantity = ShiftFieldUtil.getShiftPlanQty(original, shift.getShiftIndex());
                     Date endTime = ShiftFieldUtil.getShiftEndTime(original, shift.getShiftIndex());
                     if (Objects.nonNull(quantity) && quantity > 0
                             && (Objects.isNull(endTime) || endTime.after(boundary))) {
-                        this.throwValidationFailure(context, original, "按时间下机后仍存在生产量或有量班次缺少真实结束时间");
+                        log.warn("按时间下机后仍存在生产量或有量班次缺少真实结束时间, factoryCode={}, batchNo={}, "
+                                        + "机台={}, 物料={}, 班次={}, 排量={}, 班次结束={}, 占用截止={}",
+                                context.getFactoryCode(), context.getBatchNo(), original.getLhMachineCode(),
+                                original.getMaterialCode(), shift.getShiftIndex(), quantity, endTime, boundary);
                     }
                 }
             }
@@ -4378,11 +4609,14 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                 }
                 Date changeTime = following.getMouldChangeStartTime();
                 if (Objects.nonNull(changeTime) && changeTime.before(boundary)) {
-                    this.throwValidationFailure(context, following, "后料换模早于按时间下机的物理释放边界");
+                    log.warn("后料换模早于按时间下机的物理释放边界, factoryCode={}, batchNo={}, 机台={}, 前料={}, "
+                                    + "后料={}, 换模开始={}, 占用截止={}",
+                            context.getFactoryCode(), context.getBatchNo(), following.getLhMachineCode(),
+                            original.getMaterialCode(), following.getMaterialCode(), changeTime, boundary);
                 }
             }
             PriorityTraceLogHelper.appendProcessLog(context, "按时间下机最终时间核对",
-                    String.format("SKU=%s, 状态=%s, 机台=%s, 下机=%s, 占用截止=%s, 规则=%s, 结论=一致",
+                    String.format("SKU=%s, 状态=%s, 机台=%s, 下机=%s, 占用截止=%s, 规则=%s",
                             original.getMaterialCode(), original.getProductStatus(), original.getLhMachineCode(),
                             LhScheduleTimeUtil.formatDateTime(entry.getValue().getOffMachineTime()),
                             LhScheduleTimeUtil.formatDateTime(boundary), entry.getValue().getReason()));

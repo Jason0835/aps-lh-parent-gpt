@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.zlt.aps.lh.api.domain.dto.LhMachineOnlineSnapshotDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.SmallEndingSurplusSkipRule;
 import com.zlt.aps.lh.mapper.LhMachineOnlineSnapshotMapper;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
@@ -57,7 +58,7 @@ public class OverdueSurplusAdmissionPolicy {
     }
 
     /**
-     * 批量查询候选物料及原机台历史，返回已结束前段的物料证据。
+     * 批量查询前段欠产及普通小余量候选的物料与原机台历史，返回全部来源侧已更新的证据。
      * 查询上界固定为本轮T日，不把未来快照或90天截断当成下机依据。
      *
      * @param context 工厂、日期和批次上下文
@@ -71,7 +72,8 @@ public class OverdueSurplusAdmissionPolicy {
             return Collections.emptyMap();
         }
         Set<String> materialCodes = candidates.stream()
-                .filter(sku -> requiresOnlineEvidence(context, sku))
+                .filter(sku -> requiresOnlineEvidence(context, sku)
+                        || SmallEndingSurplusSkipRule.needsOfflineEvidence(context, sku))
                 .map(SkuScheduleDTO::getMaterialCode)
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         if (materialCodes.isEmpty()) {
@@ -101,7 +103,7 @@ public class OverdueSurplusAdmissionPolicy {
                         .in(LhMachineOnlineSnapshotDTO::getLhCode, machineCodes)
                         .ge(LhMachineOnlineSnapshotDTO::getOnlineDate, earliestSourceDate));
         Map<String, String> completed = this.resolveCompletedStages(latestSources, machineHistory);
-        log.info("前段欠产MES准入证据加载, 工厂: {}, 批次: {}, 截止日: {}, 候选物料数: {}, "
+        log.info("前段欠产及小余量MES准入证据加载, 工厂: {}, 批次: {}, 截止日: {}, 候选物料数: {}, "
                         + "物料历史行数: {}, 机台历史行数: {}, 已结束物料: {}",
                 context.getFactoryCode(), context.getBatchNo(), LhScheduleTimeUtil.formatDate(cutoffDate),
                 materialCodes.size(), materialHistory.size(), machineHistory.size(), completed.keySet());

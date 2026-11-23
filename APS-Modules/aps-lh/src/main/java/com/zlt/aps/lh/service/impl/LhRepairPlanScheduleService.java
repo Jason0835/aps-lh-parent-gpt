@@ -331,6 +331,11 @@ public class LhRepairPlanScheduleService {
                         plan.getBeginDate(), plan.getEndDate());
                 continue;
             }
+            if (repair) {
+                // 日期互斥使用独立来源；窗口前维修不得进入原维修执行、备注或回填链。
+                context.getRepairPlanRuntimeState().getPrecisionRepairSources().putIfAbsent(
+                        plan.getId(), RepairPlanRuntimeState.copySource(plan));
+            }
             // 跨窗口故障保留原始起止；05仍只接受本轮来源日期，不能共用开始日期过滤。
             if ((repair && plan.getBeginDate().before(startDate))
                     || (fault && !plan.getEndDate().after(startDate))) {
@@ -351,6 +356,9 @@ public class LhRepairPlanScheduleService {
             }
         }
         context.getRepairPlanRuntimeState().constraintsChanged();
+        if (!context.getMachineInfoMap().isEmpty()) {
+            LhPrecisionDatePolicy.rebuildIndex(context);
+        }
         return businessPlans;
     }
 

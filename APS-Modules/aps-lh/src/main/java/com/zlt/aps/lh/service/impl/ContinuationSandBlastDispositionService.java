@@ -259,7 +259,7 @@ public class ContinuationSandBlastDispositionService {
      * @param machine 续作机台
      * @return 最早独立喷砂窗口，无匹配返回 null
      */
-    private MachineCleaningWindowDTO resolveWindow(LhScheduleContext context, MachineScheduleDTO machine) {
+    MachineCleaningWindowDTO resolveWindow(LhScheduleContext context, MachineScheduleDTO machine) {
         if (Objects.isNull(machine) || CollectionUtils.isEmpty(machine.getCleaningWindowList())) {
             return null;
         }
@@ -312,7 +312,9 @@ public class ContinuationSandBlastDispositionService {
             oldMoulds.addAll(LhMouldCodeUtil.resolveInMachineMouldCodeSet(context, side));
             requiredQty += ShiftCapacityResolverUtil.resolveMachineMouldQty(context.getMachineScheduleMap().get(side));
         }
-        List<String> freeMoulds = this.resolveReplacementMoulds(
+        boolean crossMachineTransfer = sides.stream().allMatch(side -> context.getCleaningPlanRuntimeState()
+                .getCrossMachineTransferSources().containsKey(side));
+        List<String> freeMoulds = crossMachineTransfer ? Collections.emptyList() : this.resolveReplacementMoulds(
                 context, resources, materialCode, oldMoulds, startTime, sides, requiredQty);
         boolean replacement = freeMoulds.size() >= requiredQty;
         SkuScheduleDTO originalSku = sources.get(sides.get(0));
