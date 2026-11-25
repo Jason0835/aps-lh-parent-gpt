@@ -4735,7 +4735,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                         .eq(LhPrecisionPlan::getIsDelete, DeleteFlagEnum.NORMAL.getCode()));
 
         // 始终要求PLAN_DATE >= T，维修阻断不改变原日期准入；
-        // 在满足该前提的计划中，再直接使用DAYS_TO_DUE判断30天预警和3天强制范围。
+        // DAYS_TO_DUE 用于预警加载及排序，长期在机强制日期按 PLAN_DATE 的最后三个自然日判断。
         List<LhPrecisionPlan> maintenancePlanList = lhPrecisionPlanMapper.selectList(
                 new LambdaQueryWrapper<LhPrecisionPlan>()
                         .eq(LhPrecisionPlan::getFactoryCode, factoryCode)

@@ -66,6 +66,7 @@ import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionDecision;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionRuntimePlan;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionShiftAllocation;
 import com.zlt.aps.lh.engine.strategy.support.NewSpecEmbryoAvailableTimeResolver;
 import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
@@ -1910,6 +1911,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
      * @param structureSwitchEarlyProductionCandidateDate 结构切换提前的原计算开产业务日；其他场景为 null
      * @param isSingleMachine 是否单机换活字块
      * @param failureReason 失败原因收集器
+     * @param afternoonRetry 中班首件限制重试状态，当前日期额度充足时为空
      * @return true-成功
      */
     private boolean appendFollowUpResult(LhScheduleContext context,
@@ -1920,7 +1922,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                                          List<LhShiftConfigVO> shifts,
                                          LocalDate structureSwitchEarlyProductionCandidateDate,
                                          boolean isSingleMachine,
-                                         StringBuilder failureReason) {
+                                         StringBuilder failureReason,
+                                         AfternoonFirstInspectionLimit.Retry afternoonRetry) {
         TimedMachineOffActionPreviewCapture capture = context.getTimedMachineOffActionPreviewCapture();
         String replayMachineCode = machine.getMachineCode();
         TimedMachineOffActionPreviewCapture.PreparedAction prepared = capture != null
@@ -2219,6 +2222,16 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             FirstInspectionAllocationPlan committedFirstInspectionAllocationPlan =
                     CollectionUtils.isEmpty(firstInspectionAllocationPlanOutput)
                             ? null : firstInspectionAllocationPlanOutput.get(0);
+            Date quotaInspectionTime = AfternoonFirstInspectionLimit.inspectionTime(
+                    committedFirstInspectionAllocationPlan);
+            if (afternoonRetry != null && !afternoonRetry.accepts(context, switchStartTime, quotaInspectionTime)) {
+                // 已生成的结构及首检状态由外层试排快照撤回，下一次重新申请全部资源。
+                return false;
+            }
+            if (committedFirstInspectionAllocationPlan != null
+                    && committedFirstInspectionAllocationPlan.getInspectionQty() <= 0) {
+                committedFirstInspectionAllocationPlan = null;
+            }
             int quotaTrimmedQty = wholeSingleControlUnit
                     ? this.applyWholeSingleControlTypeBlockToDailyQuota(
                             context, sku, result, pairResult, shifts,
@@ -2275,6 +2288,9 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
              */
             this.fillTypeBlockRealtimeCommonFields(
                     context, sku, machine, result, pairResult);
+            AfternoonFirstInspectionLimit.recordCommitted(context, result, pairResult, quotaInspectionTime,
+                    afternoonRetry == null ? Collections.emptyList()
+                            : afternoonRetry.evidence(result, switchStartTime));
             context.getScheduleResultList().add(result);
             context.getScheduleResultSourceSkuMap().put(result, sku);
             if (getMaintenanceScheduleService().shouldMarkPrecisionPreInsert(
@@ -2327,6 +2343,9 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             if (wholeSingleControlUnit) {
                 context.getScheduleResultList().add(pairResult);
                 context.getScheduleResultSourceSkuMap().put(pairResult, sku);
+                if (AfternoonFirstInspectionLimit.enabled(context)) {
+                    context.getCommittedWholeSingleControlPairMap().put(pairResult, result);
+                }
                 registerMachineAssignment(context, pairMachine.getMachineCode(), pairResult);
                 this.recordTypeBlockScheduledMachineForResult(context, pairResult, shifts);
                 updateMachineState(context, pairMachine, sku, pairResult);
@@ -2409,8 +2428,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
         Date productionStart = this.resolveTypeBlockProductionStartTime(
                 context, machine, sku, release, switchStart, shifts);
         int beforeSize = context.getScheduleResultList().size();
-        if (!this.appendFollowUpResult(context, machine, sku, productionStart, switchStart, shifts,
-                earlyDate, singleMachine, new StringBuilder())) {
+        if (!this.appendTypeBlockWithAfternoonQuota(context, machine, sku, productionStart, switchStart, shifts,
+                singleMachine, new StringBuilder(), true, earlyDate)) {
             return null;
         }
         return context.getScheduleResultList().subList(beforeSize, context.getScheduleResultList().size())
@@ -2873,17 +2892,125 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                                                       List<LhShiftConfigVO> shifts,
                                                       boolean isSingleMachine,
                                                       StringBuilder failureReason) {
-        if (Objects.isNull(StructureSwitchSchedulingPolicy.resolveSource(context, sku))
+        return this.appendTypeBlockWithAfternoonQuota(context, machine, sku, startTime, switchStartTime,
+                shifts, isSingleMachine, failureReason, false, null);
+    }
+
+    /**
+     * 复用换活字块正式链及隔离重放，满额时交回原换模分配器重建候选。
+     *
+     * @param context 本轮排程上下文
+     * @param machine 候选机台
+     * @param sku 候选物料
+     * @param startTime 原生产开始
+     * @param switchStartTime 已预占的原换活字块开始时刻
+     * @param shifts 可写班次
+     * @param singleMachine 原单机判定
+     * @param failureReason 失败原因输出
+     * @param replay 是否为时间下机的固定组合重放
+     * @param replayEarlyDate 固定重放的原提前生产日期
+     * @return 结果完成本次提交或重放时返回 true
+     */
+    private boolean appendTypeBlockWithAfternoonQuota(LhScheduleContext context, MachineScheduleDTO machine,
+            SkuScheduleDTO sku, Date startTime, Date switchStartTime, List<LhShiftConfigVO> shifts,
+            boolean singleMachine, StringBuilder failureReason, boolean replay, LocalDate replayEarlyDate) {
+        boolean couldDefer = AfternoonFirstInspectionLimit.couldDefer(context, switchStartTime);
+        if (AfternoonFirstInspectionLimit.enabled(context)
+                && LhSingleControlMachineUtil.isWholeMachineGranularitySku(context, sku)) {
+            MachineScheduleDTO pair = this.resolveWholeSingleControlTypeBlockPair(context, machine, sku, null);
+            couldDefer |= pair != null && AfternoonFirstInspectionLimit.couldDefer(context, pair.getEstimatedEndTime());
+        }
+        AfternoonFirstInspectionLimit.Retry retry = couldDefer ? new AfternoonFirstInspectionLimit.Retry() : null;
+        for (int attempt = 0; attempt < LhScheduleConstant.MAX_SHIFT_SLOT_COUNT; attempt++) {
+            if (this.appendTypeBlockAttempt(context, machine, sku, startTime, switchStartTime, shifts,
+                    singleMachine, failureReason, replay, replayEarlyDate, retry)) {
+                return true;
+            }
+            Date nextStart = retry == null ? null : retry.getNextStart();
+            if (nextStart == null || switchStartTime == null || !nextStart.after(switchStartTime)
+                    || attempt + 1 >= LhScheduleConstant.MAX_SHIFT_SLOT_COUNT) {
+                return false;
+            }
+            switchStartTime = this.allocateDeferredTypeBlockSwitch(context, machine, sku, nextStart);
+            if (switchStartTime == null) {
+                this.recordTypeBlockAppendFailure(failureReason, "中班首件限制顺延后无合法换活字块时段");
+                return false;
+            }
+            startTime = this.resolveTypeBlockProductionStartTime(context, machine, sku,
+                    machine.getEstimatedEndTime(), switchStartTime, shifts);
+        }
+        return false;
+    }
+
+    /**
+     * 按原设备与换模配额规则申请顺延后的切换开始时刻。
+     *
+     * @param context 本轮排程上下文
+     * @param machine 候选机台
+     * @param sku 本次后物料
+     * @param readyTime 首件限制给出的最早允许开始时刻
+     * @return 已预占的合法换活字块时刻，无解时为空
+     */
+    private Date allocateDeferredTypeBlockSwitch(LhScheduleContext context, MachineScheduleDTO machine,
+            SkuScheduleDTO sku, Date readyTime) {
+        Date cursor = readyTime;
+        MachineScheduleDTO pair = this.resolveWholeSingleControlTypeBlockPair(context, machine, sku, null);
+        if (pair != null) {
+            cursor = this.resolveLaterDate(cursor, this.resolveAllowedSwitchStartTime(
+                    context, pair.getMachineCode(), pair.getEstimatedEndTime()));
+        }
+        IMouldChangeBalanceStrategy balance = getMouldChangeBalanceStrategy();
+        int duration = LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context);
+        for (int attempt = 0; attempt < LhScheduleConstant.MAX_SHIFT_SLOT_COUNT; attempt++) {
+            cursor = this.getMaintenanceScheduleService().delaySwitchStartByMaintenance(machine, cursor, duration);
+            Date start = balance.previewMouldChange(context, machine.getMachineCode(), cursor, duration,
+                    sku, IMouldChangeBalanceStrategy.ACTION_TYPE_BLOCK_CHANGE, null);
+            if (start == null) {
+                return null;
+            }
+            if (AfternoonFirstInspectionLimit.hasChangeoverCapacity(context, start)) {
+                return balance.allocateMouldChange(context, machine.getMachineCode(), start, duration,
+                        sku, IMouldChangeBalanceStrategy.ACTION_TYPE_BLOCK_CHANGE);
+            }
+            cursor = AfternoonFirstInspectionLimit.nextMorning(context, start);
+        }
+        return null;
+    }
+
+    /**
+     * 执行一个已分配的换活字块候选，必要时通过原快照完整恢复。
+     *
+     * @param context 本轮排程上下文
+     * @param machine 候选机台
+     * @param sku 当前后物料
+     * @param startTime 当前可开产时间
+     * @param switchStartTime 当前已分配的切换时刻
+     * @param shifts 可写班次
+     * @param singleMachine 原单机判定
+     * @param failureReason 失败原因输出
+     * @param replay 是否为时间下机固定组合重放
+     * @param replayEarlyDate 固定重放的原提前生产日期
+     * @param retry 中班首件限制重试状态
+     * @return 本次候选成功时返回 true
+     */
+    private boolean appendTypeBlockAttempt(LhScheduleContext context, MachineScheduleDTO machine, SkuScheduleDTO sku,
+            Date startTime, Date switchStartTime, List<LhShiftConfigVO> shifts, boolean singleMachine,
+            StringBuilder failureReason, boolean replay, LocalDate replayEarlyDate,
+            AfternoonFirstInspectionLimit.Retry retry) {
+        java.util.function.BooleanSupplier attempt = replay
+                ? () -> this.appendFollowUpResult(context, machine, sku, startTime, switchStartTime, shifts,
+                        replayEarlyDate, singleMachine, failureReason, retry)
+                : () -> this.appendTypeBlockResultInternal(context, machine, sku, startTime, switchStartTime,
+                        shifts, singleMachine, failureReason, retry);
+        if (retry == null && (replay || (Objects.isNull(StructureSwitchSchedulingPolicy.resolveSource(context, sku))
                 && Objects.isNull(NewSpecEmbryoAvailableTimeResolver.resolveApplicableEarliestAvailableTime(context, sku))
                 && Objects.isNull(EmbryoSupplyNewMachineLimitPolicy.resolveSource(context, sku))
                 && Objects.isNull(this.resolveTypeBlockInspectionOnlyPlan(
-                        context, machine, sku, shifts, startTime, switchStartTime))) {
-            return this.appendTypeBlockResultInternal(context, machine, sku, startTime, switchStartTime,
-                    shifts, isSingleMachine, failureReason);
+                        context, machine, sku, shifts, startTime, switchStartTime))))) {
+            return attempt.getAsBoolean();
         }
         NewSpecScheduleCommitResult committed = structureSwitchCommitService.commitResultOnly(context,
-                () -> this.appendTypeBlockResultInternal(context, machine, sku, startTime, switchStartTime,
-                        shifts, isSingleMachine, failureReason) ? 1 : 0);
+                () -> attempt.getAsBoolean() ? 1 : 0);
         if (committed.getScheduledCount() <= 0 && Objects.nonNull(switchStartTime)) {
             getMouldChangeBalanceStrategy().rollbackMouldChange(context, switchStartTime);
         }
@@ -2904,6 +3031,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
      * @param shifts 允许排产的班次
      * @param isSingleMachine 是否单控机台
      * @param failureReason 失败原因输出
+     * @param afternoonRetry 中班首件限制重试状态，可为空
      * @return 是否形成有效结果
      */
     private boolean appendTypeBlockResultInternal(LhScheduleContext context,
@@ -2913,7 +3041,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                                                       Date switchStartTime,
                                                       List<LhShiftConfigVO> shifts,
                                                       boolean isSingleMachine,
-                                                      StringBuilder failureReason) {
+                                                      StringBuilder failureReason,
+                                                      AfternoonFirstInspectionLimit.Retry afternoonRetry) {
         /*
          * 先按原计算开产时间识别普通换活字块与提前生产候选，保持原 dayN 判定口径不变。
          * 普通结构提前和结构收尾提前继续在结果追加前按原时序激活运行视图；只有结构切换
@@ -2970,7 +3099,7 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             success = appendFollowUpResult(
                     context, machine, sku, startTime, switchStartTime, shifts,
                     structureSwitchEarlyProductionCandidateDate,
-                    isSingleMachine, failureReason);
+                    isSingleMachine, failureReason, afternoonRetry);
         }
         if (!success && switchStartTime != null) {
             // 换活字块结果落地失败时，回滚本轮已占用的切换配额。
@@ -4949,6 +5078,10 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
              * 因此用未分配量判定本次计划确已实际采用，计数顺序变化导致首检写入
              * 失败时不得向上层传出计划。过程日志仍必须等待调用方最终提交。
              */
+            firstInspectionAllocationPlanOutput.add(firstInspectionAllocationPlan);
+        } else if (AfternoonFirstInspectionLimit.enabled(context) && firstInspectionAllocationPlanOutput != null
+                && firstInspectionAllocationPlan.isValid() && firstInspectionAllocationPlan.getInspectionQty() == 0) {
+            // 固定时长的试制也需要使用实际首检时刻判定新额度，仍沿用原零条数分班。
             firstInspectionAllocationPlanOutput.add(firstInspectionAllocationPlan);
         }
         // 首检与正式生产均使用已受供胚下限约束的时间轴，计数归属沿用最终首检分摊。

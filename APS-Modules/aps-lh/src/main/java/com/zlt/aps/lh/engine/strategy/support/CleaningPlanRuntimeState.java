@@ -92,6 +92,16 @@ public final class CleaningPlanRuntimeState {
     private final Set<String> historicalReservationBlockedMachines = new LinkedHashSet<>();
 
     /**
+     * 本轮允许优先保留原模的运行侧及喷砂来源主键，失败来源在阶段重试时剔除。
+     */
+    private final Map<String, Long> typeBlockSandBlastSourceIds = new LinkedHashMap<>();
+
+    /**
+     * 无可替换模具并实际选择保留在机的清洗窗口，供指定动作首检及阶段验收使用。
+     */
+    private final Map<String, MachineCleaningWindowDTO> retainedTypeBlockSandBlasts = new LinkedHashMap<>();
+
+    /**
      * 原模跨机转移按来源运行侧索引，无候选时为空。
      */
     private final Map<String, SprayMouldCrossMachineTransfer> crossMachineTransferSources = new LinkedHashMap<>();
@@ -161,6 +171,9 @@ public final class CleaningPlanRuntimeState {
         target.activeRecoverySourceMachineCode = activeRecoverySourceMachineCode;
         historicalMouldReservationMap.forEach((machine, moulds) ->
                 target.historicalMouldReservationMap.put(machine, new ArrayList<>(moulds)));
+        target.typeBlockSandBlastSourceIds.putAll(typeBlockSandBlastSourceIds);
+        retainedTypeBlockSandBlasts.forEach((side, window) ->
+                target.retainedTypeBlockSandBlasts.put(side, copies.computeIfAbsent(window, CleaningPlanRuntimeState::copyWindow)));
         target.historicalReservationBlockedMachines.addAll(historicalReservationBlockedMachines);
         target.appliedEventMap.putAll(appliedEventMap);
         target.constraintVersion = constraintVersion;

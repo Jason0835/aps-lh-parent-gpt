@@ -538,6 +538,11 @@ public final class LhScheduleParamConstant {
     public static final String STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT = "SYS0303008";
 
     /**
+     * 早班换模且中班首检的每日次数上限，-1 表示不限。
+     */
+    public static final String AFTERNOON_FIRST_INSPECTION_LIMIT = "SYS0303009";
+
+    /**
      * 精度计划与维修计划1天只能1台；1为是，0为否，默认是。
      */
     public static final String PRECISION_REPAIR_DAILY_EXCLUSIVE = "SYS0307012";

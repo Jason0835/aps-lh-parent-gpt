@@ -15,6 +15,10 @@ public enum LhShiftDelayReason {
      */
     CHANGEOVER_QUOTA("超换模/换活字块次数上限"),
     /**
+     * 早班开始切换且中班首检的全厂次数已满。
+     */
+    AFTERNOON_FIRST_INSPECTION_QUOTA("超中班首件限制"),
+    /**
      * 普通结构计划的有效物理机台配额不足。
      */
     STRUCTURE_MACHINE_QUOTA("超结构机台数"),

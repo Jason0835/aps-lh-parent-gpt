@@ -26,6 +26,7 @@ import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionRuntimePlan;
 import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.util.PriorityTraceLogHelper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -52,6 +53,11 @@ public class NewSpecMaterialEligibilityService {
     private IEndingJudgmentStrategy endingJudgmentStrategy;
     @Resource
     private SkuDecrementChecker skuDecrementChecker;
+    /**
+     * 查询当日统一物理机台目标。
+     */
+    @Resource
+    private ILhDailyMouldCalcService lhDailyMouldCalcService;
 
     /**
      * 在实际业务日编排中处理未来需求到期和指定试验未消费额度迁移。
@@ -133,7 +139,7 @@ public class NewSpecMaterialEligibilityService {
     public DailyNewSpecCandidate resolveCandidate(
             LhScheduleContext context, SkuScheduleDTO sku, LocalDate date) {
         // 普通新增始终使用原开关，不因SKU曾命中过历史关系而获得全局豁免。
-        return this.resolveCandidate(context, sku, date, false, null);
+        return this.resolveCandidate(context, sku, date, null, null);
     }
 
     /**
@@ -147,7 +153,7 @@ public class NewSpecMaterialEligibilityService {
      */
     public DailyNewSpecCandidate resolveDeferredCandidate(LhScheduleContext context,
             SkuScheduleDTO sku, LocalDate date, DeferredScheduleTask deferredTask) {
-        return this.resolveCandidate(context, sku, date, false, deferredTask);
+        return this.resolveCandidate(context, sku, date, null, deferredTask);
     }
 
     /**
@@ -179,7 +185,7 @@ public class NewSpecMaterialEligibilityService {
             log.info("前日指定交替试制量试开关豁免, {}", detail);
             PriorityTraceLogHelper.appendProcessLog(context, "前日指定交替试制量试开关豁免", detail);
         }
-        return this.resolveCandidate(context, sku, date, trial, null);
+        return this.resolveCandidate(context, sku, date, plan, null);
     }
 
     /**
@@ -198,7 +204,7 @@ public class NewSpecMaterialEligibilityService {
             return new DailyNewSpecCandidate(
                     MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(), sku.getProductStatus()), sku);
         }
-        return this.resolveCandidate(context, sku, date, PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku), null);
+        return this.resolveCandidate(context, sku, date, plan, null);
     }
 
     /**
@@ -207,12 +213,12 @@ public class NewSpecMaterialEligibilityService {
      * @param context 排程上下文
      * @param sku 当前候选
      * @param date 实际业务日
-     * @param specifiedTrial 已精确校验的指定交替试制量试
+     * @param specifiedPlan 已精确校验机台、后料及状态的历史指令，普通入口为空
      * @param deferredTask 普通固定重放的原延期来源，其他入口为空
      * @return 普通或指定组合的物料资格
      */
     private DailyNewSpecCandidate resolveCandidate(LhScheduleContext context,
-            SkuScheduleDTO sku, LocalDate date, boolean specifiedTrial, DeferredScheduleTask deferredTask) {
+            SkuScheduleDTO sku, LocalDate date, LhMouldChangePlan specifiedPlan, DeferredScheduleTask deferredTask) {
         DailyNewSpecCandidate candidate = new DailyNewSpecCandidate(
                 MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(), sku.getProductStatus()), sku);
         if (!SkuEndingDeferredExpansionPolicy.allowsExpansion(context, sku, date)) {
@@ -223,6 +229,7 @@ public class NewSpecMaterialEligibilityService {
             candidate.setLastFailure("结构切换候选由独立结构切换步骤统一排产");
             return candidate;
         }
+        boolean specifiedTrial = specifiedPlan != null && PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku);
         if (!specifiedTrial && StringUtils.equals(
                 SkuScheduleSourceTypeEnum.PREVIOUS_ALTERNATE_TRIAL.getCode(), sku.getSourceType())) {
             candidate.setLastFailure("历史指定试制量试余量只允许原指定组合承接");
@@ -244,13 +251,10 @@ public class NewSpecMaterialEligibilityService {
                 context, sku, date);
         boolean continuationDue = !continuation || Objects.isNull(sku.getFirstAddMachineProductionDate())
                 || !sku.getFirstAddMachineProductionDate().isAfter(date);
-        // 独立切换首台已消费日额度后，真实补机缺口仍由统一目标台数中心判断，不能重建日额度。
-        boolean switchExpansion = context.isStructureSwitchScheduling()
-                && StructureSwitchCandidateScope.owns(context, sku)
-                && DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, date) > 0
-                && targetScheduleQtyResolver.previewProductionRemainingQty(context, sku) > 0;
+        // 常规来源已足以准入时跳过补机计数，日额度仍保持前序机台消费后的余额。
         boolean normalDemand = continuation ? continuationDue : originalQty > 0 && (remainingQty > 0
-            || switchExpansion || context.getShortageEndingAttemptQty() > 0);
+                || context.getShortageEndingAttemptQty() > 0
+                || this.hasStructureSwitchExpansionDemand(context, sku, date, specifiedPlan));
         // 延期只补充正常来源；首次增机日期、提前生产及全部硬性前置门禁不能被跳过。
         boolean normalDeferred = Objects.nonNull(deferredTask) && deferredTask.getSku() == sku
                 && deferredTask.getSourcePhase() == DailySchedulePhase.NORMAL_RESOURCE_COMPETITION
@@ -297,6 +301,38 @@ public class NewSpecMaterialEligibilityService {
                     ? exclusion.getUnscheduledReason() : "物料本次生产余量已耗尽");
         }
         return candidate;
+    }
+
+    /**
+     * 判断首台用完日额度后，结构后料是否仍可参与当日补机。
+     *
+     * @param context 持有本批已落实机台和生产账本的上下文
+     * @param sku 当前后物料及状态
+     * @param date 原始计划为正且日额度已用尽的业务日
+     * @param specifiedPlan 已精确匹配的历史指令，普通入口为空
+     * @return 有资格进入后续机台及资源校验时为真
+     */
+    private boolean hasStructureSwitchExpansionDemand(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate date, LhMouldChangePlan specifiedPlan) {
+        boolean structurePhase = context.isStructureSwitchScheduling();
+        if ((!structurePhase && specifiedPlan == null) || !StructureSwitchCandidateScope.owns(context, sku)) {
+            return false;
+        }
+        int committed = DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, date);
+        if (committed == 0 || targetScheduleQtyResolver.previewProductionRemainingQty(context, sku) <= 0) {
+            return false;
+        }
+        if (structurePhase) {
+            // 独立结构竞争继续由原机台份数及专用资格入口裁决。
+            return true;
+        }
+        int target = lhDailyMouldCalcService.getRequiredMachineCount(
+                context, sku.getMaterialCode(), sku.getProductStatus(), date);
+        log.debug("历史指定结构后料日额度用尽后核对补机, 工厂={}, 批次={}, 日期={}, 计划ID={}, 机台={}, "
+                        + "物料={}, 状态={}, 已落实={}, 当日目标={}", context.getFactoryCode(), context.getBatchNo(),
+                date, specifiedPlan.getId(), specifiedPlan.getLhMachineCode(), sku.getMaterialCode(),
+                sku.getProductStatus(), committed, target);
+        return committed < target;
     }
 
     /**

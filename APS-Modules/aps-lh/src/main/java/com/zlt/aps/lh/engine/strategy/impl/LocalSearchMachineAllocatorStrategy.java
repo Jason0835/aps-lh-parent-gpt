@@ -4,6 +4,7 @@
 package com.zlt.aps.lh.engine.strategy.impl;
 
 import com.zlt.aps.lh.engine.strategy.support.RepairPlanResult;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.service.impl.LhRepairPlanScheduleService;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
@@ -206,7 +207,8 @@ public class LocalSearchMachineAllocatorStrategy {
             }
             MachineScheduleDTO candidateMachine = candidates.get(i);
             LocalSearchReservationToken token = reserveAssignment(context, currentSku, candidateMachine,
-                    mouldChangeBalance, inspectionBalance, capacityCalculate, shifts, virtualMachineEndTimeMap, i);
+                    mouldChangeBalance, inspectionBalance, capacityCalculate, shifts, virtualMachineEndTimeMap,
+                    reservationStack, i);
             if (token == null) {
                 continue;
             }
@@ -298,6 +300,7 @@ public class LocalSearchMachineAllocatorStrategy {
      * @param capacityCalculate 产能计算策略
      * @param shifts 排程班次窗口
      * @param virtualMachineEndTimeMap 虚拟机台结束时间
+     * @param reservationStack 同一模拟分支中已预占的动作
      * @param machineRank 候选排序位次（越小越优）
      * @return 预占令牌；不可行返回 null
      */
@@ -309,6 +312,7 @@ public class LocalSearchMachineAllocatorStrategy {
                                                           ICapacityCalculateStrategy capacityCalculate,
                                                           List<LhShiftConfigVO> shifts,
                                                           Map<String, Date> virtualMachineEndTimeMap,
+                                                          List<LocalSearchReservationToken> reservationStack,
                                                           int machineRank) {
         if (machine == null || StringUtils.isEmpty(machine.getMachineCode())) {
             return null;
@@ -326,7 +330,16 @@ public class LocalSearchMachineAllocatorStrategy {
         Date candidateSwitchStartTime = ShiftProductionControlUtil.resolveEarliestSwitchStartTime(
                 context, machineReadyTime, sku);
         int maxDelayRetryCount = resolveMaxSwitchDelayRetryCount(machine);
+        AfternoonFirstInspectionLimit.Retry quotaRetry = AfternoonFirstInspectionLimit.enabled(context)
+                ? new AfternoonFirstInspectionLimit.Retry() : null;
+        if (quotaRetry != null) {
+            maxDelayRetryCount = Math.max(maxDelayRetryCount, LhScheduleConstant.MAX_SHIFT_SLOT_COUNT);
+        }
         for (int retry = 0; retry < maxDelayRetryCount; retry++) {
+            if (quotaRetry != null && quotaRetry.getNextStart() != null
+                    && !AfternoonFirstInspectionLimit.hasChangeoverCapacity(context, candidateSwitchStartTime)) {
+                candidateSwitchStartTime = AfternoonFirstInspectionLimit.nextMorning(context, candidateSwitchStartTime);
+            }
             mouldChangeStartTime = mouldChangeBalance.allocateMouldChange(
                     context,
                     machineCode,
@@ -354,6 +367,13 @@ public class LocalSearchMachineAllocatorStrategy {
                 return null;
             }
             Date delayedSwitchStartTime = resolveDelayedSwitchStartTime(machine, mouldChangeStartTime, inspectionTime);
+            if (quotaRetry != null && !delayedSwitchStartTime.after(mouldChangeStartTime)) {
+                int previewUsed = this.countAfternoonInspectionReservations(
+                        context, reservationStack, mouldChangeStartTime, inspectionTime);
+                if (!quotaRetry.accepts(context, mouldChangeStartTime, inspectionTime, previewUsed)) {
+                    delayedSwitchStartTime = quotaRetry.getNextStart();
+                }
+            }
             if (!delayedSwitchStartTime.after(mouldChangeStartTime)) {
                 break;
             }
@@ -401,6 +421,27 @@ public class LocalSearchMachineAllocatorStrategy {
         long penaltyScore = capacityEstimate.getPenaltyScore() + machineRank;
         return new LocalSearchReservationToken(machineCode, mouldChangeStartTime, inspectionTime,
                 capacityEstimate.getSpecEndTime(), penaltyScore);
+    }
+
+    /**
+     * 只读取当前搜索分支中已经生效的虚拟预占，回溯后由原预占栈撤销。
+     *
+     * @param context 本轮排程上下文
+     * @param reservations 同一模拟分支已有预占
+     * @param start 候选换模时刻
+     * @param inspection 候选首检资源时刻
+     * @return 同一日期、本规则口径下的虚拟预占次数
+     */
+    private int countAfternoonInspectionReservations(LhScheduleContext context,
+            List<LocalSearchReservationToken> reservations, Date start, Date inspection) {
+        if (reservations.isEmpty() || !AfternoonFirstInspectionLimit.counts(context, start, inspection)) {
+            return 0;
+        }
+        String dateKey = LhScheduleTimeUtil.formatDate(start);
+        return (int) reservations.stream().filter(token -> dateKey.equals(
+                LhScheduleTimeUtil.formatDate(token.getMouldChangeStartTime())))
+                .filter(token -> AfternoonFirstInspectionLimit.counts(
+                        context, token.getMouldChangeStartTime(), token.getInspectionTime())).count();
     }
 
     /**

@@ -3,6 +3,7 @@ package com.zlt.aps.lh.handler;
 import com.zlt.aps.lh.util.ActualMouldPlanSupport;
 
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 
 import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 
@@ -303,7 +304,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
 
     /**
      * 校正单条结果在计划性维修预热后的首个生产班次，并追加可对账的组合原因。
-     * <p>维修开始班次固定排产量的结束时间已在主链截到维修开始，因此不会被当作维修后结果；
+     * <p>同班复产保留主链首个有量生产段的起点，仅维修后有量的班次仍对齐恢复下限；
      * 正规换模内首检对齐维修预热下限，其他组合沿原准备下限，保留主链冻结的首检区间。
      * 若该结果属于换模或换活字块，则原因中同步体现切换类型。</p>
      *
@@ -329,8 +330,10 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                 continue;
             }
             // 主链已按实际维修边界完成首检；这里只对齐相同禁产下限，不追加预热或首检时长。
-            ShiftFieldUtil.alignShiftStartTimeNotBefore(
-                    result, shiftIndex, repairWindow.getProductionResumeTime());
+            ShiftCapacityResolverUtil.RepairShiftProduction continuation = resolveFinalRepairContinuation(
+                    context, result, repairWindow, shiftIndex, planQty, shiftStartTime, shiftEndTime);
+            Date firstStart = continuation == null ? repairWindow.getProductionResumeTime() : continuation.getStart();
+            ShiftFieldUtil.alignShiftStartTimeNotBefore(result, shiftIndex, firstStart);
             String analysis = "计划性维修+预热";
             // 新增主链的同模具切换可同时携带两个标记，按最终换活字块身份优先展示。
             if ("1".equals(result.getIsTypeBlock())) {
@@ -358,10 +361,43 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             PriorityTraceLogHelper.appendLine(detailBuilder,
                     "最早开产=" + LhScheduleTimeUtil.formatDateTime(repairWindow.getProductionResumeTime())
                             + ", 首个有量班次=" + shiftIndex + ", 计划量=" + planQty);
+            if (continuation != null) {
+                PriorityTraceLogHelper.appendLine(detailBuilder, "维修前产量=" + continuation.getBeforeQty()
+                        + ", 同班复产量=" + (continuation.getQuantity() - continuation.getBeforeQty()));
+            }
             PriorityTraceLogHelper.appendProcessLog(
                     context, "计划性维修恢复时间轴", detailBuilder.toString().trim());
             return;
         }
+    }
+
+    /**
+     * 复核同班续作的实际首段起点和分段数量，供落库前校正及过程日志使用。
+     *
+     * @param context 排程上下文
+     * @param result 当前结果
+     * @param repair 需要标记的维修窗口
+     * @param shiftIndex 有量班次序号
+     * @param quantity 班次最终分配量
+     * @param start 实际开班时间
+     * @param end 已计算的班次结束时间
+     * @return 本班的分段结果，其他班次或切换结果返回空
+     */
+    private ShiftCapacityResolverUtil.RepairShiftProduction resolveFinalRepairContinuation(
+            LhScheduleContext context, LhScheduleResult result, MachineMaintenanceWindowDTO repair,
+            int shiftIndex, int quantity, Date start, Date end) {
+        LhShiftConfigVO shift = LhScheduleTimeUtil.getShiftByIndex(context, context.getScheduleDate(), shiftIndex);
+        if (ShiftCapacityResolverUtil.findSameShiftContinuationRepair(Collections.singletonList(repair),
+                result.getLhMachineCode(), shift, result.getScheduleType()) == null) {
+            return null;
+        }
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(result.getLhMachineCode());
+        List<MachineMaintenanceWindowDTO> windows = ShiftCapacityResolverUtil.resolveCapacityMaintenanceWindowList(
+                context, context.getDevicePlanShutList(), result.getLhMachineCode(),
+                machine == null ? Collections.emptyList() : machine.getMaintenanceWindowList());
+        return ShiftCapacityResolverUtil.resolveRepairProductionForResult(context.getDevicePlanShutList(),
+                cleaningScheduleService.resolveForScheduling(context, result, start, false).getEffectiveWindows(),
+                windows, repair, result.getLhMachineCode(), start, end, quantity, context, result, shift);
     }
 
     /**
@@ -860,15 +896,21 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         if (CollectionUtils.isEmpty(counterMap) || Objects.isNull(allocatedTime)) {
             return;
         }
-        int[] counters = counterMap.get(DateUtil.format(allocatedTime, "yyyy-MM-dd"));
+        boolean mouldChange = counterMap == context.getDailyMouldChangeCountMap();
+        String dateKey = mouldChange ? LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, allocatedTime)
+                : DateUtil.format(allocatedTime, "yyyy-MM-dd");
+        int[] counters = counterMap.get(dateKey);
         if (Objects.isNull(counters) || counters.length < 2) {
             return;
         }
-        if (LhScheduleTimeUtil.isMorningShift(context, allocatedTime) && counters[0] > 0) {
+        ShiftEnum quotaShift = mouldChange ? LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, allocatedTime) : null;
+        boolean morning = mouldChange ? quotaShift == ShiftEnum.MORNING_SHIFT : LhScheduleTimeUtil.isMorningShift(context, allocatedTime);
+        if (morning && counters[0] > 0) {
             counters[0]--;
             return;
         }
-        if (LhScheduleTimeUtil.isAfternoonShift(context, allocatedTime) && counters[1] > 0) {
+        boolean afternoon = mouldChange ? quotaShift == ShiftEnum.AFTERNOON_SHIFT : LhScheduleTimeUtil.isAfternoonShift(context, allocatedTime);
+        if (afternoon && counters[1] > 0) {
             counters[1]--;
         }
     }
@@ -2294,7 +2336,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             Date plannedMouldChangeStartTime = resolvePlannedMouldChangeStartTime(result);
             plan.setPlanDate(plannedMouldChangeStartTime);
             plan.setPlanOrder(planOrder++);
-            plan.setClassIndex(resolvePlanShiftCode(context, plannedMouldChangeStartTime));
+            plan.setClassIndex(this.resolveChangeoverPlanShiftCode(context, plannedMouldChangeStartTime));
             plan.setLhMachineCode(result.getLhMachineCode());
             plan.setLhMachineName(result.getLhMachineName());
             // 排产结果描述完整装机产能；单副换模计划的动作范围单独沿用历史L/R。
@@ -2726,7 +2768,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         plan.setScheduleDate(context.getScheduleTargetDate());
         plan.setPlanDate(changeStartTime);
         plan.setPlanOrder(context.getMouldChangePlanList().size() + 1);
-        plan.setClassIndex(resolvePlanShiftCode(context, changeStartTime));
+        plan.setClassIndex(this.resolveChangeoverPlanShiftCode(context, changeStartTime));
         plan.setLhMachineCode(result.getLhMachineCode());
         plan.setLhMachineName(result.getLhMachineName());
         plan.setLeftRightMould(LeftRightMouldUtil.resolveLeftRightMould(
@@ -3298,14 +3340,15 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
                 // 当前 L/R 计划已与同一物理事件的配对侧合并，不再重复进入早/中/日复核。
                 continue;
             }
-            String dateKey = LhScheduleTimeUtil.formatDate(plan.getPlanDate());
+            String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, plan.getPlanDate());
             dailyMachineMap.computeIfAbsent(dateKey, key -> new ArrayList<>()).add(physicalMachineCode);
             // 跨日准备与普通换模使用同一班次口径；按实际动作日期复核，不能只计每日次数。
-            if (LhScheduleTimeUtil.isMorningShift(context, plan.getPlanDate())) {
+            ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, plan.getPlanDate());
+            if (quotaShift == ShiftEnum.MORNING_SHIFT) {
                 morningMachineMap.computeIfAbsent(dateKey, key -> new ArrayList<>()).add(physicalMachineCode);
                 continue;
             }
-            if (LhScheduleTimeUtil.isAfternoonShift(context, plan.getPlanDate())) {
+            if (quotaShift == ShiftEnum.AFTERNOON_SHIFT) {
                 afternoonMachineMap.computeIfAbsent(dateKey, key -> new ArrayList<>()).add(physicalMachineCode);
             }
         }
@@ -3324,6 +3367,17 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             this.validateMouldChangeShiftLimit(
                     context, dateKey, dailyMachineMap.get(dateKey),
                     LhScheduleTimeUtil.getDailyMouldChangeLimit(context, dateKey), "全日");
+            if (AfternoonFirstInspectionLimit.enabled(context)) {
+                int used = AfternoonFirstInspectionLimit.used(context, DateUtil.parseDate(dateKey));
+                int limit = AfternoonFirstInspectionLimit.limit(context);
+                if (used > limit) {
+                    log.warn("中班首件最终次数超限, 工厂={}, 批次={}, 日期={}, 已用={}, 上限={}",
+                            context.getFactoryCode(), context.getBatchNo(), dateKey, used, limit);
+                } else if (log.isInfoEnabled()) {
+                    log.info("中班首件最终次数, 工厂={}, 批次={}, 日期={}, 已用={}, 上限={}",
+                            context.getFactoryCode(), context.getBatchNo(), dateKey, used, limit);
+                }
+            }
         }
     }
 
@@ -4703,6 +4757,20 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         }
         ShiftEnum shiftEnum = shift.resolveShiftTypeEnum();
         return shiftEnum != null ? shiftEnum.getCode() : null;
+    }
+
+    /**
+     * 解析实际换模和换活字块计划的统计班别。
+     *
+     * @param context 本轮排程上下文
+     * @param changeStart 实际换模开始时刻
+     * @return 交替计划班别编码，无法归属时为空
+     */
+    private String resolveChangeoverPlanShiftCode(LhScheduleContext context, Date changeStart) {
+        if (changeStart == null || context == null || !AfternoonFirstInspectionLimit.enabled(context)) {
+            return this.resolvePlanShiftCode(context, changeStart);
+        }
+        return LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, changeStart).getCode();
     }
 
     private RollingMachineState buildInitialState(LhScheduleContext context, String machineCode) {

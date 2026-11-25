@@ -1,5 +1,9 @@
 package com.zlt.aps.common.engine.schedule;
 
+import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
+import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineRuleContext;
+import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
+
 import java.util.List;
 import java.util.Map;
 
@@ -13,7 +17,8 @@ import java.util.Map;
  * @param <T> 待排任务类型
  * @param <M> 候选机台类型
  */
-public abstract class AbstractMachineFilterRule<C, T, M> {
+public abstract class AbstractMachineFilterRule<C extends ScheduleMachineRuleContext<T, ?>,
+        T extends ScheduleTaskDraftModel, M extends ScheduleMachineCandidateModel> {
 
     /**
      * 执行完整机台过滤规则链。
@@ -54,9 +59,9 @@ public abstract class AbstractMachineFilterRule<C, T, M> {
             return this.reject(candidate, calendarResult);
         }
 
-        T task = this.getTask(context);
+        T task = context.getTaskDraft();
         List<String> ruleOrder = this.resolveRuleOrder(context);
-        Map<String, Object> evidence = this.getCandidateEvidence(candidate);
+        Map<String, Object> evidence = candidate.getEvidence();
         evidence.put(staticOnly ? "staticFilterRuleOrder" : "filterRuleOrder", ruleOrder);
         for (String ruleCode : ruleOrder) {
             if (staticOnly && this.getRemainCapacityRuleCode().equals(ruleCode)) {
@@ -73,10 +78,10 @@ public abstract class AbstractMachineFilterRule<C, T, M> {
             }
         }
 
-        this.setFiltered(candidate, false);
-        Map<String, Object> passEvidence = this.getCandidateEvidence(candidate);
-        passEvidence.put("task", task == null ? null : this.getTaskBusinessKey(task));
-        passEvidence.put("machineCode", this.getMachineCode(candidate));
+        candidate.setFiltered(false);
+        Map<String, Object> passEvidence = candidate.getEvidence();
+        passEvidence.put("task", task == null ? null : task.getBusinessKey());
+        passEvidence.put("machineCode", candidate.getMachineCode());
         return ScheduleRuleResult.pass(this.getDefaultPassCode(), this.getDefaultPassDescription(), passEvidence);
     }
 
@@ -87,55 +92,6 @@ public abstract class AbstractMachineFilterRule<C, T, M> {
      * @param context   规则上下文
      */
     protected abstract void validateCandidateAndContext(M candidate, C context);
-
-    /**
-     * 获取上下文中的任务。
-     *
-     * @param context 规则上下文
-     * @return 待排任务
-     */
-    protected abstract T getTask(C context);
-
-    /**
-     * 获取任务业务键。
-     *
-     * @param task 待排任务
-     * @return 业务键
-     */
-    protected abstract String getTaskBusinessKey(T task);
-
-    /**
-     * 获取候选机台证据映射。
-     *
-     * @param candidate 候选机台
-     * @return 证据映射
-     */
-    protected abstract Map<String, Object> getCandidateEvidence(M candidate);
-
-    /**
-     * 获取机台编码。
-     *
-     * @param candidate 候选机台
-     * @return 机台编码
-     */
-    protected abstract String getMachineCode(M candidate);
-
-    /**
-     * 写入候选机台过滤状态。
-     *
-     * @param candidate 候选机台
-     * @param filtered 是否被过滤
-     */
-    protected abstract void setFiltered(M candidate, boolean filtered);
-
-    /**
-     * 写入候选机台过滤原因。
-     *
-     * @param candidate 候选机台
-     * @param reasonCode 过滤原因编码
-     * @param reasonDesc 过滤原因说明
-     */
-    protected abstract void setFilterReason(M candidate, String reasonCode, String reasonDesc);
 
     /**
      * 检查工作日历停产门禁，并由领域实现写入日历证据。
@@ -204,9 +160,10 @@ public abstract class AbstractMachineFilterRule<C, T, M> {
      * @return 公共拒绝结果
      */
     private ScheduleRuleResult reject(M candidate, ScheduleRuleResult result) {
-        this.setFiltered(candidate, true);
-        this.setFilterReason(candidate, result.getReasonCode(), result.getReasonDesc());
-        Map<String, Object> evidence = this.getCandidateEvidence(candidate);
+        candidate.setFiltered(true);
+        candidate.setFilterReasonCode(result.getReasonCode());
+        candidate.setFilterReasonDesc(result.getReasonDesc());
+        Map<String, Object> evidence = candidate.getEvidence();
         evidence.put("ruleCode", result.getReasonCode());
         evidence.put("reasonDesc", result.getReasonDesc());
         return ScheduleRuleResult.reject(result.getReasonCode(), result.getReasonDesc(), evidence);

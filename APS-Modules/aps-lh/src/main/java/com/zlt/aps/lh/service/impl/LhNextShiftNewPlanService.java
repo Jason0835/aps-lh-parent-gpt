@@ -37,6 +37,7 @@ import com.zlt.aps.lh.mapper.MdmDevicePlanShutMapper;
 import com.zlt.aps.lh.mapper.MdmWorkCalendarMapper;
 import com.zlt.aps.lh.service.ILhShiftConfigService;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
@@ -320,6 +321,17 @@ public class LhNextShiftNewPlanService {
         // 原窗口结果即将清空，冻结同一次供胚首班已用量，防止准备槽重复消费额度。
         isolatedContext.setStructureTreadBaselineQtyMap(
                 StructureSwitchFirstShiftQuantityPolicy.snapshotUsedQuantities(sourceContext));
+        isolatedContext.setAfternoonFirstInspectionEventMap(new IdentityHashMap<>());
+        if (AfternoonFirstInspectionLimit.enabled(sourceContext)) {
+            Map<String, Integer> baseline = new LinkedHashMap<>(4);
+            for (LhShiftConfigVO shift : isolatedContext.getScheduleWindowShifts()) {
+                for (Date time : java.util.Arrays.asList(shift.getShiftStartDateTime(), shift.getShiftEndDateTime())) {
+                    baseline.computeIfAbsent(LhScheduleTimeUtil.formatDate(time),
+                            key -> AfternoonFirstInspectionLimit.used(sourceContext, time));
+                }
+            }
+            isolatedContext.setAfternoonFirstInspectionBaseline(Collections.unmodifiableMap(baseline));
+        }
         isolatedContext.setScheduleResultList(new ArrayList<LhScheduleResult>());
         isolatedContext.setScheduleResultSourceSkuMap(
                 new IdentityHashMap<LhScheduleResult, SkuScheduleDTO>());

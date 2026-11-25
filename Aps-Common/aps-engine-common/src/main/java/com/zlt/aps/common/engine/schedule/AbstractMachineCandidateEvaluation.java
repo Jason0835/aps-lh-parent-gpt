@@ -1,5 +1,7 @@
 package com.zlt.aps.common.engine.schedule;
 
+import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
+import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,7 +20,8 @@ import java.util.List;
  * @param <M> 候选机台类型
  * @param <RC> 规则和评分上下文类型
  */
-public abstract class AbstractMachineCandidateEvaluation<C, T, M, RC>
+public abstract class AbstractMachineCandidateEvaluation<C, T extends ScheduleTaskDraftModel,
+        M extends ScheduleMachineCandidateModel, RC>
         extends AbstractMachineCarryoverEvaluator<C, T, M, RC> {
 
     /**

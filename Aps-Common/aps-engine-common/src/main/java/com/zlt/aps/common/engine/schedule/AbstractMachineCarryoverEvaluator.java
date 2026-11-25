@@ -1,5 +1,8 @@
 package com.zlt.aps.common.engine.schedule;
 
+import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
+import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
+
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -8,7 +11,7 @@ import java.util.stream.Collectors;
  * 公共机台顺延静态前瞻模板。
  *
  * <p>模板固定当前班静态可行性、当前班容量耗尽判断、后续班次逐班静态校验和原任务班次恢复顺序。
- * TM/TC 只适配候选复制、任务运行态补齐、班次窗口、任务班次读写和候选剩余产能，
+ * TM/TC 只适配候选复制、任务运行态补齐、班次窗口和规则上下文，
  * 不把顺延任务、工装账本或未排枚举下沉到公共模块。</p>
  *
  * @param <C> 排程上下文类型
@@ -16,7 +19,8 @@ import java.util.stream.Collectors;
  * @param <M> 候选机台类型
  * @param <RC> 静态规则上下文类型
  */
-public abstract class AbstractMachineCarryoverEvaluator<C, T, M, RC> {
+public abstract class AbstractMachineCarryoverEvaluator<C, T extends ScheduleTaskDraftModel,
+        M extends ScheduleMachineCandidateModel, RC> {
 
     /**
      * 判断当前任务是否仅受当前班动态产能或开班状态影响，可以继续探测后续班次。
@@ -50,7 +54,7 @@ public abstract class AbstractMachineCarryoverEvaluator<C, T, M, RC> {
                 .collect(Collectors.toList());
         if (!staticPassedCandidates.isEmpty()
                 && staticPassedCandidates.stream()
-                .allMatch(candidate -> this.normalizeCapacity(this.getRemainCapacity(candidate))
+                .allMatch(candidate -> this.normalizeCapacity(candidate.getRemainCapacity())
                         .compareTo(BigDecimal.ZERO) <= 0)) {
             return true;
         }
@@ -72,14 +76,14 @@ public abstract class AbstractMachineCarryoverEvaluator<C, T, M, RC> {
     private boolean hasFutureStaticCandidate(C context, T task, List<M> sourceCandidates,
                                               int currentShiftOrder, int maxShiftOrder,
                                               IScheduleStaticRule<M, RC> filterRule) {
-        Integer originalShiftOrder = this.getTaskShiftOrder(task);
+        Integer originalShiftOrder = task.getShiftOrder();
         try {
             for (int futureShiftOrder = currentShiftOrder + 1;
                  futureShiftOrder <= maxShiftOrder; futureShiftOrder++) {
                 if (!this.isShiftAvailable(context, futureShiftOrder)) {
                     continue;
                 }
-                this.setTaskShiftOrder(task, futureShiftOrder);
+                task.setShiftOrder(futureShiftOrder);
                 List<M> futureCandidates = this.copyCandidates(sourceCandidates);
                 this.prepareCandidatesForTask(task, context, futureCandidates);
                 RC futureRuleContext = this.buildRuleContext(task, context);
@@ -90,7 +94,7 @@ public abstract class AbstractMachineCarryoverEvaluator<C, T, M, RC> {
             }
             return false;
         } finally {
-            this.setTaskShiftOrder(task, originalShiftOrder);
+            task.setShiftOrder(originalShiftOrder);
         }
     }
 
@@ -128,30 +132,6 @@ public abstract class AbstractMachineCarryoverEvaluator<C, T, M, RC> {
      * @return 班次可尝试返回 true
      */
     protected abstract boolean isShiftAvailable(C context, int shiftOrder);
-
-    /**
-     * 读取任务当前班次。
-     *
-     * @param task 当前任务
-     * @return 原始班次，可为空
-     */
-    protected abstract Integer getTaskShiftOrder(T task);
-
-    /**
-     * 临时设置任务班次用于后续班次静态前瞻。
-     *
-     * @param task       当前任务
-     * @param shiftOrder 待设置班次
-     */
-    protected abstract void setTaskShiftOrder(T task, Integer shiftOrder);
-
-    /**
-     * 读取候选机台剩余产能。
-     *
-     * @param candidate 候选机台
-     * @return 剩余产能，可为空
-     */
-    protected abstract BigDecimal getRemainCapacity(M candidate);
 
     /**
      * 将空值统一为零，供静态容量耗尽判断使用。

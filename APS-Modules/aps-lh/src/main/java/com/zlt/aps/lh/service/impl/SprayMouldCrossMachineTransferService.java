@@ -10,12 +10,16 @@ import com.zlt.aps.lh.engine.strategy.support.CleaningPlanRuntimeState;
 import com.zlt.aps.lh.engine.strategy.support.MouldSelectionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.engine.strategy.support.SprayMouldCrossMachineTransfer;
+import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
+import com.zlt.aps.lh.util.MachineCleaningOverlapUtil;
 import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
+import org.springframework.util.CollectionUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,7 +61,9 @@ public class SprayMouldCrossMachineTransferService {
                     context.getFactoryCode(), context.getBatchNo(), candidates.size(),
                     (System.nanoTime() - started) / 1_000_000L);
         }
-        if (candidates.isEmpty()) {
+        Map<String, Long> typeBlockSources = this.findTypeBlockSandBlastSources(context);
+        int typeBlockCandidateCount = typeBlockSources.size();
+        if (candidates.isEmpty() && typeBlockSources.isEmpty()) {
             stage.run();
             return;
         }
@@ -66,16 +72,21 @@ public class SprayMouldCrossMachineTransferService {
         int attempts = 0;
         while (true) {
             List<SprayMouldCrossMachineTransfer> selected = this.reserve(context, candidates, rejected);
+            context.getCleaningPlanRuntimeState().getTypeBlockSandBlastSourceIds().putAll(typeBlockSources);
             attempts++;
+            List<SprayMouldCrossMachineTransfer> failed;
+            Set<String> failedTypeBlocks;
             try {
                 stage.run();
+                failed = selected.stream().filter(transfer -> !this.isReceived(context, transfer)).collect(Collectors.toList());
+                failedTypeBlocks = this.findUnfulfilledTypeBlocks(context);
             } catch (RuntimeException | Error failure) {
                 snapshot.restore(context);
                 throw failure;
             }
-            List<SprayMouldCrossMachineTransfer> failed = selected.stream()
-                    .filter(transfer -> !this.isReceived(context, transfer)).collect(Collectors.toList());
-            if (failed.isEmpty()) {
+            if (failed.isEmpty() && failedTypeBlocks.isEmpty()) {
+                context.getCleaningPlanRuntimeState().getTypeBlockSandBlastSourceIds().clear();
+                context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts().clear();
                 // 正式占用已由结果和模具账本承担；解除候选预留，后续跨日续排仍可使用目标在机组。
                 context.getCleaningPlanRuntimeState().getCrossMachineTransferMoulds().clear();
                 if (log.isInfoEnabled()) {
@@ -89,11 +100,17 @@ public class SprayMouldCrossMachineTransferService {
                             transfer.isPreviousSpecified() ? "前日交替" : "月计划备注",
                             transfer.getSources().values().iterator().next().getCleanStartTime(),
                             new Date(transfer.getCleaningCompletedAt()), new Date(transfer.getReadyAt())));
-                    log.info("仅喷砂跨机转移阶段完成, 工厂: {}, 批次: {}, 候选: {}, 尝试: {}, 回退组合: {}, 耗时毫秒: {}",
+                    log.info("仅喷砂跨机转移阶段完成, 工厂: {}, 批次: {}, 候选: {}, 尝试: {}, 回退组合: {}, "
+                                    + "原机换活字块候选: {}, 原机回退: {}, 阶段耗时毫秒: {}",
                             context.getFactoryCode(), context.getBatchNo(), candidates.size(), attempts,
-                            rejected.size(), (System.nanoTime() - started) / 1_000_000L);
+                            rejected.size(), typeBlockCandidateCount, typeBlockCandidateCount - typeBlockSources.size(), (System.nanoTime() - started) / 1_000_000L);
                 }
                 return;
+            }
+            if (!failedTypeBlocks.isEmpty()) {
+                typeBlockSources.keySet().removeAll(failedTypeBlocks);
+                log.info("原模喷砂指定换活字块未兑现，恢复原离机规则, 工厂={}, 批次={}, 机台={}, 尝试次数={}",
+                        context.getFactoryCode(), context.getBatchNo(), failedTypeBlocks, attempts);
             }
             for (SprayMouldCrossMachineTransfer transfer : failed) {
                 rejected.add(transfer.getKey());
@@ -103,6 +120,76 @@ public class SprayMouldCrossMachineTransferService {
             }
             snapshot.restore(context);
         }
+    }
+
+    /**
+     * 按已冻结的异料原模动作查找同一运行侧的喷砂来源，排除历史离机清洗和不相交的计划。
+     *
+     * @param context 已冻结指定动作与原模组的批次
+     * @return 运行侧对应的喷砂来源主键
+     */
+    private Map<String, Long> findTypeBlockSandBlastSources(LhScheduleContext context) {
+        Map<String, Long> sources = new LinkedHashMap<>();
+        for (PreviousAlternatePlanReleaseEvent event : context.getPreviousAlternateReleaseEventMap().values()) {
+            MachineScheduleDTO machine = context.getMachineScheduleMap().get(event.getMachineCode());
+            if (machine == null || CollectionUtils.isEmpty(machine.getCleaningWindowList())
+                    || event.getActualActionPlan() == null
+                    || !MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(event.getActualActionPlan().getChangeMouldType())
+                    || !Objects.equals(event.getMaterialCode(), event.getPlan().getBeforeMaterialCode())
+                    || Objects.equals(event.getMaterialCode(), event.getPlan().getAfterMaterialCode())
+                    || event.isOriginalMouldsTransferred() || event.getPlannedShiftEndTime() == null
+                    || event.getPlannedShiftStartTime() == null) {
+                continue;
+            }
+            Date start = event.getPlannedShiftStartTime();
+            // 早中班内的实际开始可受额度而后移，此处只排除不可能相交的窗口，提交后按真实起点核验。
+            Date end = LhScheduleTimeUtil.addHours(event.getPlannedShiftEndTime(),
+                    LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context));
+            machine.getCleaningWindowList().stream().filter(MachineCleaningOverlapUtil::isSandBlastCleaning)
+                    .filter(window -> window.getHistoricalSourceChangePlanId() == null && !window.isOffMachineCleaning()
+                            && window.getSourcePlanId() != null && window.getReadyTime() != null
+                            && Objects.equals(event.getMaterialCode(), window.getSourceMaterialCode())
+                            && window.getCleanStartTime() != null && window.getCleanEndTime() != null
+                            && window.getReadyTime().after(window.getCleanEndTime())
+                            && start.before(window.getCleanEndTime()) && end.after(window.getCleanStartTime()))
+                    .min(Comparator.comparing(MachineCleaningWindowDTO::getCleanStartTime))
+                    .ifPresent(window -> sources.put(event.getMachineCode(), window.getSourcePlanId()));
+        }
+        return sources;
+    }
+
+    /**
+     * 核验保留在机的来源是否由同一历史动作正量接收，一次遍历已提交的历史结果。
+     *
+     * @param context 历史阶段结束后的排程上下文
+     * @return 应回滚并按原规则离机的运行侧
+     */
+    private Set<String> findUnfulfilledTypeBlocks(LhScheduleContext context) {
+        Map<String, MachineCleaningWindowDTO> retained = context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts();
+        if (retained.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> failed = new LinkedHashSet<>(retained.keySet());
+        context.getPreviousAlternateResultPlanMap().forEach((result, plan) -> {
+            String side = result.getLhMachineCode();
+            if (!failed.contains(side)) {
+                return;
+            }
+            PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(side);
+            MachineCleaningWindowDTO window = retained.get(side);
+            Date start = result.getMouldChangeStartTime();
+            if (event != null && event.getPlan() == plan && "1".equals(result.getIsTypeBlock())
+                    && result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0
+                    && event.getOriginalMouldCodes().equals(LhMouldCodeUtil.splitMouldCode(result.getMouldCode()))
+                    && start != null && start.before(window.getCleanEndTime())
+                    && LhCleaningRepairOverlapPolicy.resolveSwitchEnd(context, result).after(window.getCleanStartTime())) {
+                failed.remove(side);
+                log.info("原模喷砂指定换活字块正量核验, 工厂={}, 批次={}, 计划={}, 机台={}, 后料={}, 停机计划={}, 数量={}",
+                        context.getFactoryCode(), context.getBatchNo(), plan.getId(), side, result.getMaterialCode(),
+                        window.getSourcePlanId(), result.getDailyPlanQty());
+            }
+        });
+        return failed;
     }
 
     /**

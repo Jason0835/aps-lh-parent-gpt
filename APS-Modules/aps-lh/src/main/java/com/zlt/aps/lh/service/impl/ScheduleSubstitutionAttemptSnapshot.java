@@ -126,6 +126,11 @@ final class ScheduleSubstitutionAttemptSnapshot {
     private Map<LhScheduleResult, StructureSwitchPlan> structureSwitchResultPlanMap;
     /** 首检保护关系随候选结果一起回滚，不能污染后续重试。 */
     private Map<LhScheduleResult, FirstInspectionAllocationPlan> firstInspectionResultPlanMap;
+
+    /**
+     * 试排前已提交的中班首件物理事件。
+     */
+    private Map<LhScheduleResult, LhScheduleResult> afternoonFirstInspectionEventMap;
     /**
      * 实际整机成对提交关系与结果身份一起恢复，失败候选及预演不能残留计数合并依据。
      */
@@ -435,6 +440,7 @@ final class ScheduleSubstitutionAttemptSnapshot {
         snapshot.structureSwitchRuntimeMap = new LinkedHashMap<>(context.getStructureSwitchRuntimeMap());
         snapshot.structureSwitchResultPlanMap = new IdentityHashMap<>(context.getStructureSwitchResultPlanMap());
         snapshot.firstInspectionResultPlanMap = new IdentityHashMap<>(context.getFirstInspectionResultPlanMap());
+        snapshot.afternoonFirstInspectionEventMap = new IdentityHashMap<>(context.getAfternoonFirstInspectionEventMap());
         snapshot.committedWholeSingleControlPairMap = new IdentityHashMap<>(context.getCommittedWholeSingleControlPairMap());
         snapshot.scheduleResultList = new ArrayList<LhScheduleResult>(context.getScheduleResultList());
         snapshot.scheduleResultStateMap = new IdentityHashMap<LhScheduleResult, LhScheduleResult>(
@@ -740,6 +746,7 @@ final class ScheduleSubstitutionAttemptSnapshot {
                 Collections.newSetFromMap(new IdentityHashMap<SkuScheduleDTO, Boolean>(16)));
         context.getTypeBlockResidualSceneSkuSet().addAll(typeBlockResidualSceneSkuSet);
         context.setFirstInspectionResultPlanMap(new IdentityHashMap<>(firstInspectionResultPlanMap));
+        context.setAfternoonFirstInspectionEventMap(new IdentityHashMap<>(afternoonFirstInspectionEventMap));
 
         context.setPreScheduledMachineBindingList(new ArrayList<>(preScheduledMachineBindingList));
         context.setPreScheduledMouldReleaseTimeMap(new LinkedHashMap<>(preScheduledMouldReleaseTimeMap));

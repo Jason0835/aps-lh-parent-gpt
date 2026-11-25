@@ -16,7 +16,7 @@ import java.util.stream.Stream;
  * @param <T> 任务类型
  */
 public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>,
-        T extends ScheduleTaskDraftModel, M extends ScheduleMachineCandidateModel, P> {
+        T extends ScheduleTaskDraftModel, P> {
 
     /**
      * 逐班机台分配性能计时日志，用于定位分配主流程各分段耗时。
@@ -327,8 +327,11 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                     if (this.isBlank(productCode)) {
                         return;
                     }
-                    BigDecimal openingStock = planningStockMap.getOrDefault(productCode,
-                            this.nvl(task.getRollingStockQty()));
+                    BigDecimal fallbackOpeningStock = (context != null && context.getRecalcScope() != null
+                            && context.getRecalcScope().isRecalcStart(task.getShiftOrder()))
+                            ? BigDecimal.ZERO
+                            : this.nvl(task.getRollingStockQty());
+                    BigDecimal openingStock = planningStockMap.getOrDefault(productCode, fallbackOpeningStock);
                     runtimeStockMap.putIfAbsent(productCode, openingStock);
                     task.setRollingStockQty(openingStock);
                     policy.beforeRecalculateTaskPlanQty(context, task, openingStock);
@@ -546,7 +549,8 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
      * @param machineCode 机台编码
      * @return 匹配的候选机台，未找到返回 null
      */
-    public M findCandidateByMachineCode(List<M> candidates, String machineCode) {
+    public <M extends ScheduleMachineCandidateModel> M findCandidateByMachineCode(List<M> candidates,
+                                                                                String machineCode) {
         if (candidates == null || candidates.isEmpty() || this.isBlank(machineCode)) {
             return null;
         }
@@ -585,7 +589,8 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
      * @param maxShiftOrder 最大排程班次
      * @return 检修时长（小时）
      */
-    public BigDecimal resolveMaintenanceHours(T task, M candidate, int maxShiftOrder) {
+    public <M extends ScheduleMachineCandidateModel> BigDecimal resolveMaintenanceHours(T task, M candidate,
+                                                                                        int maxShiftOrder) {
         Map<Integer, BigDecimal> hoursByShift = candidate.getMaintenanceHoursByShift();
         if (hoursByShift != null && !hoursByShift.isEmpty()) {
             int shiftOrder = task.getShiftOrder() == null || task.getShiftOrder() < 1

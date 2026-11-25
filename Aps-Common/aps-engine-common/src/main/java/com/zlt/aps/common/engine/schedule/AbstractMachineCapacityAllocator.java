@@ -5,15 +5,15 @@ import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
 import java.math.BigDecimal;
 
 /**
- * 公共机台容量拆分算法模板。
+ * 公共机台容量拆分算法类。
  *
- * <p>模板固定“请求量归一化 → 机台剩余产能归一化 → 本班承接量 → 溢出量”的顺序，
- * 领域实现只提供任务中的请求计划量。产能回退、同班其他机台承接、顺延、工装结算和任务链操作
+ * <p>固定“请求量归一化 → 机台剩余产能归一化 → 本班承接量 → 溢出量”的顺序，
+ * 直接从 {@link ScheduleTaskDraftModel} 读取请求计划量。产能回退、同班其他机台承接、顺延、工装结算和任务链操作
  * 仍由 TM、TC 各自服务负责，避免把领域状态误合并到公共层。</p>
  *
  * @param <T> 领域任务类型
  */
-public abstract class AbstractMachineCapacityAllocator<T> {
+public class AbstractMachineCapacityAllocator<T extends ScheduleTaskDraftModel> {
 
     /**
      * 执行一次公共机台容量分配。
@@ -48,13 +48,10 @@ public abstract class AbstractMachineCapacityAllocator<T> {
      * 读取领域任务的请求计划量。
      *
      * @param task 领域任务
-     * @return 请求计划量，默认从公共任务草稿读取计划量
+     * @return 请求计划量
      */
     protected BigDecimal resolveRequestedPlanQty(T task) {
-        if (task instanceof ScheduleTaskDraftModel) {
-            return ((ScheduleTaskDraftModel) task).getPlanQty();
-        }
-        return null;
+        return task.getPlanQty();
     }
 
     /**

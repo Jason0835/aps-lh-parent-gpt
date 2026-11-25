@@ -6,9 +6,11 @@ package com.zlt.aps.lh.engine.strategy.impl;
 import com.zlt.aps.lh.service.impl.LhInventoryOverlapResolver;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.enums.MachineStopTypeEnum;
+import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.IMouldChangeBalanceStrategy;
 import com.zlt.aps.lh.engine.strategy.support.EmbryoSupplyNewMachineLimitPolicy;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.engine.strategy.support.LhConstraintTimeDecision;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftDelayReason;
@@ -54,24 +56,26 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
      * @return 班次及每日均有余额且登记成功时返回 true，失败不修改次数
      */
     public boolean tryReserveFixedMouldChange(LhScheduleContext context, Date changeTime) {
-        if (Objects.isNull(context) || Objects.isNull(changeTime)) {
+        if (Objects.isNull(context) || Objects.isNull(changeTime)
+                || (AfternoonFirstInspectionLimit.enabled(context) && LhScheduleTimeUtil.isNoMouldChangeTime(context, changeTime))) {
             return false;
         }
-        String dateKey = this.formatDateKey(changeTime);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, changeTime);
         int[] counts = context.getDailyMouldChangeCountMap().getOrDefault(dateKey, new int[]{0, 0});
         if (this.getTotalUsed(counts) >= this.getDailyLimit(context, dateKey)) {
             return false;
         }
-        boolean shiftAvailable = (LhScheduleTimeUtil.isMorningShift(context, changeTime)
+        ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, changeTime);
+        boolean shiftAvailable = (ShiftEnum.MORNING_SHIFT == quotaShift
                 && counts[IDX_MORNING] < this.getMorningLimit(context, dateKey))
-                || (LhScheduleTimeUtil.isAfternoonShift(context, changeTime)
+                || (ShiftEnum.AFTERNOON_SHIFT == quotaShift
                 && counts[IDX_AFTERNOON] < this.getAfternoonLimit(context, dateKey));
         return shiftAvailable && this.registerMouldChangeCount(context, changeTime);
     }
 
     @Override
     public boolean hasCapacity(LhScheduleContext context, Date targetDate) {
-        String dateKey = formatDateKey(targetDate);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, targetDate);
         int[] counts = context.getDailyMouldChangeCountMap().getOrDefault(dateKey, new int[]{0, 0});
         int totalUsed = counts[IDX_MORNING] + counts[IDX_AFTERNOON];
         int dailyLimit = this.getDailyLimit(context, dateKey);
@@ -179,7 +183,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                 && !this.isPreparationBeforeBoundary(allocatedTime, preparationBeforeTime)
                 ? ACTION_NEW_SPEC_MOULD_CHANGE : actionType;
         return this.registerMouldChangeAndLog(context, allocatedTime, sku, committedActionType,
-                this.formatDateKey(allocatedTime));
+                LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, allocatedTime));
     }
 
     /**
@@ -339,7 +343,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                 continue;
             }
             // 停机、禁换模或跨日顺延后，限额与已用次数均按最新落点日期读取。
-            String dateKey = this.formatDateKey(cursor);
+            String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, cursor);
             int[] counts = countMap.getOrDefault(dateKey, new int[]{0, 0});
             if (strictLimits && this.getTotalUsed(counts) >= this.getDailyLimit(context, dateKey)) {
                 this.recordQuotaDelay(context, machineCode, cursor,
@@ -352,16 +356,17 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                 continue;
             }
             // 所有准备动作均按实际开始日期消费早中班额度，生产日晚于准备日不能豁免班次上限。
-            if (LhScheduleTimeUtil.isMorningShift(context, cursor)) {
+            ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, cursor);
+            if (ShiftEnum.MORNING_SHIFT == quotaShift) {
                 if (counts[IDX_MORNING] < this.getMorningLimit(context, dateKey)) {
                     return cursor;
                 }
                 this.recordQuotaDelay(context, machineCode, cursor,
-                        LhScheduleTimeUtil.getAfternoonShiftStart(context, cursor), "CHANGEOVER_MORNING_QUOTA",
+                        LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, cursor), "CHANGEOVER_MORNING_QUOTA",
                         counts[IDX_MORNING], this.getMorningLimit(context, dateKey));
                 if (!strictLimits) {
                     // 关闭态保持原正式行为：早班满后从中班起点继续避让，不附加新日终限制。
-                    cursor = LhScheduleTimeUtil.getAfternoonShiftStart(context, cursor);
+                    cursor = LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, cursor);
                     continue;
                 }
                 Date afternoon = this.resolveAfternoonBalanceCandidate(context, machineCode, dateKey,
@@ -371,13 +376,13 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                     return Objects.nonNull(historicalDeadline) && !afternoon.before(historicalDeadline)
                             ? null : afternoon;
                 }
-            } else if (LhScheduleTimeUtil.isAfternoonShift(context, cursor)
+            } else if (ShiftEnum.AFTERNOON_SHIFT == quotaShift
                     && counts[IDX_AFTERNOON] < this.getAfternoonLimit(context, dateKey)) {
                 return cursor;
             }
             if (counts[IDX_AFTERNOON] >= this.getAfternoonLimit(context, dateKey)) {
-                Date afternoonStart = LhScheduleTimeUtil.isAfternoonShift(context, cursor)
-                        ? cursor : LhScheduleTimeUtil.getAfternoonShiftStart(context, cursor);
+                Date afternoonStart = ShiftEnum.AFTERNOON_SHIFT == quotaShift
+                        ? cursor : LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, cursor);
                 this.recordQuotaDelay(context, machineCode, afternoonStart,
                         this.getNextCalendarDayMorningStart(context, cursor), "CHANGEOVER_AFTERNOON_QUOTA",
                         counts[IDX_AFTERNOON], this.getAfternoonLimit(context, dateKey));
@@ -406,7 +411,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
             return;
         }
         if (Objects.isNull(allocatedTime) && Objects.nonNull(context.getWindowEndDate())) {
-            String endDateKey = this.formatDateKey(context.getWindowEndDate());
+            String endDateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, context.getWindowEndDate());
             int[] counts = context.getDailyMouldChangeCountMap().get(endDateKey);
             int dailyLimit = this.getDailyLimit(context, endDateKey);
             if (this.getTotalUsed(counts) >= dailyLimit) {
@@ -417,10 +422,10 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
             return;
         }
         Date first = this.resolveEndingStaggerPreviewStartTime(context, machineCode, readyTime, durationHours);
-        if (Objects.isNull(first) || !LhScheduleTimeUtil.isMorningShift(context, first)) {
+        if (Objects.isNull(first) || ShiftEnum.MORNING_SHIFT != LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, first)) {
             return;
         }
-        String dateKey = this.formatDateKey(first);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, first);
         int[] counts = context.getDailyMouldChangeCountMap().getOrDefault(dateKey, new int[]{0, 0});
         if (counts[IDX_MORNING] >= this.getMorningLimit(context, dateKey)
                 && this.getTotalUsed(counts) < this.getDailyLimit(context, dateKey)
@@ -480,13 +485,13 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         if (counts[IDX_AFTERNOON] >= afternoonLimit) {
             return null;
         }
-        Date afternoonProbeTime = LhScheduleTimeUtil.getAfternoonShiftStart(context, morningTime);
+        Date afternoonProbeTime = LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, morningTime);
         Date afternoonTime = resolveEndingStaggerPreviewStartTime(
                 context, machineCode, afternoonProbeTime, switchDurationHours);
         // 停机/禁止换模避让后必须仍落在当天中班，不允许为软目标跨天或倒排到早班。
         if (Objects.isNull(afternoonTime)
-                || !StringUtils.equals(dateKey, formatDateKey(afternoonTime))
-                || !LhScheduleTimeUtil.isAfternoonShift(context, afternoonTime)) {
+                || !StringUtils.equals(dateKey, LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, afternoonTime))
+                || ShiftEnum.AFTERNOON_SHIFT != LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, afternoonTime)) {
             return null;
         }
         // 总时长包含首检，日终等值交给完整时间轴验证首检正量；越过日终仍不承接。
@@ -527,7 +532,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                 dateKey, getTotalUsed(updatedCounts), this.getDailyLimit(context, dateKey),
                 updatedCounts[IDX_MORNING], this.getMorningLimit(context, dateKey),
                 updatedCounts[IDX_AFTERNOON], this.getAfternoonLimit(context, dateKey),
-                LhScheduleTimeUtil.isMorningShift(context, allocatedTime) ? "早班" : "中班");
+                (ShiftEnum.MORNING_SHIFT == LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, allocatedTime)) ? "早班" : "中班");
         return allocatedTime;
     }
 
@@ -562,16 +567,17 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         if (context == null || allocatedTime == null) {
             return;
         }
-        String dateKey = formatDateKey(allocatedTime);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, allocatedTime);
         int[] counts = context.getDailyMouldChangeCountMap().get(dateKey);
         if (counts == null) {
             return;
         }
-        if (LhScheduleTimeUtil.isMorningShift(context, allocatedTime) && counts[IDX_MORNING] > 0) {
+        ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, allocatedTime);
+        if (ShiftEnum.MORNING_SHIFT == quotaShift && counts[IDX_MORNING] > 0) {
             counts[IDX_MORNING]--;
             return;
         }
-        if (LhScheduleTimeUtil.isAfternoonShift(context, allocatedTime) && counts[IDX_AFTERNOON] > 0) {
+        if (ShiftEnum.AFTERNOON_SHIFT == quotaShift && counts[IDX_AFTERNOON] > 0) {
             counts[IDX_AFTERNOON]--;
         }
     }
@@ -591,14 +597,15 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         if (Objects.isNull(context) || Objects.isNull(shiftTime)) {
             return 0;
         }
-        int[] counts = context.getDailyMouldChangeCountMap().get(formatDateKey(shiftTime));
+        int[] counts = context.getDailyMouldChangeCountMap().get(LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, shiftTime));
         if (Objects.isNull(counts)) {
             return 0;
         }
-        if (LhScheduleTimeUtil.isMorningShift(context, shiftTime)) {
+        ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, shiftTime);
+        if (ShiftEnum.MORNING_SHIFT == quotaShift) {
             return Math.max(0, counts[IDX_MORNING]);
         }
-        if (LhScheduleTimeUtil.isAfternoonShift(context, shiftTime)) {
+        if (ShiftEnum.AFTERNOON_SHIFT == quotaShift) {
             return Math.max(0, counts[IDX_AFTERNOON]);
         }
         return 0;
@@ -648,14 +655,14 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         // 最早落点在中班时只评估当前中班落点；落早班时同时评估“等待到当日中班”是否更均衡。
         // 中班候选经过停机/禁换模避让后若落到其他自然日或非中班，说明当日中班不可用，
         // 不能为了软目标提前跨天，跨天只能由每日15次硬限制触发。
-        if (LhScheduleTimeUtil.isMorningShift(context, earliestTime)) {
-            Date afternoonProbeTime = LhScheduleTimeUtil.getAfternoonShiftStart(context, earliestTime);
+        if (ShiftEnum.MORNING_SHIFT == LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, earliestTime)) {
+            Date afternoonProbeTime = LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, earliestTime);
             Date afternoonTime = resolveEndingStaggerPreviewStartTime(
                     context, machineCode, afternoonProbeTime, switchDurationHours);
             if (afternoonTime != null
                     && !afternoonTime.equals(earliestTime)
-                    && LhScheduleTimeUtil.isAfternoonShift(context, afternoonTime)
-                    && StringUtils.equals(formatDateKey(afternoonTime), formatDateKey(earliestTime))) {
+                    && (ShiftEnum.AFTERNOON_SHIFT == LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, afternoonTime))
+                    && StringUtils.equals(LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, afternoonTime), LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, earliestTime))) {
                 candidateTimeList.add(afternoonTime);
             }
         }
@@ -664,17 +671,16 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         int selectedOverflowQty = Integer.MAX_VALUE;
         long selectedBalanceDeviation = Long.MAX_VALUE;
         for (Date candidateTime : candidateTimeList) {
-            String dateKey = formatDateKey(candidateTime);
+            String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, candidateTime);
             int[] currentCounts = countMap.getOrDefault(dateKey, new int[]{0, 0});
             int morningCount = currentCounts.length > IDX_MORNING ? currentCounts[IDX_MORNING] : 0;
             int afternoonCount = currentCounts.length > IDX_AFTERNOON ? currentCounts[IDX_AFTERNOON] : 0;
             if (morningCount + afternoonCount >= this.getDailyLimit(context, dateKey)) {
                 continue;
             }
-            int projectedMorningCount = morningCount
-                    + (LhScheduleTimeUtil.isMorningShift(context, candidateTime) ? 1 : 0);
-            int projectedAfternoonCount = afternoonCount
-                    + (LhScheduleTimeUtil.isAfternoonShift(context, candidateTime) ? 1 : 0);
+            ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, candidateTime);
+            int projectedMorningCount = morningCount + (ShiftEnum.MORNING_SHIFT == quotaShift ? 1 : 0);
+            int projectedAfternoonCount = afternoonCount + (ShiftEnum.AFTERNOON_SHIFT == quotaShift ? 1 : 0);
             if (projectedMorningCount == morningCount && projectedAfternoonCount == afternoonCount) {
                 continue;
             }
@@ -723,8 +729,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
                 adjustedTime = LhScheduleTimeUtil.resolveNextMorningAfterNoMouldChangeWindow(context, adjustedTime);
                 continue;
             }
-            if (LhScheduleTimeUtil.isMorningShift(context, adjustedTime)
-                    || LhScheduleTimeUtil.isAfternoonShift(context, adjustedTime)) {
+            if (LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, adjustedTime) != null) {
                 return adjustedTime;
             }
             adjustedTime = getNextCalendarDayMorningStart(context, adjustedTime);
@@ -786,7 +791,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
 
     @Override
     public int getRemainingCapacity(LhScheduleContext context, Date targetDate) {
-        String dateKey = formatDateKey(targetDate);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, targetDate);
         int[] counts = context.getDailyMouldChangeCountMap().getOrDefault(dateKey, new int[]{0, 0});
         int totalUsed = counts[IDX_MORNING] + counts[IDX_AFTERNOON];
         int dailyLimit = this.getDailyLimit(context, dateKey);
@@ -850,10 +855,10 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         }
         // 共用胎胚换模均衡：只有原本落早班且早班次数已超过阈值时，才挪到中班
         // 中班不强制挪动，单胎胚不进入此方法
-        int morningLimit = this.getMorningLimit(context, this.formatDateKey(candidateTime));
-        if (LhScheduleTimeUtil.isMorningShift(context, candidateTime)
+        int morningLimit = this.getMorningLimit(context, LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, candidateTime));
+        if ((ShiftEnum.MORNING_SHIFT == LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, candidateTime))
                 && counts[IDX_MORNING] >= morningLimit) {
-            return LhScheduleTimeUtil.getAfternoonShiftStart(context, candidateTime);
+            return LhScheduleTimeUtil.getAfternoonMouldChangeStart(context, candidateTime);
         }
         return candidateTime;
     }
@@ -881,13 +886,14 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
         if (context == null || allocatedTime == null) {
             return false;
         }
-        String dateKey = formatDateKey(allocatedTime);
+        String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, allocatedTime);
         int[] counts = countMap.computeIfAbsent(dateKey, key -> new int[]{0, 0});
-        if (LhScheduleTimeUtil.isMorningShift(context, allocatedTime)) {
+        ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, allocatedTime);
+        if (ShiftEnum.MORNING_SHIFT == quotaShift) {
             counts[IDX_MORNING]++;
             return true;
         }
-        if (LhScheduleTimeUtil.isAfternoonShift(context, allocatedTime)) {
+        if (ShiftEnum.AFTERNOON_SHIFT == quotaShift) {
             counts[IDX_AFTERNOON]++;
             return true;
         }
@@ -984,11 +990,7 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
      */
     private Date getNextCalendarDayMorningStart(LhScheduleContext context, Date currentTime) {
         Date nextDay = LhScheduleTimeUtil.addDays(LhScheduleTimeUtil.clearTime(currentTime), 1);
-        return LhScheduleTimeUtil.buildTime(nextDay, LhScheduleTimeUtil.getMorningStartHour(context), 0, 0);
-    }
-
-    private String formatDateKey(Date date) {
-        return LhScheduleTimeUtil.formatDate(date);
+        return LhScheduleTimeUtil.getMorningMouldChangeStart(context, nextDay);
     }
 
     /** @param context 上下文 @param dateKey 实际账本日期键 @return 该日每日上限 */

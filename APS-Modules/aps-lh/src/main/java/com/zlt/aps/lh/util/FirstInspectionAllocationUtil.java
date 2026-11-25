@@ -182,6 +182,27 @@ public final class FirstInspectionAllocationUtil {
             String machineCode,
             Map<Integer, Integer> availableCapacityMap,
             FirstInspectionTimingMode timingMode) {
+        MachineCleaningWindowDTO retained = SandBlastChangeoverSupport.resolveRetainedTypeBlockWindow(
+                context, sku, machineCode, scheduleType);
+        if (retained != null && changeoverEndTime != null) {
+            Date switchStart = LhScheduleTimeUtil.addHours(changeoverEndTime,
+                    -LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context));
+            if (!switchStart.before(retained.getCleanEndTime()) || !changeoverEndTime.after(retained.getCleanStartTime())) {
+                return FirstInspectionAllocationPlan.invalid(UnscheduledReasonEnum.NO_AVAILABLE_MOULD.getDescription(),
+                        null, changeoverEndTime);
+            }
+            // 喷砂和换活字块各自已含首检，取较晚完成时刻，并只分摊一次喷砂首检尾段。
+            long durationMillis = retained.getReadyTime().getTime() - retained.getCleanEndTime().getTime();
+            Date combinedEnd = resolveLaterTime(changeoverEndTime, retained.getReadyTime());
+            Date start = new Date(combinedEnd.getTime() - durationMillis);
+            // 倒推模式的切换完成时刻可能同时作为参考就绪值传入，仅独立硬门禁限制首检起点。
+            if (isForwardTimingMode(timingMode) || !Objects.equals(inspectionNotBeforeTime, changeoverEndTime)) {
+                start = resolveLaterTime(start, inspectionNotBeforeTime);
+            }
+            return buildPlan(context, sku, shifts, start, start, shiftCapacity, remainingQty, scheduleType,
+                    machineCode, availableCapacityMap, FirstInspectionTimingMode.START_AT_PRODUCTION_READY,
+                    durationMillis / MILLIS_PER_SECOND);
+        }
         MachineCleaningWindowDTO transfer = SandBlastChangeoverSupport.resolveInspectionSource(
                 context, sku, machineCode);
         long fixedSeconds = transfer == null ? 0L
@@ -462,8 +483,11 @@ public final class FirstInspectionAllocationUtil {
                     new Date(inspectionReferenceTime.getTime() + fixedDurationSeconds * MILLIS_PER_SECOND),
                     countingShift, new ArrayList<FirstInspectionShiftAllocation>(0));
         }
-        MachineCleaningWindowDTO transfer = SandBlastChangeoverSupport.resolveInspectionSource(
-                context, sku, machineCode);
+        MachineCleaningWindowDTO transfer = SandBlastChangeoverSupport.resolveRetainedTypeBlockWindow(
+                context, sku, machineCode, scheduleType);
+        if (transfer == null) {
+            transfer = SandBlastChangeoverSupport.resolveInspectionSource(context, sku, machineCode);
+        }
         int configuredQty = transfer != null && transfer.getSandBlastFirstInspectionQty() != null
                 ? transfer.getSandBlastFirstInspectionQty()
                 : FirstInspectionQtyUtil.resolveAdjustedFirstInspectionQty(context, sequence, machineCode, false);

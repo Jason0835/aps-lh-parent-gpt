@@ -588,6 +588,35 @@ public class EngineConstants {
      */
     public static String TQ_PRODUCE_ORDER_ALIGN_TM = "SYS1101055";
 
+    /**
+     * SYS1101056：胎圈停产需求重分配开关（2026-11-23 新增），1=启用对齐链，0/未配置=历史口径，默认0。
+     *
+     * <p>启用后胎圈班次级引擎的开停产处理对齐胎面(tm)口径：</p>
+     * <ul>
+     *   <li>一期：开产班次判定（整日/连续停产后首个开放班次）、
+     *       开产封顶（上限 = 当班需求 × SYS1101058 − 滚动库存，超出转未排证据）、
+     *       成型停产消费推演（成型停产班次不参与消耗推演，使班次级 cxStopShiftMap 生效）；</li>
+     *   <li>二期：停产窗口需求前移（按 SYS1101057 窗口扫描未来停产班次，
+     *       将其需求前移至最近可承接班次）。</li>
+     * </ul>
+     *
+     * <p>关闭（默认）保持历史口径（仅停产班次整体不排），行为与改造前逐字节一致。
+     * 对齐基准：胎面 SYS0802001 停产需求重分配。</p>
+     */
+    public static String TQ_STOP_REALIGN = "SYS1101056";
+
+    /** SYS1101057：胎圈停产检查窗口（天），未来 N 天扫描工作日历停产/恢复事件，默认3（对齐胎面 SYS0802006） */
+    public static String TQ_STOP_CHECK_WINDOW = "SYS1101057";
+
+    /** SYS1101057 默认值：3天 */
+    public static final int DEFAULT_TQ_STOP_CHECK_WINDOW = 3;
+
+    /** SYS1101058：胎圈开班阈值，开产封顶上限 = 当班需求 × 阈值 − 滚动库存，非正数回退默认1（对齐胎面 SYS0804005） */
+    public static String TQ_OPEN_SHIFT_THRESHOLD = "SYS1101058";
+
+    /** SYS1101058 默认值：1 */
+    public static final int DEFAULT_TQ_OPEN_SHIFT_THRESHOLD = 1;
+
     /** SYS1101017：库消比高阈值，默认2.0 */
     public static String TQ_STOCK_CONSUME_RATIO_HIGH = "SYS1101017";
 

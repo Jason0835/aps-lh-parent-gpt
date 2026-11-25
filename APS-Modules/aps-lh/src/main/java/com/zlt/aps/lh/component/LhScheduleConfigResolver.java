@@ -114,6 +114,9 @@ public class LhScheduleConfigResolver {
                 LhScheduleConstant.LARGE_INCH_FIRST_BATCH_DELAY_HOURS);
 
         // 换模与首检参数
+        this.putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.AFTERNOON_FIRST_INSPECTION_LIMIT,
+                LhScheduleConfig.UNLIMITED_AFTERNOON_FIRST_INSPECTION,
+                LhScheduleConfig.UNLIMITED_AFTERNOON_FIRST_INSPECTION);
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.DAILY_MOULD_CHANGE_LIMIT,
                 LhScheduleConstant.DEFAULT_DAILY_MOULD_CHANGE_LIMIT);
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.MORNING_MOULD_CHANGE_LIMIT,

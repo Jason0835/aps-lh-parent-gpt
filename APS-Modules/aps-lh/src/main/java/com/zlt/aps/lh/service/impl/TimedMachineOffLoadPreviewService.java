@@ -19,6 +19,7 @@ import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.engine.strategy.support.TimedMachineOffRequest;
 import com.zlt.aps.lh.engine.strategy.support.TimedMachineOffReleaseResolver;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
+import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.PriorityTraceLogHelper;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
@@ -78,7 +79,8 @@ public class TimedMachineOffLoadPreviewService {
     public TimedMachineOffLoadPreview preview(LhScheduleContext context) {
         List<TimedMachineOffRequest> requests = context.getTimedMachineOffRequests().stream()
                 .filter(request -> !timedMachineOffShiftService.hasFixedRelease(context, request)).collect(Collectors.toList());
-        if (requests.isEmpty()) {
+        // 全部请求已按历史节点固定时，正式交接直接使用这些节点，无需整批模拟负荷。
+        if (requests.stream().noneMatch(request -> request.getDesignatedHandoffShift() == null)) {
             return null;
         }
         long started = System.nanoTime();
@@ -210,11 +212,12 @@ public class TimedMachineOffLoadPreviewService {
             if (!eventKeys.add(physical + "|" + changeTime.getTime() + "|" + result.getMaterialCode() + "|" + result.getProductStatus())) {
                 continue;
             }
-            int slot = LhScheduleTimeUtil.isMorningShift(context, changeTime) ? 0 : 1;
-            if (!LhScheduleTimeUtil.isMorningShift(context, changeTime) && !LhScheduleTimeUtil.isAfternoonShift(context, changeTime)) {
+            ShiftEnum quotaShift = LhScheduleTimeUtil.resolveMouldChangeQuotaShift(context, changeTime);
+            if (quotaShift == null) {
                 continue;
             }
-            LocalDate date = changeTime.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+            int slot = quotaShift == ShiftEnum.MORNING_SHIFT ? 0 : 1;
+            LocalDate date = LocalDate.parse(LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, changeTime));
             boolean baseline = baselineResults.contains(result);
             TimedMachineOffActionPreviewCapture.PreparedAction prepared = null;
             if (!baseline) {

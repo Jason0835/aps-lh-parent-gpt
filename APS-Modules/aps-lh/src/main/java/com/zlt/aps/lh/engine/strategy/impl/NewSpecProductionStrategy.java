@@ -99,6 +99,7 @@ import com.zlt.aps.lh.engine.strategy.support.DailySchedulePhase;
 import com.zlt.aps.lh.engine.strategy.support.DayTypeBlockReverseSelectionDirective;
 import com.zlt.aps.lh.engine.strategy.support.DayDrivenScheduleState;
 import com.zlt.aps.lh.engine.strategy.support.DayScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.engine.strategy.support.DeferredScheduleTask;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionDecision;
@@ -6854,6 +6855,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     machine -> isSingleControlMachine(context, machine.getMachineCode()));
             // 首检资源或SYS0303004不允许当前落点时，记录同机台下一次允许尝试的最早切换时间。
             Map<String, Date> firstInspectionRetryReadyTimeMap = new HashMap<String, Date>(8);
+            Map<String, AfternoonFirstInspectionLimit.Deferral> afternoonDeferralMap =
+                    AfternoonFirstInspectionLimit.enabled(context) ? new HashMap<>() : Collections.emptyMap();
             // 仅标记紧接着发生的同机台首检顺延重试，避免把时间后移重算误记为一次新的选机。
             String pendingFirstInspectionRetryMachineCode = null;
             /*
@@ -7211,6 +7214,11 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                  */
                 NewSpecMachineAvailabilityPlan selectedAvailabilityPlan =
                         candidateAvailabilityPlanMap.get(machineCode);
+                AfternoonFirstInspectionLimit.Deferral afternoonDeferral = afternoonDeferralMap.get(machineCode);
+                boolean afternoonQuotaAdjusted = afternoonDeferral != null || (AfternoonFirstInspectionLimit.enabled(context)
+                        && selectedAvailabilityPlan != null
+                        && selectedAvailabilityPlan.getDelayEvidence().stream().anyMatch(evidence ->
+                        evidence.getReason() == LhShiftDelayReason.AFTERNOON_FIRST_INSPECTION_QUOTA));
                 // 计件首检占用所属的业务日可能与换模日不同，先按已冻结的时间轴拒绝满额新机。
                 LocalDate candidateWorkDate = selectedAvailabilityPlan == null ? dayContext.getScheduleDate()
                         : this.resolveShiftWorkDate(selectedAvailabilityPlan.getProductionOccupationShift());
@@ -7615,7 +7623,9 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     }
                 } else {
                     // B 迁移及普通新增继续调用原换模分配器，晚班禁换模、20:00 后顺延和换模上限保持不变。
-                    mouldChangeStartTime = allocateNewSpecMouldChangeStartTime(
+                    mouldChangeStartTime = afternoonQuotaAdjusted
+                            && !AfternoonFirstInspectionLimit.hasChangeoverCapacity(context, switchReadyTime)
+                            ? null : allocateNewSpecMouldChangeStartTime(
                             context, sku, machineCode, switchReadyTime, switchDurationHours,
                             mouldChangeBalance, dayContext.getCurrentPhase(), isTypeBlockRelation,
                             changeoverBusinessDayEndTime,
@@ -7666,7 +7676,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                                         dayContext.getDayShifts(), dayContext.getScheduleDate())
                                 : null;
                         // 按时间下机已承诺释放边界与班次硬上限，首台开产保护不得回退早班突破该承诺。
-                        if (Objects.isNull(context.getTimedMachineOffBoundary(machineCode))
+                        if (!afternoonQuotaAdjusted && Objects.isNull(context.getTimedMachineOffBoundary(machineCode))
                                 && isFirstMachineSameDayProductionProtection(
                                 context, dayContext, totalScheduledQty, switchDurationHours,
                                 switchReadyTime, mouldChangeStartTime, sameDayMorningSwitchTime)) {
@@ -8575,6 +8585,29 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     continue;
                 }
 
+                if (!takeoverWithoutMouldChange && AfternoonFirstInspectionLimit.enabled(context)) {
+                    Date quotaRetryTime = afternoonDeferral == null ? null
+                            : afternoonDeferral.nextRetry(context, mouldChangeStartTime, firstInspectionAttributionTime);
+                    if (quotaRetryTime == null) {
+                        AfternoonFirstInspectionLimit.Deferral deferral = AfternoonFirstInspectionLimit.defer(
+                                context, mouldChangeStartTime, firstInspectionAttributionTime);
+                        if (deferral != null) {
+                            afternoonDeferralMap.put(machineCode, deferral);
+                            quotaRetryTime = deferral.firstRetry();
+                        }
+                    }
+                    if (quotaRetryTime != null) {
+                        // 固定机台旧入口可能没有冻结候选，使用原同机首检重试链重新申请切换和模具。
+                        rollbackMouldChangeAllocation(context, sku, mouldChangeBalance, mouldChangeStartTime);
+                        rollbackMouldResourceAllocation(context, sku, mouldResourceAllocationResult,
+                                pairMouldResourceAllocationResult);
+                        firstInspectionRetryReadyTimeMap.put(machineCode, quotaRetryTime);
+                        pendingFirstInspectionRetryMachineCode = machineCode;
+                        candidateAvailabilityPlanMap.remove(machineCode);
+                        candidateCache.clearCapacityCache();
+                        continue;
+                    }
+                }
                 // 预演全部通过后才正式占用首检资源，失败候选不会提前消费首检班次配额。
                 if (!takeoverWithoutMouldChange || this.isPrecisionInspection(firstInspectionAllocationPlan)) {
                     inspectionTime = inspectionBalance.allocateInspection(
@@ -8836,6 +8869,13 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         context, sku, candidateMachine.getMachineCode());
                 String machineSelectionDescription =
                         MachineSelectionDescriptionFormatter.format(pendingCandidateTraceSnapshot);
+                List<LhShiftDelayEvidence> quotaEvidence = selectedAvailabilityPlan == null
+                        ? Collections.emptyList() : selectedAvailabilityPlan.getDelayEvidence();
+                if (afternoonDeferral != null && mouldChangeStartTime != null) {
+                    afternoonDeferral.recordDelay(context, sku, machineCode, mouldChangeStartTime);
+                    quotaEvidence = Collections.singletonList(afternoonDeferral.evidence(result, mouldChangeStartTime));
+                }
+                AfternoonFirstInspectionLimit.recordCommitted(context, result, pairResult, inspectionTime, quotaEvidence);
                 context.getScheduleResultList().add(result);
                 context.getScheduleResultSourceSkuMap().put(result, sku);
                 if (firstInspectionDeferredByClassTotalLimit) {
@@ -11621,15 +11661,38 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             Date productionOccupationNotBeforeTime,
             boolean earliestLegalPreparation) {
         try (StructureEndingContinuationPolicy.DeadlineScope deadlineScope =
-                     StructureEndingContinuationPolicy.openDeadline(context, sku);
-             LhShiftRemarkRuntime.Scope remarkScope = context.getShiftRemarkRuntime().openScope(sku, machine
-                     .getMachineCode())) {
-            NewSpecMachineAvailabilityPlan remarkResult = this.resolveMachineAvailabilityPlanWithLocalEvidence(context,
-                    sku, machine, dayContext, capacityCalculate, mouldChangeBalance, inspectionBalance,
-                    candidateProductionNotBeforeTime, productionNotBeforeTime, remainingQty, totalScheduledQty,
-                    addMachineProductionDate, isEnding, allowHistoryResidualLookback, sourceDayCrossDayPreparationAllowed,
-                    productionOccupationNotBeforeTime, earliestLegalPreparation);
-            return remarkResult == null ? null : remarkResult.withDelayEvidence(remarkScope.freeze());
+                     StructureEndingContinuationPolicy.openDeadline(context, sku)) {
+            Date changeoverNotBeforeTime = null;
+            AfternoonFirstInspectionLimit.Retry quotaRetry = AfternoonFirstInspectionLimit.enabled(context)
+                    && !(earliestLegalPreparation && context.isStructureSwitchSelectionProbe())
+                    ? new AfternoonFirstInspectionLimit.Retry() : null;
+            for (int attempt = 0; attempt < NEW_SPEC_CHANGEOVER_PROBE_LIMIT; attempt++) {
+                try (LhShiftRemarkRuntime.Scope remarkScope = context.getShiftRemarkRuntime()
+                        .openScope(sku, machine.getMachineCode())) {
+                    // 跨过本业务日日终时，沿用相邻夜班提案及其实际开产和资源校验。
+                    boolean includeAdjacentNight = sourceDayCrossDayPreparationAllowed || changeoverNotBeforeTime != null;
+                    NewSpecMachineAvailabilityPlan plan = this.resolveMachineAvailabilityPlanWithLocalEvidence(context,
+                            sku, machine, dayContext, capacityCalculate, mouldChangeBalance, inspectionBalance,
+                            candidateProductionNotBeforeTime, productionNotBeforeTime, remainingQty, totalScheduledQty,
+                            addMachineProductionDate, isEnding, allowHistoryResidualLookback, includeAdjacentNight,
+                            productionOccupationNotBeforeTime, earliestLegalPreparation, changeoverNotBeforeTime);
+                    if (plan == null || !plan.isAvailable() || quotaRetry == null
+                            || plan.getChangeoverStartTime() == null || plan.getChangeoverEndTime() == null
+                            || !plan.getChangeoverStartTime().before(plan.getChangeoverEndTime())) {
+                        return plan == null ? null : plan.withDelayEvidence(remarkScope.freeze());
+                    }
+                    Date start = plan.getChangeoverStartTime();
+                    Date inspection = AfternoonFirstInspectionLimit.inspectionTime(plan.getFirstInspectionPlan());
+                    if (!quotaRetry.accepts(context, start, inspection)) {
+                        changeoverNotBeforeTime = quotaRetry.getNextStart();
+                        continue;
+                    }
+                    quotaRetry.recordDelay(context, sku, machine.getMachineCode(), start);
+                    return plan.withDelayEvidence(remarkScope.freeze());
+                }
+            }
+            return this.unavailablePlan(machine, "中班首件限制顺延后无合法换模及首检时段",
+                    null, null, productionNotBeforeTime, candidateProductionNotBeforeTime);
         }
     }
 
@@ -11653,6 +11716,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
      * @param sourceDayCrossDayPreparationAllowed 原跨日准备标识
      * @param productionOccupationNotBeforeTime 原结构占用下限
      * @param earliestLegalPreparation 原选料探针标识
+     * @param changeoverNotBeforeTime 中班首件限制重新试算时的换模下限，可为空
      * @return 原执行结果及其局部只读附件
      */
     private NewSpecMachineAvailabilityPlan resolveMachineAvailabilityPlanWithLocalEvidence(
@@ -11672,7 +11736,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             boolean allowHistoryResidualLookback,
             boolean sourceDayCrossDayPreparationAllowed,
             Date productionOccupationNotBeforeTime,
-            boolean earliestLegalPreparation) {
+            boolean earliestLegalPreparation,
+            Date changeoverNotBeforeTime) {
         // 只有结构切换的只读比较探针回看原始准备窗口；普通选料及正式提案仍执行新增日期限制。
         boolean structureSwitchSelectionProbe = earliestLegalPreparation
                 && context.isStructureSwitchSelectionProbe()
@@ -11774,6 +11839,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     context, sku, switchReadyTime, planningShifts, totalScheduledQty,
                     addMachineProductionDate, isEnding, dayContext.getCurrentPhase());
         }
+        switchReadyTime = this.resolveLaterTime(switchReadyTime, changeoverNotBeforeTime);
         // 结构切换允许提前准备，供胚和S0/S1名额只约束后面的首检及生产，不将换模强制挪到早班。
         if (Objects.isNull(switchReadyTime)) {
             return this.unavailablePlan(machine, "无法确定机台切换就绪时间",
@@ -11814,6 +11880,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         Date selectionProductionNotBeforeTime = structureSwitchSelectionProbe
                 ? null : dayContext.getSelectionProductionNotBeforeTime();
         for (int attempt = 0; attempt < NEW_SPEC_CHANGEOVER_PROBE_LIMIT; attempt++) {
+            if (changeoverNotBeforeTime != null && !takeoverWithoutMouldChange) {
+                currentSwitchReadyTime = this.getMaintenanceScheduleService().delaySwitchStartByMaintenance(
+                        machine, currentSwitchReadyTime, switchDurationHours);
+            }
             if (takeoverWithoutMouldChange) {
                 changeoverStartTime = currentSwitchReadyTime;
             } else if (isChangeoverBalanceEnabled(context)) {
@@ -11833,6 +11903,11 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             }
             if (Objects.isNull(changeoverStartTime)) {
                 break;
+            }
+            if (changeoverNotBeforeTime != null && !takeoverWithoutMouldChange
+                    && !AfternoonFirstInspectionLimit.hasChangeoverCapacity(context, changeoverStartTime)) {
+                currentSwitchReadyTime = AfternoonFirstInspectionLimit.nextMorning(context, changeoverStartTime);
+                continue;
             }
             if (earliestPreviousAlternatePreparation
                     && !changeoverStartTime.before(context.getActivePreviousAlternateEvent().getPreparationDeadline())) {
@@ -11913,7 +11988,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
             }
             Date inspectionNotBeforeTime = this.resolveLaterTime(
                     productionNotBeforeTime, productionOccupationNotBeforeTime);
-            if (StructureSwitchSchedulingPolicy.requiresLargeTimeline(context, sku, changeoverStartTime)) {
+            boolean largeTimelineRequired = StructureSwitchSchedulingPolicy.requiresLargeTimeline(context, sku, changeoverStartTime);
+            if (largeTimelineRequired) {
                 FirstInspectionTimelinePlan largeTimeline = this.resolveLargeInchTimeline(context, sku, machine,
                         changeoverEndTime, changeoverStartTime, changeoverEndTime, runtimeShiftCapacity,
                         machineMouldQty, remainingQty, inspectionScheduleType, inspectionNotBeforeTime);
@@ -11934,6 +12010,20 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         changeoverStartTime, changeoverEndTime, inspectionNotBeforeTime,
                         runtimeShiftCapacity, machineMouldQty, remainingQty,
                         inspectionScheduleType);
+            }
+            // 普通切换保留已找到的准备窗口。前日满额时从目标日首班重算计件首检，再核对资源和产能。
+            if (!structureSwitchSelectionProbe && !largeTimelineRequired
+                    && this.shouldDeferContinuationInspection(context, sku, dayContext, inspectionPlan)) {
+                productionOccupationNotBeforeTime = this.resolveLaterTime(dayContext.getDayStartTime(),
+                        inspectionNotBeforeTime);
+                log.debug("续作增机跨日首检顺延, batchNo: {}, materialCode: {}, machineCode: {}, "
+                                + "previousInspectionStart: {}, occupationNotBefore: {}",
+                        context.getBatchNo(), sku.getMaterialCode(), machine.getMachineCode(),
+                        inspectionPlan.getInspectionStartTime(), productionOccupationNotBeforeTime);
+                inspectionPlan = this.resolveFirstInspectionAllocationPlan(
+                        context, sku, machine, context.getScheduleWindowShifts(), changeoverStartTime, changeoverEndTime,
+                        productionOccupationNotBeforeTime, runtimeShiftCapacity, machineMouldQty, remainingQty,
+                        inspectionScheduleType, FirstInspectionTimingMode.START_AT_OCCUPATION_BOUNDARY);
             }
             if (!inspectionPlan.isValid()) {
                 if (context.isIsolatedNextShiftPlan()) {
@@ -12439,6 +12529,29 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 dayContext.getDayShifts(), changeoverStartTime);
         // 计划复制已保留冻结首检时间轴，跨日准备只补充资源竞争班次。
         return completedPlan.withSourceDayCrossDayPreparation(resourceShift);
+    }
+
+    /**
+     * 判断续作增机的计件首检是否占用了已达物料台数上限的前一业务日。
+     *
+     * @param context 当前批次的月计划台数及已落实物理机台
+     * @param sku 正在预演的候选物料
+     * @param dayContext 本次参加竞争的目标业务日
+     * @param inspectionPlan 现有时间轴上的首检分摊
+     * @return 普通计件首检需要移至目标业务日时返回真
+     */
+    private boolean shouldDeferContinuationInspection(LhScheduleContext context, SkuScheduleDTO sku,
+            DayScheduleContext dayContext, FirstInspectionAllocationPlan inspectionPlan) {
+        if (!sku.isContinuousCompensationSku() || !inspectionPlan.isValid() || inspectionPlan.getInspectionQty() <= 0
+                || !inspectionPlan.getInspectionStartTime().before(dayContext.getDayStartTime())
+                || this.isPrecisionInspection(inspectionPlan)) {
+            return false;
+        }
+        // 按首检真实占用起点取业务日，跨班计量的条数归属可能与此不同。
+        LhShiftConfigVO occupationShift = NewSpecEmbryoAvailableTimeResolver.resolveProductionShift(
+                context.getScheduleWindowShifts(), inspectionPlan.getInspectionStartTime());
+        return EarlyProductionChecker.isEarlyContinuationMachineCapReached(context, sku,
+                this.resolveShiftWorkDate(occupationShift));
     }
 
     /**

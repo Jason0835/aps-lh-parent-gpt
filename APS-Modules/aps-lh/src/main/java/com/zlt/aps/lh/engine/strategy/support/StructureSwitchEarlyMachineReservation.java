@@ -8,6 +8,7 @@ import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService.DailyMouldSummary;
 import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 
 import java.time.LocalDate;
@@ -15,6 +16,7 @@ import java.time.ZoneId;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -59,6 +61,8 @@ public final class StructureSwitchEarlyMachineReservation {
         }
         LhShiftConfigVO lastSpecial = Integer.valueOf(1).equals(plan.getSource().getIsWaitNotify())
                 ? StructureSwitchSchedulingPolicy.nextShift(context, first.getShiftStartDateTime()) : first;
+        Map<LocalDate, List<LhShiftConfigVO>> shiftsByDate =
+                LhScheduleTimeUtil.groupByWorkDate(context.getScheduleWindowShifts());
         for (LhShiftConfigVO shift : shifts) {
             LocalDate date = shift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
             if (!date.isBefore(futureDate)) {
@@ -73,17 +77,6 @@ public final class StructureSwitchEarlyMachineReservation {
             int limit = EarlyProductionChecker.resolveEffectiveStructurePlanMachineCount(context, sku, date, futureDate);
             Set<String> occupied = StructureSwitchSchedulingPolicy.resolveOccupiedPhysicalMachines(context, structure, shift);
             Map<String, Set<String>> bySku = new LinkedHashMap<>();
-            for (LhScheduleResult row : context.getScheduleResultList()) {
-                if (structure.equals(row.getStructureName())
-                        && FirstInspectionQtyUtil.hasProductionOccupation(context, row, shift.getShiftIndex())) {
-                    String code = LhSingleControlMachineUtil.resolvePhysicalMachineCode(row.getLhMachineCode());
-                    if (occupied.contains(code) && !EmbryoEndingStructureMachineExemptionPolicy.isExempt(
-                            context, structure, row.getEmbryoCode(), structure, shift)) {
-                        bySku.computeIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(row.getMaterialCode(),
-                                row.getProductStatus()), ignored -> new LinkedHashSet<>()).add(code);
-                    }
-                }
-            }
             for (ActiveMachineBinding binding : context.getPreScheduledMachineBindingList()) {
                 if (!structure.equals(binding.getSku().getStructureName()) || !binding.isCurrent(context)
                         || binding.getMachineDemandStartDate() == null || date.isBefore(binding.getMachineDemandStartDate())
@@ -99,6 +92,17 @@ public final class StructureSwitchEarlyMachineReservation {
                 String code = LhSingleControlMachineUtil.resolvePhysicalMachineCode(binding.getMachineCode());
                 occupied.add(code);
                 bySku.computeIfAbsent(binding.getSkuKey(), ignored -> new LinkedHashSet<>()).add(code);
+            }
+            List<LhShiftConfigVO> dayShifts = shiftsByDate.getOrDefault(date, Collections.emptyList());
+            for (LhScheduleResult row : context.getScheduleResultList()) {
+                if (!structure.equals(row.getStructureName())) {
+                    continue;
+                }
+                String code = LhSingleControlMachineUtil.resolvePhysicalMachineCode(row.getLhMachineCode());
+                if (occupied.contains(code) && coversNormalMachineDemand(context, row, shift, dayShifts)) {
+                    bySku.computeIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(row.getMaterialCode(),
+                            row.getProductStatus()), ignored -> new LinkedHashSet<>()).add(code);
+                }
             }
             int normalGap = 0;
             for (DailyMouldSummary summary : context.getDailyMouldResultMap().values()) {
@@ -133,5 +137,34 @@ public final class StructureSwitchEarlyMachineReservation {
             }
         }
         return null;
+    }
+
+    /**
+     * 判断本班已占物理机上的结果是否落实了该物料的正常日目标台数。
+     *
+     * @param context 保存已提交结果及首检占用的上下文
+     * @param row 同结构、同物理机的排程结果
+     * @param shift 当前核对名额的班次
+     * @param dayShifts 当前业务日的窗口班次
+     * @return 本班或同日后续班次存在有效的非豁免生产占用时返回真
+     */
+    private static boolean coversNormalMachineDemand(LhScheduleContext context, LhScheduleResult row,
+            LhShiftConfigVO shift, List<LhShiftConfigVO> dayShifts) {
+        String structure = row.getStructureName();
+        if (FirstInspectionQtyUtil.hasProductionOccupation(context, row, shift.getShiftIndex())
+                && !EmbryoEndingStructureMachineExemptionPolicy.isExempt(
+                context, structure, row.getEmbryoCode(), structure, shift)) {
+            return true;
+        }
+        // 后料已落实到本班计数的机台，只抵扣其日目标，不增加本班实际占机。
+        for (LhShiftConfigVO laterShift : dayShifts) {
+            if (laterShift.getShiftIndex() > shift.getShiftIndex()
+                    && FirstInspectionQtyUtil.hasProductionOccupation(context, row, laterShift.getShiftIndex())
+                    && !EmbryoEndingStructureMachineExemptionPolicy.isExempt(
+                    context, structure, row.getEmbryoCode(), structure, laterShift)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

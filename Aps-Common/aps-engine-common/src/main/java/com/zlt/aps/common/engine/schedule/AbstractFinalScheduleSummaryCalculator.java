@@ -8,14 +8,14 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
- * TM/TC 最终排程汇总公共模板。
+ * TM/TC 最终排程汇总公共计算类。
  *
- * <p>固定已排正计划量按机台、产品、胎胚和六班聚合的顺序；领域实现只提供字段读取，
+ * <p>固定已排正计划量按机台、产品、胎胚和六班聚合的顺序，直接从 {@link ScheduleTaskDraftModel} 读取字段；
  * 是否纳入汇总由领域服务保留未排判定。</p>
  *
  * @param <T> 领域任务类型
  */
-public abstract class AbstractFinalScheduleSummaryCalculator<T> {
+public class AbstractFinalScheduleSummaryCalculator<T extends ScheduleTaskDraftModel> {
 
     /** 分组键分隔符，避免常规编码拼接冲突。 */
     private static final String GROUP_SEPARATOR = "\u0001";
@@ -51,50 +51,50 @@ public abstract class AbstractFinalScheduleSummaryCalculator<T> {
      * 读取机台编码。
      *
      * @param task 领域任务
-     * @return 机台编码，默认从公共任务草稿获取
+     * @return 机台编码
      */
     protected String getMachineCode(T task) {
-        return task instanceof ScheduleTaskDraftModel ? ((ScheduleTaskDraftModel) task).getMachineCode() : null;
+        return task.getMachineCode();
     }
 
     /**
      * 读取产品编码。
      *
      * @param task 领域任务
-     * @return 产品编码，默认从公共任务草稿获取工序产品编码
+     * @return 产品编码
      */
     protected String getProductCode(T task) {
-        return task instanceof ScheduleTaskDraftModel ? ((ScheduleTaskDraftModel) task).getProcessCode() : null;
+        return task.getProcessCode();
     }
 
     /**
      * 读取胎胚编码。
      *
      * @param task 领域任务
-     * @return 胎胚编码，默认从公共任务草稿获取
+     * @return 胎胚编码
      */
     protected String getEmbryoCode(T task) {
-        return task instanceof ScheduleTaskDraftModel ? ((ScheduleTaskDraftModel) task).getEmbryoCode() : null;
+        return task.getEmbryoCode();
     }
 
     /**
      * 读取班次顺序。
      *
      * @param task 领域任务
-     * @return 班次顺序，默认从公共任务草稿获取
+     * @return 班次顺序
      */
     protected Integer getShiftOrder(T task) {
-        return task instanceof ScheduleTaskDraftModel ? ((ScheduleTaskDraftModel) task).getShiftOrder() : null;
+        return task.getShiftOrder();
     }
 
     /**
      * 读取计划量。
      *
      * @param task 领域任务
-     * @return 计划量，默认从公共任务草稿获取
+     * @return 计划量
      */
     protected BigDecimal getPlanQty(T task) {
-        return task instanceof ScheduleTaskDraftModel ? ((ScheduleTaskDraftModel) task).getPlanQty() : null;
+        return task.getPlanQty();
     }
 
     /**

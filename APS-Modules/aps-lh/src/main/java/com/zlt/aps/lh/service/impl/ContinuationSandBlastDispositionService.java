@@ -17,6 +17,7 @@ import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.component.CapsuleReplacementRuleService;
 import com.zlt.aps.lh.engine.strategy.impl.DefaultMouldChangeBalanceStrategy;
+import com.zlt.aps.lh.engine.strategy.support.AfternoonFirstInspectionLimit;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceAllocationResult;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
 import com.zlt.aps.lh.engine.strategy.support.DeviceStopMachineSource;
@@ -167,6 +168,9 @@ public class ContinuationSandBlastDispositionService {
                     online.getMaterialCode(), online.getProductStatus(), originalMoulds,
                     Collections.singletonList(machine.getMachineCode()))) {
                 // 保留原机清洗，不将禁止置换伪装为无模具离机事件。
+                continue;
+            }
+            if (freeMoulds.size() < requiredQty && this.retainForTypeBlock(context, machine.getMachineCode(), source)) {
                 continue;
             }
             event.setIdleSandBlastRecoveryRequired(freeMoulds.size() < requiredQty);
@@ -367,7 +371,7 @@ public class ContinuationSandBlastDispositionService {
             throw new IllegalStateException(I18nUtil.getMessage("ui.data.column.lhScheduleResult.errorCode.systemError"));
         }
         if (replacement && !this.reserveReplacementQuota(context, sides.get(0),
-                candidates.get(sides.get(0)), sources.get(sides.get(0)))) {
+                candidates.get(sides.get(0)), sources.get(sides.get(0)), inspectionShift)) {
             // 未取得额度时不能发布离机事件，否则续作主链会误将其按无模具分支强制下机。
             return;
         }
@@ -378,6 +382,9 @@ public class ContinuationSandBlastDispositionService {
         oldMoulds.forEach(code -> originalReleaseTimes.put(code, context.getPreScheduledMouldReleaseTimeMap().get(code)));
         for (String side : sides) {
             MachineScheduleDTO machine = context.getMachineScheduleMap().get(side);
+            if (!replacement && !crossMachineTransfer && this.retainForTypeBlock(context, side, candidates.get(side))) {
+                continue;
+            }
             MachineCleaningWindowDTO event = BeanUtil.copyProperties(candidates.get(side), MachineCleaningWindowDTO.class);
             event.setLhCode(side);
             event.setContinuationMaterialCode(materialCode);
@@ -417,6 +424,23 @@ public class ContinuationSandBlastDispositionService {
                     event.getMouldCode(), event.getReplacementMouldCode(),
                     replacement ? REPLACEMENT_ANALYSIS : "SKU下机重新排产");
         }
+    }
+
+    /**
+     * 在无备用模具分支保留同侧原模，避免离机恢复先占用指定后物料所需的模具。
+     *
+     * @param context 当前批次联合尝试
+     * @param side 已核实仅喷砂的运行侧
+     * @param window 本次实际处置的清洗窗口
+     * @return 精确来源保留在机时返回 true
+     */
+    private boolean retainForTypeBlock(LhScheduleContext context, String side, MachineCleaningWindowDTO window) {
+        if (window.getSourcePlanId() == null || !window.getSourcePlanId().equals(
+                context.getCleaningPlanRuntimeState().getTypeBlockSandBlastSourceIds().get(side))) {
+            return false;
+        }
+        context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts().put(side, window);
+        return true;
     }
 
     /**
@@ -725,10 +749,12 @@ public class ContinuationSandBlastDispositionService {
      * @param machineCode 本次物理事件的代表运行侧
      * @param window 原喷砂清洗窗口
      * @param source 来源续作SKU
+     * @param inspectionShift 同次固定置换的首检资源班次
      * @return 已占用额度或本次成功占用时返回 true，额度不足时返回 false
      */
     private boolean reserveReplacementQuota(LhScheduleContext context, String machineCode,
-                                             MachineCleaningWindowDTO window, SkuScheduleDTO source) {
+                                             MachineCleaningWindowDTO window, SkuScheduleDTO source,
+                                             LhShiftConfigVO inspectionShift) {
         String eventKey = this.buildReplacementQuotaKey(machineCode, window,
                 source.getMaterialCode(), source.getProductStatus());
         Map<String, Date> reservations = context.getCleaningPlanRuntimeState().getReplacementQuotaReservationMap();
@@ -736,6 +762,17 @@ public class ContinuationSandBlastDispositionService {
             return true;
         }
         Date changeTime = window.getCleanStartTime();
+        if (AfternoonFirstInspectionLimit.enabled(context) && (LhScheduleTimeUtil.isNoMouldChangeTime(context, changeTime)
+                || AfternoonFirstInspectionLimit.defer(context, changeTime,
+                inspectionShift == null ? null : inspectionShift.getShiftStartDateTime()) != null)) {
+            if (log.isInfoEnabled()) {
+                log.info("固定喷砂置换受限，保留清洗, 工厂={}, 批次={}, 机台={}, 物料={}, 原换模开始={}, 原首检班次={}, 已用={}, 上限={}",
+                        context.getFactoryCode(), context.getBatchNo(), machineCode, source.getMaterialCode(),
+                        LhScheduleTimeUtil.formatDateTime(changeTime), inspectionShift == null ? null : inspectionShift.getShiftType(),
+                        AfternoonFirstInspectionLimit.used(context, changeTime), AfternoonFirstInspectionLimit.limit(context));
+            }
+            return false;
+        }
         boolean reserved = mouldChangeBalanceStrategy.tryReserveFixedMouldChange(context, changeTime);
         if (reserved) {
             reservations.put(eventKey, (Date) changeTime.clone());

@@ -974,44 +974,56 @@ public class LhMaintenanceScheduleService {
         if (context.isMaintenancePreDecisionCompleted()) {
             return false;
         }
-        String lookupMachineCode = machine.getMachineCode();
-        LhPrecisionPlan plan = resolveMaintenancePlan(context, lookupMachineCode);
-        Integer daysToDue = resolveDaysToDue(plan);
-        if (Objects.isNull(plan) || Objects.isNull(daysToDue) || Objects.isNull(context.getScheduleDate())) {
+        LhPrecisionPlan plan = this.resolveMaintenancePlan(context, machine.getMachineCode());
+        Date firstCandidate = this.resolveForcedPrecisionStartDate(context, machine, plan);
+        if (Objects.isNull(firstCandidate)) {
             return false;
         }
-        if (!isPlanDateEligible(context, plan)) {
-            return false;
-        }
-        if (!this.shouldCheckLongOnlineMaintenance(context, machine)) {
-            return false;
-        }
-        PrecisionMaintenanceJudgeDTO decision = this.resolveForceDownJudgeResult(context, machine, plan, null);
+        PrecisionMaintenanceJudgeDTO decision = this.resolveForceDownJudgeResult(
+                context, machine, plan, firstCandidate, null);
         return decision.getDurationHours() > 0 && this.attachMaintenanceWindow(context, machine, plan,
                 LhScheduleTimeUtil.clearTime(decision.getPrecisionStartTime()), true, false, TRIGGER_REASON_FORCE_DOWN);
     }
 
     /**
-     * 判断机台是否需要执行长期在机自然收尾预测。
-     * <p>调用方仅在该方法返回 true 时进行逐班次预测，避免对所有续作机台重复计算完整窗口产能。</p>
+     * 判断续作扣账前是否需要评估本窗口内的长期在机强制精度。
      *
      * @param context 排程上下文
-     * @param machine 运行态机台
-     * @return true-连续硫化在机满30天且已进入到期前检查窗口；false-无需检查
+     * @param machine 机台运行态
+     * @return 本轮覆盖强制候选日且物理机台已满足连续在机要求时返回 true
      */
     public boolean shouldCheckLongOnlineMaintenance(LhScheduleContext context, MachineScheduleDTO machine) {
-        if (!isBasicValid(context, machine) || !CollectionUtils.isEmpty(machine.getMaintenanceWindowList())) {
+        if (!this.isBasicValid(context, machine) || !CollectionUtils.isEmpty(machine.getMaintenanceWindowList())) {
             return false;
         }
-        LhPrecisionPlan plan = resolveMaintenancePlan(context, machine.getMachineCode());
-        Integer daysToDue = resolveDaysToDue(plan);
-        if (!isPlanUncompleted(plan) || Objects.isNull(daysToDue)
-                || !isPlanDateEligible(context, plan)) {
-            return false;
+        LhPrecisionPlan plan = this.resolveMaintenancePlan(context, machine.getMachineCode());
+        return Objects.nonNull(this.resolveForcedPrecisionStartDate(context, machine, plan));
+    }
+
+    /**
+     * 取本次排程窗口与含计划到期日的最后三个自然日相交的首日。
+     *
+     * @param context 排程上下文
+     * @param machine 机台运行态
+     * @param plan 物理机台的精度计划
+     * @return 长期在机且满足计划准入时的首个候选自然日，无交集或资格不足时返回 null
+     */
+    private Date resolveForcedPrecisionStartDate(LhScheduleContext context, MachineScheduleDTO machine,
+                                                 LhPrecisionPlan plan) {
+        if (!this.isPlanUncompleted(plan) || !this.isPlanDateEligible(context, plan)) {
+            return null;
         }
-        int forceCheckDays = LhScheduleConstant.MAINTENANCE_FORCE_CHECK_DAYS;
-        return this.onlineDurationResolver.isLongOnlineMachine(this.resolvePhysicalOnlineDays(context, machine))
-                && daysToDue >= 0 && daysToDue <= forceCheckDays;
+        int warningDays = this.getParamInt(context, LhScheduleParamConstant.MAINTENANCE_WARNING_DAYS,
+                LhScheduleConstant.MAINTENANCE_WARNING_DAYS);
+        if (plan.getDaysToDue() == null || plan.getDaysToDue() > warningDays
+                || !this.onlineDurationResolver.isLongOnlineMachine(this.resolvePhysicalOnlineDays(context, machine))) {
+            return null;
+        }
+        Date scheduleDate = LhScheduleTimeUtil.clearTime(context.getScheduleDate());
+        Date firstWarningDate = LhScheduleTimeUtil.addDays(LhScheduleTimeUtil.clearTime(plan.getPlanDate()),
+                1 - LhScheduleConstant.MAINTENANCE_FORCE_CHECK_DAYS);
+        Date firstCandidate = this.later(scheduleDate, firstWarningDate);
+        return firstCandidate.after(this.later(scheduleDate, context.getWindowEndDate())) ? null : firstCandidate;
     }
 
     /**
@@ -1921,8 +1933,7 @@ public class LhMaintenanceScheduleService {
 
     /**
      * 读取距离到期日剩余天数。
-     * <p>精准计划预警和长期在机提前检查统一直接使用数据源维护的 DAYS_TO_DUE 字段，
-     * 不再根据 DUE_DATE、PLAN_DATE 与排程T日重新计算，避免同一计划出现两套触发口径。</p>
+     * 数据源维护的 DAYS_TO_DUE 用于预警加载和普通精度分级。
      *
      * @param plan 精度保养计划
      * @return 距离到期日剩余天数；字段缺失返回 null
@@ -2727,12 +2738,9 @@ public class LhMaintenanceScheduleService {
                     null, "距到期天数=" + daysToDue + "，预警阈值=" + warningDays, "未进入预警范围，返回0");
             return judgeDTO;
         }
-        int forceCheckDays = LhScheduleConstant.MAINTENANCE_FORCE_CHECK_DAYS;
-        boolean withinForceWindow = daysToDue >= 0 && daysToDue <= forceCheckDays;
-        // 处理条件2：在机满30天且进入3天提前检查期时强制插入精度停产区间。
-        int onlineDays = this.resolvePhysicalOnlineDays(context, machine);
-        if (this.onlineDurationResolver.isLongOnlineMachine(onlineDays) && withinForceWindow) {
-            return this.resolveForceDownJudgeResult(context, machine, plan, batchAllocatedMachineMap);
+        Date firstForcedDate = this.resolveForcedPrecisionStartDate(context, machine, plan);
+        if (Objects.nonNull(firstForcedDate)) {
+            return this.resolveForceDownJudgeResult(context, machine, plan, firstForcedDate, batchAllocatedMachineMap);
         }
         // 常规路径必须依赖真实收尾时间；续作尚未收尾时无法证明满足8点前收尾，等待下一轮再判。
         if (Objects.isNull(endingTime)) {
@@ -2756,8 +2764,8 @@ public class LhMaintenanceScheduleService {
         }
         // 处理条件1：前SKU须在保养开始（默认08:00）前收尾；晚于08:00收尾的从下一自然日开始找候选。
         Date candidateDate = this.resolveJudgeCandidateDate(context, endingTime);
-        Date executeDate = this.searchAvailableJudgeDate(context, candidateDate, plan, machineCode,
-                batchAllocatedMachineMap);
+        Date executeDate = this.searchAvailableJudgeDate(context, candidateDate, plan.getPlanDate(),
+                plan, machineCode, batchAllocatedMachineMap);
         if (Objects.isNull(executeDate)) {
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
                     candidateDate, "计划日前无满足每日额度及日历约束的执行日", "本轮未安排，返回0");
@@ -2767,31 +2775,33 @@ public class LhMaintenanceScheduleService {
     }
 
     /**
-     * 连续硫化在机满30天且到期3天内时强制安排精度，不等待预测或真实自然收尾。
-     * 从T日起寻找计划日期内的合规日；安排只暂停原续作，不释放机台或模具。
+     * 在本轮覆盖的强制候选日内搜索可用名额，保养结束后沿原物料续作。
      *
      * @param context 排程上下文
      * @param machine 机台运行态
      * @param plan 有效精度计划
+     * @param firstCandidate 强制区间与本窗口相交的首日
      * @param batchAllocatedMachineMap 本次判定已占用的物理机台日额度
-     * @return 强制精度安排；无合规日期时返回零时长判定
+     * @return 强制精度安排，无合规日期时返回零时长判定
      */
     private PrecisionMaintenanceJudgeDTO resolveForceDownJudgeResult(
             LhScheduleContext context, MachineScheduleDTO machine, LhPrecisionPlan plan,
-            Map<String, Set<String>> batchAllocatedMachineMap) {
+            Date firstCandidate, Map<String, Set<String>> batchAllocatedMachineMap) {
         String machineCode = machine.getMachineCode();
-        Date executeDate = this.searchAvailableJudgeDate(context,
-                LhScheduleTimeUtil.clearTime(context.getScheduleDate()), plan, machineCode,
-                batchAllocatedMachineMap);
+        Date windowEnd = this.later(context.getScheduleDate(), context.getWindowEndDate());
+        Date lastCandidate = windowEnd.before(plan.getPlanDate()) ? windowEnd : plan.getPlanDate();
+        Date executeDate = this.searchAvailableJudgeDate(context, firstCandidate, lastCandidate, plan,
+                machineCode, batchAllocatedMachineMap);
         if (Objects.isNull(executeDate)) {
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
-                    null, "强制精度到计划日期前无合规执行日", "本轮未安排，返回0");
+                    null, "到期日及前两日与本轮相交的日期均不可用", "本轮未安排，返回0");
             return this.buildZeroJudgeDTO(machineCode);
         }
         this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
                 this.buildMaintenanceStartTime(context, executeDate),
                 "连续硫化在机已满天数=" + this.resolvePhysicalOnlineDays(context, machine)
-                        + "，到期3天内，不受自然收尾和08:00前收尾限制",
+                        + "，本轮强制候选首日=" + LhScheduleTimeUtil.formatDate(firstCandidate)
+                        + "，执行日处于含到期日的三个自然日内",
                 "强制精度计划，完成准备后原模原料续作");
         return this.buildSuccessJudgeDTO(context, machine, plan, executeDate, true, batchAllocatedMachineMap);
     }
@@ -2800,11 +2810,12 @@ public class LhMaintenanceScheduleService {
      * 从候选日开始逐日搜索第一个满足判定约束的精度执行日。
      *
      * <p>按紧急度分配后的后续机台在额度不足时向后搜索，不能抢占前序机台的精度时段。
-     * 周日、盘点日和节假日继续按既有日历规则跳过，搜索上限始终为原计划日，维修延期日志不改变该上限。
+     * 周日、盘点日和节假日继续按既有日历规则跳过，普通精度可搜索至原计划日，强制精度还须止于本轮窗口末日。
      * 与换模、清洗、停机的重叠由排程主流程判断。</p>
      *
      * @param context 排程上下文
      * @param candidateDate 搜索起始候选日
+     * @param lastCandidate 允许执行的最后一个自然日（含当天）
      * @param plan 精度计划
      * @param machineCode 运行态机台编码
      * @param batchAllocatedMachineMap 批内每日台数额度记账；单机调用传null
@@ -2812,15 +2823,16 @@ public class LhMaintenanceScheduleService {
      */
     private Date searchAvailableJudgeDate(LhScheduleContext context,
                                           Date candidateDate,
+                                          Date lastCandidate,
                                           LhPrecisionPlan plan,
                                           String machineCode,
                                           Map<String, Set<String>> batchAllocatedMachineMap) {
-        if (Objects.isNull(candidateDate) || Objects.isNull(plan) || Objects.isNull(plan.getPlanDate())) {
+        if (Objects.isNull(candidateDate) || Objects.isNull(plan) || Objects.isNull(lastCandidate)) {
             return null;
         }
         Date cursorDate = LhScheduleTimeUtil.clearTime(candidateDate);
-        Date planDateLimit = LhScheduleTimeUtil.clearTime(plan.getPlanDate());
-        while (!cursorDate.after(planDateLimit)) {
+        Date limit = LhScheduleTimeUtil.clearTime(lastCandidate);
+        while (!cursorDate.after(limit)) {
             String quotaReason = this.resolveJudgeQuotaUnavailableReason(
                     context, cursorDate, machineCode, batchAllocatedMachineMap);
             String unavailableReason = StringUtils.isNotEmpty(quotaReason) ? quotaReason

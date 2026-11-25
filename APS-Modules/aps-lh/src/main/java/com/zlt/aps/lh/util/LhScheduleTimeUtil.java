@@ -713,8 +713,8 @@ public final class LhScheduleTimeUtil {
         if (Objects.isNull(time)) {
             return false;
         }
-        int noChangeStart = getNoMouldChangeStartHour(context);
-        int morningHour = getMorningStartHour(context);
+        int noChangeStart = resolveMouldChangeCutoffHour(context);
+        int morningHour = resolveMouldChangeMorningHour(context);
         Calendar cal = Calendar.getInstance();
         cal.setTime(time);
         int hour = cal.get(Calendar.HOUR_OF_DAY);
@@ -739,10 +739,10 @@ public final class LhScheduleTimeUtil {
         calendar.setTime(baseTime);
         int hour = calendar.get(Calendar.HOUR_OF_DAY);
         Date morningBaseDate = clearTime(baseTime);
-        if (hour >= getNoMouldChangeStartHour(context)) {
+        if (hour >= resolveMouldChangeCutoffHour(context)) {
             morningBaseDate = addDays(morningBaseDate, 1);
         }
-        return buildTime(morningBaseDate, getMorningStartHour(context), 0, 0);
+        return buildTime(morningBaseDate, resolveMouldChangeMorningHour(context), 0, 0);
     }
 
     /**
@@ -767,12 +767,104 @@ public final class LhScheduleTimeUtil {
         int hour = calendar.get(Calendar.HOUR_OF_DAY);
         Date baseDate = clearTime(baseTime);
         // 凌晨段属于前一夜的禁止换模时段，最晚可开始点回退到前一天。
-        if (hour < getMorningStartHour(context)) {
+        if (hour < resolveMouldChangeMorningHour(context)) {
             baseDate = addDays(baseDate, -1);
         }
         // 禁止换模开始小时整点已进入禁止窗口，因此最晚合法开始点为前一分钟最后一秒。
-        int noChangeStart = getNoMouldChangeStartHour(context);
+        int noChangeStart = resolveMouldChangeCutoffHour(context);
         return buildTime(baseDate, noChangeStart - 1, 59, 59);
+    }
+
+    /**
+     * 解析换模统计日，启用新规则时从前一自然日 20:00 开始归入该统计日。
+     *
+     * @param context 排程上下文
+     * @param time 原换模开始或额度查询时刻
+     * @return 与额度账本一致的日期键
+     */
+    public static String resolveMouldChangeQuotaDateKey(LhScheduleContext context, Date time) {
+        return usesMouldChangeStatisticsWindow(context)
+                && DateUtil.hour(time, true) >= LhScheduleConstant.NO_MOULD_CHANGE_START_HOUR
+                ? formatDate(addDays(time, 1)) : formatDate(time);
+    }
+
+    /**
+     * 解析换模统计班次，生产班次仍由工作日历确定。
+     *
+     * @param context 排程上下文
+     * @param time 换模开始时刻
+     * @return 早班或中班统计班次，旧规则的非换模班次返回空
+     */
+    public static ShiftEnum resolveMouldChangeQuotaShift(LhScheduleContext context, Date time) {
+        if (usesMouldChangeStatisticsWindow(context)) {
+            int hour = DateUtil.hour(time, true);
+            return hour >= LhScheduleConstant.AFTERNOON_SHIFT_START_HOUR
+                    && hour < LhScheduleConstant.NO_MOULD_CHANGE_START_HOUR
+                    ? ShiftEnum.AFTERNOON_SHIFT : ShiftEnum.MORNING_SHIFT;
+        }
+        if (isMorningShift(context, time)) {
+            return ShiftEnum.MORNING_SHIFT;
+        }
+        return isAfternoonShift(context, time) ? ShiftEnum.AFTERNOON_SHIFT : null;
+    }
+
+    /**
+     * 获取换模统计中班起点，供换模均衡跨班继续搜索。
+     *
+     * @param context 排程上下文
+     * @param time 当日参考时刻
+     * @return 当日的换模中班起点
+     */
+    public static Date getAfternoonMouldChangeStart(LhScheduleContext context, Date time) {
+        return usesMouldChangeStatisticsWindow(context)
+                ? buildTime(time, LhScheduleConstant.AFTERNOON_SHIFT_START_HOUR, 0, 0)
+                : getAfternoonShiftStart(context, time);
+    }
+
+    /**
+     * 获取指定自然日最早允许新开换模的时刻。
+     *
+     * @param context 排程上下文
+     * @param time 要计算的自然日参考时间
+     * @return 当日早班可开始换模时间
+     */
+    public static Date getMorningMouldChangeStart(LhScheduleContext context, Date time) {
+        return buildTime(time, resolveMouldChangeMorningHour(context), 0, 0);
+    }
+
+    /**
+     * 只对已启用中班首件限制的工厂应用新的换模统计窗口。
+     *
+     * @param context 排程上下文
+     * @return 是否启用新统计窗口
+     */
+    private static boolean usesMouldChangeStatisticsWindow(LhScheduleContext context) {
+        return context != null && context.getScheduleConfig() != null
+                && context.getScheduleConfig().getAfternoonFirstInspectionLimit() >= 0;
+    }
+
+    /**
+     * 解析实际开始禁换模的小时，原配置可以更严格。
+     *
+     * @param context 排程上下文
+     * @return 当晚禁换模起始小时
+     */
+    private static int resolveMouldChangeCutoffHour(LhScheduleContext context) {
+        int configured = getNoMouldChangeStartHour(context);
+        return usesMouldChangeStatisticsWindow(context)
+                ? Math.min(configured, LhScheduleConstant.NO_MOULD_CHANGE_START_HOUR) : configured;
+    }
+
+    /**
+     * 解析早班最早允许开始换模的小时，原配置可以更严格。
+     *
+     * @param context 排程上下文
+     * @return 早班解除禁换模的小时
+     */
+    private static int resolveMouldChangeMorningHour(LhScheduleContext context) {
+        int configured = getMorningStartHour(context);
+        return usesMouldChangeStatisticsWindow(context)
+                ? Math.max(configured, LhScheduleConstant.MORNING_SHIFT_START_HOUR) : configured;
     }
 
     /**

@@ -273,11 +273,6 @@ public class LhScheduleContext {
      */
     private Map<String, ILhDailyMouldCalcService.DailyMouldSummary> dailyMouldResultMap = new HashMap<>();
     /**
-     * 本批既有续作机台的保留上限，按物料状态和业务日隔离。
-     * 未命中日期继续使用原始日模具目标；该快照不参与数量消费与候选回滚。
-     */
-    private Map<String, Map<LocalDate, Integer>> shortageRequiredMachineCountMap = Collections.emptyMap();
-    /**
      * SKU日硫化产能Map, key=materialCode
      */
     private Map<String, MdmSkuLhCapacity> skuLhCapacityMap = new HashMap<>();
@@ -538,6 +533,16 @@ public class LhScheduleContext {
      * 已写入结果的首检分摊，供保存前保护各班真实数量；L/R两侧分别关联单侧计划。
      */
     private Map<LhScheduleResult, FirstInspectionAllocationPlan> firstInspectionResultPlanMap = new IdentityHashMap<>(16);
+
+    /**
+     * 命中中班首件限制口径的已提交结果及物理换模代表结果。存活状态以本轮结果列表为准。
+     */
+    private Map<LhScheduleResult, LhScheduleResult> afternoonFirstInspectionEventMap = new IdentityHashMap<>(16);
+
+    /**
+     * 独立班次窗口继承的原八班中班首件次数，按换模实际日期索引。
+     */
+    private Map<String, Integer> afternoonFirstInspectionBaseline = Collections.emptyMap();
 
     /**
      * 已完成整机双侧提交的配对侧到主侧结果身份，仅用于最终换模配额复核，不参与资源分配。

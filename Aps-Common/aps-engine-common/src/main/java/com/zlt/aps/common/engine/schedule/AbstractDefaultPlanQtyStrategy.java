@@ -31,18 +31,18 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
      */
     public final R calculate(T task, C context) {
         this.validateTask(task, context);
-        BigDecimal currentDemand = this.nvl(this.getCurrentShiftDemand(task));
-        BigDecimal nextShiftDemand = this.nvl(this.getNextShiftDemand(task));
-        BigDecimal guardDemand = this.nvl(this.getGuardDemand(task));
-        BigDecimal stock = this.nvl(this.getRollingStockQty(task));
-        if (this.isFormingShutdownCloseOut(task)) {
+        BigDecimal currentDemand = this.nvl(task.getCurrentShiftDemandQty());
+        BigDecimal nextShiftDemand = this.nvl(task.getNextShiftDemandQty());
+        BigDecimal guardDemand = this.nvl(task.getGuardDemandQty());
+        BigDecimal stock = this.nvl(task.getRollingStockQty());
+        if (Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag())) {
             return this.calculateFormingShutdownCloseOut(task, stock);
         }
 
         BigDecimal twoShiftDemand = currentDemand.add(nextShiftDemand);
         BigDecimal twoShiftStockGap = twoShiftDemand.subtract(stock);
-        this.setTwoShiftDemandQty(task, twoShiftDemand);
-        this.setTwoShiftStockGapQty(task, twoShiftStockGap);
+        task.setTwoShiftDemandQty(twoShiftDemand);
+        task.setTwoShiftStockGapQty(twoShiftStockGap);
         boolean twoPhase = context instanceof TwoPhaseScheduleContext
                 && ((TwoPhaseScheduleContext) context).isTwoPhaseEnabled();
         // 两阶段仍按配置窗口判断库存覆盖，基础请求另由两阶段请求计算器按当前班和下一班计算。
@@ -53,12 +53,12 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
             task.setStockCoverageDemandQty(coverageDemand);
             BigDecimal coverageStockGap = coverageDemand.subtract(stock);
             task.setStockCoverageStockGapQty(coverageStockGap);
-            this.setTwoShiftStockCovered(task, twoShiftStockGap.compareTo(BigDecimal.ZERO) <= 0);
+            task.setTwoShiftStockCovered(twoShiftStockGap.compareTo(BigDecimal.ZERO) <= 0);
             if (coverageStockGap.compareTo(BigDecimal.ZERO) <= 0) {
                 task.setStockCoverageCovered(Boolean.TRUE);
                 R coveredResult = this.buildStockCoverageCoveredResult(task, currentDemand, coverageDemand, stock);
                 if (twoPhase) {
-                    this.setResultCalcFormulaDesc(coveredResult,
+                    coveredResult.setCalcFormulaDesc(
                             "配置库存覆盖窗口已覆盖，两阶段基础请求和备库目标分别按各自需求窗口计算");
                 }
                 return coveredResult;
@@ -68,7 +68,7 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
             task.setStockCoverageDemandQty(null);
             task.setStockCoverageCovered(null);
             task.setStockCoverageStockGapQty(null);
-            this.setTwoShiftStockCovered(task, null);
+            task.setTwoShiftStockCovered(null);
         }
 
         if (Boolean.TRUE.equals(task.getPostTailShiftBlocked())) {
@@ -78,10 +78,10 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
         BigDecimal grossDemand = currentDemand.add(guardDemand);
         BigDecimal stockDeductQty = stock.min(grossDemand);
         BigDecimal planQty = grossDemand.subtract(stock).max(BigDecimal.ZERO);
-        this.setStockDeductQty(task, stockDeductQty);
+        task.setStockDeductQty(stockDeductQty);
 
         R result = this.newResult();
-        this.setResultBaseDemandQty(result, planQty);
+        result.setBaseDemandQty(planQty);
         this.initializeZeroAdjustments(result);
 
         BigDecimal preLossPlanQty = planQty;
@@ -97,12 +97,12 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
                 // 整数米取整允许实际产量比额度多不足1米，台账剩余额度可能为负；可执行量必须非负
                 tailBaseQty = task.getTailQuotaAvailableQty().max(BigDecimal.ZERO);
             } else {
-                tailBaseQty = this.nvl(this.getTailBalanceQty(task))
+                tailBaseQty = this.nvl(task.getTailBalanceQty())
                         .multiply(this.nvl(this.getProductLength(task)));
             }
             BigDecimal cappedQty = planQty.min(tailBaseQty);
             preLossPlanQty = cappedQty;
-            this.setResultTailRoundAdjustQty(result, cappedQty.subtract(beforeTail));
+            result.setTailRoundAdjustQty(cappedQty.subtract(beforeTail));
 
             BigDecimal tailMinPlanQty = this.nvl(this.getTailMinPlanQty(task));
             planQty = cappedQty;
@@ -112,27 +112,27 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
                 planQty = tailMinPlanQty;
                 minStartAdjust = tailMinPlanQty.subtract(cappedQty);
             }
-            this.setResultMinStartAdjustQty(result, minStartAdjust);
+            result.setMinStartAdjustQty(minStartAdjust);
         } else {
             BigDecimal beforeMinStart = planQty;
             planQty = this.applyMinStartQty(task, planQty);
-            this.setResultMinStartAdjustQty(result, planQty.subtract(beforeMinStart));
+            result.setMinStartAdjustQty(planQty.subtract(beforeMinStart));
 
             BigDecimal beforeRound = planQty;
             planQty = this.roundToCurlLength(task, planQty);
-            this.setResultTailRoundAdjustQty(result, planQty.subtract(beforeRound));
+            result.setTailRoundAdjustQty(planQty.subtract(beforeRound));
         }
 
         // 损耗前计划量必须保留真实基础量，不能被最小起排或卷数取整后的估算量覆盖。
-        this.setResultPreLossPlanQty(result, preLossPlanQty);
-        this.setResultPlanQtyBeforeToolLimit(result, planQty);
-        this.setResultFinalPlanQty(result, planQty);
-        this.setPlanStockQty(task, this.calculateHandoverStock(stock, currentDemand, planQty));
-        this.setResultCalcFormulaDesc(result,
+        result.setPreLossPlanQty(preLossPlanQty);
+        result.setPlanQtyBeforeToolLimit(planQty);
+        result.setFinalPlanQty(planQty);
+        task.setPlanStockQty(this.calculateHandoverStock(stock, currentDemand, planQty));
+        result.setCalcFormulaDesc(
                 task.getDemandOnlyMinimumQty() != null
                         ? com.ruoyi.common.i18n.utils.I18nUtil.getMessage("ui.schedule.demandOnly.estimateFormula")
                         : tailTask ? "收尾余量" : "基础需求->库存抵扣->派机前最小起排与卷数取整估算");
-        this.setPlanQty(task, planQty);
+        task.setPlanQty(planQty);
         return result;
     }
 
@@ -151,56 +151,6 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
      * @return 空计划量结果
      */
     protected abstract R newResult();
-
-    /**
-     * 获取当班需求量。
-     *
-     * @param task 待排任务
-     * @return 当班需求量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getCurrentShiftDemand(T task) {
-        return task != null ? task.getCurrentShiftDemandQty() : null;
-    }
-
-    /**
-     * 获取下一班需求量。
-     *
-     * @param task 待排任务
-     * @return 下一班需求量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getNextShiftDemand(T task) {
-        return task != null ? task.getNextShiftDemandQty() : null;
-    }
-
-    /**
-     * 获取库存保证需求量。
-     *
-     * @param task 待排任务
-     * @return 库存保证需求量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getGuardDemand(T task) {
-        return task != null ? task.getGuardDemandQty() : null;
-    }
-
-    /**
-     * 获取班初滚动库存。
-     *
-     * @param task 待排任务
-     * @return 班初滚动库存，默认从待排任务草稿获取
-     */
-    protected BigDecimal getRollingStockQty(T task) {
-        return task != null ? task.getRollingStockQty() : null;
-    }
-
-    /**
-     * 判断是否为成型连续停产收尾任务。
-     *
-     * @param task 待排任务
-     * @return 是否为停产收尾任务，默认读取待排任务草稿成型连续停产收尾标记
-     */
-    protected boolean isFormingShutdownCloseOut(T task) {
-        return task != null && Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag());
-    }
 
     /**
      * 判断是否应用库存覆盖门槛。
@@ -222,16 +172,6 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     }
 
     /**
-     * 获取收尾余量。
-     *
-     * @param task 待排任务
-     * @return 收尾余量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getTailBalanceQty(T task) {
-        return task != null ? task.getTailBalanceQty() : null;
-    }
-
-    /**
      * 获取胎面或胎侧标准长度。
      *
      * @param task 待排任务
@@ -249,18 +189,8 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     protected boolean isTailTask(T task, BigDecimal baseDemandQty) {
         return task != null
                 && "1".equals(task.getTailFlag())
-                && this.nvl(this.getTailBalanceQty(task)).compareTo(BigDecimal.ZERO) > 0
+                && this.nvl(task.getTailBalanceQty()).compareTo(BigDecimal.ZERO) > 0
                 && this.nvl(this.getProductLength(task)).compareTo(BigDecimal.ZERO) > 0;
-    }
-
-    /**
-     * 获取最小起排量。
-     *
-     * @param task 待排任务
-     * @return 最小起排量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getMinStartQty(T task) {
-        return task != null ? task.getMinStartQty() : null;
     }
 
     /**
@@ -274,230 +204,6 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     }
 
     /**
-     * 获取任务卷曲长度。
-     *
-     * @param task 待排任务
-     * @return 任务卷曲长度，默认从待排任务草稿获取
-     */
-    protected BigDecimal getCurlRollLength(T task) {
-        return task != null ? task.getCurlRollLength() : null;
-    }
-
-    /**
-     * 获取默认卷曲长度。
-     *
-     * @param task 待排任务
-     * @return 默认卷曲长度，默认从待排任务草稿获取
-     */
-    protected BigDecimal getDefaultCurlRollLength(T task) {
-        return task != null ? task.getDefaultCurlRollLength() : null;
-    }
-
-    /**
-     * 写入历史两班需求合计。
-     *
-     * @param task 任务
-     * @param value 历史两班需求合计
-     */
-    protected void setTwoShiftDemandQty(T task, BigDecimal value) {
-        if (task != null) {
-            task.setTwoShiftDemandQty(value);
-        }
-    }
-
-    /**
-     * 写入历史两班库存缺口。
-     *
-     * @param task 任务
-     * @param value 历史两班库存缺口
-     */
-    protected void setTwoShiftStockGapQty(T task, BigDecimal value) {
-        if (task != null) {
-            task.setTwoShiftStockGapQty(value);
-        }
-    }
-
-    /**
-     * 写入历史两班库存覆盖标识。
-     *
-     * @param task 任务
-     * @param value 是否覆盖
-     */
-    protected void setTwoShiftStockCovered(T task, Boolean value) {
-        if (task != null) {
-            task.setTwoShiftStockCovered(value);
-        }
-    }
-
-    /**
-     * 写入库存抵扣量。
-     *
-     * @param task 任务
-     * @param value 库存抵扣量
-     */
-    protected void setStockDeductQty(T task, BigDecimal value) {
-        if (task != null) {
-            task.setStockDeductQty(value);
-        }
-    }
-
-    /**
-     * 写入交接库存。
-     *
-     * @param task 任务
-     * @param value 交接库存
-     */
-    protected void setPlanStockQty(T task, BigDecimal value) {
-        if (task != null) {
-            task.setPlanStockQty(value);
-        }
-    }
-
-    /**
-     * 写入最终计划量。
-     *
-     * @param task 任务
-     * @param value 最终计划量
-     */
-    protected void setPlanQty(T task, BigDecimal value) {
-        if (task != null) {
-            task.setPlanQty(value);
-        }
-    }
-
-    /**
-     * 设置结果基础需求量。
-     *
-     * @param result 计划量结果
-     * @param value 基础需求量
-     */
-    protected void setResultBaseDemandQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setBaseDemandQty(value);
-        }
-    }
-
-    /**
-     * 设置结果损耗补偿量。
-     *
-     * @param result 计划量结果
-     * @param value 损耗补偿量
-     */
-    protected void setResultLossAddQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setLossAddQty(value);
-        }
-    }
-
-    /**
-     * 设置结果最小起排调整量。
-     *
-     * @param result 计划量结果
-     * @param value 最小起排调整量
-     */
-    protected void setResultMinStartAdjustQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setMinStartAdjustQty(value);
-        }
-    }
-
-    /**
-     * 设置结果卷数取整调整量。
-     *
-     * @param result 计划量结果
-     * @param value 卷数取整调整量
-     */
-    protected void setResultTailRoundAdjustQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setTailRoundAdjustQty(value);
-        }
-    }
-
-    /**
-     * 设置结果工装限制调整量。
-     *
-     * @param result 计划量结果
-     * @param value 工装限制调整量
-     */
-    protected void setResultToolLimitAdjustQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setToolLimitAdjustQty(value);
-        }
-    }
-
-    /**
-     * 设置结果工装溢出量。
-     *
-     * @param result 计划量结果
-     * @param value 工装溢出量
-     */
-    protected void setResultToolOverflowQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setToolOverflowQty(value);
-        }
-    }
-
-    /**
-     * 设置结果产能调整量。
-     *
-     * @param result 计划量结果
-     * @param value 产能调整量
-     */
-    protected void setResultCapacityAdjustQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setCapacityAdjustQty(value);
-        }
-    }
-
-    /**
-     * 设置结果损耗前计划量。
-     *
-     * @param result 计划量结果
-     * @param value 损耗前计划量
-     */
-    protected void setResultPreLossPlanQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setPreLossPlanQty(value);
-        }
-    }
-
-    /**
-     * 设置结果工装限制前计划量。
-     *
-     * @param result 计划量结果
-     * @param value 工装限制前计划量
-     */
-    protected void setResultPlanQtyBeforeToolLimit(R result, BigDecimal value) {
-        if (result != null) {
-            result.setPlanQtyBeforeToolLimit(value);
-        }
-    }
-
-    /**
-     * 设置结果最终计划量。
-     *
-     * @param result 计划量结果
-     * @param value 最终计划量
-     */
-    protected void setResultFinalPlanQty(R result, BigDecimal value) {
-        if (result != null) {
-            result.setFinalPlanQty(value);
-        }
-    }
-
-    /**
-     * 设置结果计算说明。
-     *
-     * @param result 计划量结果
-     * @param value 计算说明
-     */
-    protected void setResultCalcFormulaDesc(R result, String value) {
-        if (result != null) {
-            result.setCalcFormulaDesc(value);
-        }
-    }
-
-    /**
      * 计算停产收尾任务计划量。
      *
      * @param task 任务
@@ -507,7 +213,7 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     private R calculateFormingShutdownCloseOut(T task, BigDecimal stock) {
         task.setStockCoverageCovered(null);
         task.setStockCoverageStockGapQty(null);
-        BigDecimal closeOutDemandQty = this.nvl(this.getFormingShutdownCloseOutDemandQty(task));
+        BigDecimal closeOutDemandQty = this.nvl(task.getFormingShutdownCloseOutDemandQty());
         BigDecimal stockDeductQty = stock.min(closeOutDemandQty);
         BigDecimal basePlanQty = closeOutDemandQty.subtract(stock).max(BigDecimal.ZERO);
         BigDecimal tailLimitQty = this.nvl(this.getFormingShutdownCloseOutTailLimitQty(task));
@@ -524,35 +230,25 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
             minStartAdjust = tailMinPlanQty.subtract(cappedQty);
         }
 
-        this.setTwoShiftDemandQty(task, closeOutDemandQty);
-        this.setTwoShiftStockGapQty(task, closeOutDemandQty.subtract(stock));
-        this.setTwoShiftStockCovered(task, planQty.compareTo(BigDecimal.ZERO) == 0);
-        this.setStockDeductQty(task, stockDeductQty);
-        this.setPlanStockQty(task, stock.add(planQty).subtract(closeOutDemandQty).max(BigDecimal.ZERO));
-        this.setPlanQty(task, planQty);
+        task.setTwoShiftDemandQty(closeOutDemandQty);
+        task.setTwoShiftStockGapQty(closeOutDemandQty.subtract(stock));
+        task.setTwoShiftStockCovered(planQty.compareTo(BigDecimal.ZERO) == 0);
+        task.setStockDeductQty(stockDeductQty);
+        task.setPlanStockQty(stock.add(planQty).subtract(closeOutDemandQty).max(BigDecimal.ZERO));
+        task.setPlanQty(planQty);
 
         R result = this.newResult();
         this.initializeZeroAdjustments(result);
-        this.setResultBaseDemandQty(result, basePlanQty);
-        this.setResultTailRoundAdjustQty(result, tailRoundAdjust);
-        this.setResultMinStartAdjustQty(result, minStartAdjust);
-        this.setResultPreLossPlanQty(result, preLossPlanQty);
-        this.setResultPlanQtyBeforeToolLimit(result, planQty);
-        this.setResultFinalPlanQty(result, planQty);
-        this.setResultCalcFormulaDesc(result, minStartAdjust.signum() > 0
+        result.setBaseDemandQty(basePlanQty);
+        result.setTailRoundAdjustQty(tailRoundAdjust);
+        result.setMinStartAdjustQty(minStartAdjust);
+        result.setPreLossPlanQty(preLossPlanQty);
+        result.setPlanQtyBeforeToolLimit(planQty);
+        result.setFinalPlanQty(planQty);
+        result.setCalcFormulaDesc(minStartAdjust.signum() > 0
                 ? "成型连续停产收尾需求->库存抵扣->收尾上限->收尾最小计划量补齐"
                 : "成型连续停产收尾需求->库存抵扣->收尾上限");
         return result;
-    }
-
-    /**
-     * 获取停产收尾需求量。
-     *
-     * @param task 任务
-     * @return 停产收尾需求量，默认从待排任务草稿获取
-     */
-    protected BigDecimal getFormingShutdownCloseOutDemandQty(T task) {
-        return task != null ? task.getFormingShutdownCloseOutDemandQty() : null;
     }
 
     /**
@@ -565,7 +261,7 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
         if (task == null) {
             return BigDecimal.ZERO;
         }
-        BigDecimal configuredTailLimitQty = this.nvl(this.getTailBalanceQty(task))
+        BigDecimal configuredTailLimitQty = this.nvl(task.getTailBalanceQty())
                 .multiply(this.nvl(this.getProductLength(task)));
         if (configuredTailLimitQty.compareTo(BigDecimal.ZERO) > 0) {
             return configuredTailLimitQty;
@@ -595,8 +291,8 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     private R buildStockCoverageCoveredResult(T task, BigDecimal currentDemand,
                                               BigDecimal coverageDemand, BigDecimal stock) {
         BigDecimal zero = BigDecimal.ZERO;
-        this.setStockDeductQty(task, stock.min(coverageDemand));
-        this.setPlanStockQty(task, stock.subtract(currentDemand).max(zero));
+        task.setStockDeductQty(stock.min(coverageDemand));
+        task.setPlanStockQty(stock.subtract(currentDemand).max(zero));
         task.setLossAddQty(zero);
         task.setToolLimitAdjustQty(zero);
         task.setToolOverflowQty(zero);
@@ -607,20 +303,20 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
         task.setPreLossPlanQty(zero);
         task.setPlanQtyBeforeToolLimit(zero);
         this.clearAdditionalAdjustments(task);
-        this.setPlanQty(task, zero);
+        task.setPlanQty(zero);
 
         R result = this.newResult();
-        this.setResultBaseDemandQty(result, zero);
+        result.setBaseDemandQty(zero);
         this.initializeZeroAdjustments(result);
-        this.setResultPreLossPlanQty(result, zero);
-        this.setResultPlanQtyBeforeToolLimit(result, zero);
-        this.setResultFinalPlanQty(result, zero);
+        result.setPreLossPlanQty(zero);
+        result.setPlanQtyBeforeToolLimit(zero);
+        result.setFinalPlanQty(zero);
         Integer coverageShiftCount = task.getStockCoverageWindow() == null
                 ? null : task.getStockCoverageWindow().getShiftCount();
         String coverageDescription = coverageShiftCount == null
                 ? "库存覆盖需求已由班初滚动库存覆盖，当班无需排产"
                 : coverageShiftCount + "班需求已由班初滚动库存覆盖，当班无需排产";
-        this.setResultCalcFormulaDesc(result, coverageDescription);
+        result.setCalcFormulaDesc(coverageDescription);
         return result;
     }
 
@@ -630,12 +326,15 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
      * @param result 计划量结果
      */
     private void initializeZeroAdjustments(R result) {
-        this.setResultLossAddQty(result, BigDecimal.ZERO);
-        this.setResultMinStartAdjustQty(result, BigDecimal.ZERO);
-        this.setResultTailRoundAdjustQty(result, BigDecimal.ZERO);
-        this.setResultToolLimitAdjustQty(result, BigDecimal.ZERO);
-        this.setResultToolOverflowQty(result, BigDecimal.ZERO);
-        this.setResultCapacityAdjustQty(result, BigDecimal.ZERO);
+        if (result == null) {
+            return;
+        }
+        result.setLossAddQty(BigDecimal.ZERO);
+        result.setMinStartAdjustQty(BigDecimal.ZERO);
+        result.setTailRoundAdjustQty(BigDecimal.ZERO);
+        result.setToolLimitAdjustQty(BigDecimal.ZERO);
+        result.setToolOverflowQty(BigDecimal.ZERO);
+        result.setCapacityAdjustQty(BigDecimal.ZERO);
     }
 
     /**
@@ -658,7 +357,7 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
      */
     private BigDecimal applyMinStartQty(T task, BigDecimal planQty) {
         BigDecimal minStartQty = task.getDemandOnlyMinimumQty() == null
-                ? this.nvl(this.getMinStartQty(task)) : task.getDemandOnlyMinimumQty();
+                ? this.nvl(task.getMinStartQty()) : task.getDemandOnlyMinimumQty();
         if (planQty.compareTo(BigDecimal.ZERO) > 0 && minStartQty.compareTo(BigDecimal.ZERO) > 0
                 && planQty.compareTo(minStartQty) < 0) {
             return minStartQty;
@@ -691,11 +390,11 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
      * @return 有效卷曲长度或零
      */
     private BigDecimal resolveCurlLength(T task) {
-        BigDecimal curlLength = this.getCurlRollLength(task);
+        BigDecimal curlLength = task.getCurlRollLength();
         if (curlLength != null && curlLength.compareTo(BigDecimal.ZERO) > 0) {
             return curlLength;
         }
-        return this.nvl(this.getDefaultCurlRollLength(task));
+        return this.nvl(task.getDefaultCurlRollLength());
     }
 
     /**

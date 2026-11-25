@@ -1315,7 +1315,11 @@ public class MouldResourceContext {
                 // 原续作已退出，但单副换模保留的一侧不能被其他关联计划借走；正式结果随后覆盖此绑定。
                 PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap()
                         .get(machine.getMachineCode());
-                if (Objects.nonNull(event) && !CollectionUtils.isEmpty(event.getRetainedMouldCodes())) {
+                if (event != null && context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts()
+                        .containsKey(machine.getMachineCode())) {
+                    // 前料下机后，指定换活字块仍在原侧使用完整装机组，其他机台不能据释放时间借走。
+                    resultMap.put(machine.getMachineCode(), new LinkedHashSet<>(event.getOriginalMouldCodes()));
+                } else if (Objects.nonNull(event) && !CollectionUtils.isEmpty(event.getRetainedMouldCodes())) {
                     resultMap.put(machine.getMachineCode(), new LinkedHashSet<String>(event.getRetainedMouldCodes()));
                 }
                 // 已下模具释放前仍由模具释放时间门禁阻断，不再据MES占回原整组。

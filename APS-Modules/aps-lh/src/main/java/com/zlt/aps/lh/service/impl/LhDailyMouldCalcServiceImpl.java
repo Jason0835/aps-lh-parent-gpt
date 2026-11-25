@@ -5,7 +5,6 @@ import org.springframework.beans.BeanUtils;
 import com.zlt.aps.enums.YesOrNoEnum;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
-import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.util.MonthPlanDayQtyUtil;
@@ -353,8 +352,6 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
             summaryMap.put(cacheKey, summary);
         }
         context.setDailyMouldResultMap(Collections.unmodifiableMap(summaryMap));
-        // 原机保留参考值独立冻结，普通开新机只读取月计划目标。
-        ShortageMachineDemandCalculator.initialize(context);
 
         // 4. 输出统一Map的完整日期边界和T日汇总，供后续过程日志按同一数据快照对账。
         LocalDate tDate = this.toLocalDate(scheduleDate);
@@ -370,7 +367,7 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
     }
 
     /**
-     * 每个物料状态输出一条明细，逐日并列月计划原始目标与排程采用的有效目标。
+     * 每个物料状态输出一条明细，逐日列出月计划原始目标。
      * 日期维度缺失时用短横线标识，以便与明确的零目标区分。
      *
      * @param context          排程上下文
@@ -390,25 +387,21 @@ public class LhDailyMouldCalcServiceImpl implements ILhDailyMouldCalcService {
         }
         for (DailyMouldSummary summary : summaryMap.values()) {
             StringBuilder baseSequence = new StringBuilder(calculationDates.size() * 8);
-            StringBuilder effectiveSequence = new StringBuilder(calculationDates.size() * 8);
             for (int i = 0; i < calculationDates.size(); i++) {
                 LocalDate date = calculationDates.get(i);
                 baseSequence.append(dayLabels[i]);
-                effectiveSequence.append(dayLabels[i]);
                 if (Objects.isNull(summary.getDayMould(date))) {
                     baseSequence.append('-');
-                    effectiveSequence.append('-');
                 } else {
                     baseSequence.append(summary.getDayMachineQty(date));
-                    effectiveSequence.append(ShortageMachineDemandCalculator.resolveRetentionMachineCount(context, summary, date));
                 }
             }
             log.info("目标机台数明细, 工厂: {}, 批次: {}, 物料: {}, 产品状态: {}, 结构: {}, "
-                            + "日期范围: {}~{}, 逐日原始月计划目标机台数: [{}], 逐日原机保留参考上限: [{}]",
+                            + "日期范围: {}~{}, 逐日原始月计划目标机台数: [{}]",
                     context.getFactoryCode(), context.getBatchNo(), summary.getMaterialCode(),
                     summary.getProductStatus(), summary.getStructureName(),
                     calculationDates.get(0), calculationDates.get(calculationDates.size() - 1),
-                    baseSequence, effectiveSequence);
+                    baseSequence);
         }
     }
 

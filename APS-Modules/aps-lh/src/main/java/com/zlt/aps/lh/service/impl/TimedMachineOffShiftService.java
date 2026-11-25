@@ -127,6 +127,23 @@ public class TimedMachineOffShiftService {
         if (Objects.isNull(startDate) || CollectionUtils.isEmpty(shifts)) {
             throw new IllegalArgumentException("按时间下机缺少需求日期或排程班次");
         }
+        if (request != null && request.getDesignatedHandoffShift() != null) {
+            // 已证明其他实机可清量，历史指定时刻决定前料交机，后料在承接时校验换模与首检资源。
+            LhShiftConfigVO shift = request.getDesignatedHandoffShift();
+            Date boundary = shift.getShiftStartDateTime();
+            OffMachineDecision decision = new OffMachineDecision();
+            decision.setPlanDate(startDate);
+            decision.setShift(shift.getShiftType());
+            decision.setRuleOffMachineTime(boundary);
+            decision.setOffMachineTime(boundary);
+            decision.setOccupancyEndTime(boundary);
+            decision.setReason("非指定原机可清量，指定机按历史班次交接");
+            List<String> codes = request.getProfile().getOriginals().stream().map(LhScheduleResult::getLhMachineCode)
+                    .collect(Collectors.toList());
+            decision.setTimedOffMouldChangeCount(this.captureTimedOffMouldChangeCount(context, preview, codes,
+                    startDate, this.readMouldChangeCounts(context, preview, codes, startDate)));
+            return decision;
+        }
         LocalDate lastDate = shifts.stream().map(shift -> this.toLocalDate(shift.getWorkDate()))
                 .max(LocalDate::compareTo).get();
         Date orderBoundary = Objects.isNull(request) ? null : this.resolvePreviousReleaseBoundary(context, request);
@@ -367,7 +384,8 @@ public class TimedMachineOffShiftService {
         for (TimedMachineOffRequest request : orderedRequests) {
             LhScheduleResult original = request.getProfile().getOriginals().get(0);
             OffMachineDecision current = context.getTimedMachineOffDecisionMap().get(original);
-            if (Objects.isNull(current) || this.hasFixedRelease(context, request)) {
+            if (Objects.isNull(current) || request.getDesignatedHandoffShift() != null
+                    || this.hasFixedRelease(context, request)) {
                 continue;
             }
             List<String> machineCodes = request.getProfile().getOriginals().stream()
@@ -402,7 +420,8 @@ public class TimedMachineOffShiftService {
         for (TimedMachineOffRequest request : requests) {
             LhScheduleResult first = request.getProfile().getOriginals().get(0);
             OffMachineDecision decision = context.getTimedMachineOffDecisionMap().get(first);
-            if (!request.isReductionProductionAllocated() || request.isReleasedOnCompletion() || decision == null
+            if (!request.isReductionProductionAllocated() || request.getDesignatedHandoffShift() != null
+                    || request.isReleasedOnCompletion() || decision == null
                     || decision.getOffMachineTime() == null || decision.getRuleOffMachineTime() == null
                     || !decision.getRuleOffMachineTime().equals(decision.getOccupancyEndTime())
                     || (decision.getProductionEndTime() != null
@@ -801,7 +820,7 @@ public class TimedMachineOffShiftService {
      * @param request 已选物理机台
      * @return 是否有不能搬动的既定时间边界
      */
-    boolean hasFixedRelease(LhScheduleContext context, TimedMachineOffRequest request) {
+    public boolean hasFixedRelease(LhScheduleContext context, TimedMachineOffRequest request) {
         List<LhScheduleResult> own = request.getProfile().getOriginals();
         for (LhScheduleResult result : own) {
             String code = result.getLhMachineCode();
@@ -812,6 +831,7 @@ public class TimedMachineOffShiftService {
                     || context.getContinuationTemporaryFaultTransferEventMap().containsKey(code)
                     || context.isContinuousStopHoldMachine(code)
                     || (context.getContinuationSurplusEndingAllocatedResults().contains(result)
+                    && request.getDesignatedHandoffShift() == null
                     && StructureEndingContinuationPolicy.state(context, request.getSourceSku()) == null)
                     || (Objects.nonNull(machine) && !CollectionUtils.isEmpty(machine.getMaintenanceWindowList())
                     && machine.getMaintenanceWindowList().stream().anyMatch(window -> window.isForceDown()))) {
@@ -837,7 +857,8 @@ public class TimedMachineOffShiftService {
     private boolean isAdjustablePreviousAlternate(LhScheduleContext context, TimedMachineOffRequest request, String code) {
         PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(code);
         return Objects.nonNull(event) && !event.isRemainderFinishDeferred() && !event.isSingleMouldReplacement()
-                && !event.isBeforeMaterialNotScheduled() && !request.getSourceSku().isStrictTargetQty()
+                && !event.isBeforeMaterialNotScheduled()
+                && (request.getDesignatedHandoffShift() != null || !request.getSourceSku().isStrictTargetQty())
                 && StringUtils.equals(event.getMaterialCode(), request.getSourceSku().getMaterialCode())
                 && !StringUtils.equals(event.getPlan().getBeforeMaterialCode(), event.getPlan().getAfterMaterialCode());
     }

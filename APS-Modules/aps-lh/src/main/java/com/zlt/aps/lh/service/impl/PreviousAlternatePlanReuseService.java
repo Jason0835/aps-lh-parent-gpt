@@ -282,6 +282,8 @@ public class PreviousAlternatePlanReuseService {
                 .flatMap(machine -> resources.resolveMachineBoundMouldCodes(machine).stream())
                 .collect(Collectors.toSet());
         Set<String> preparedMachines = new LinkedHashSet<>();
+        Map<String, Long> typeBlockSources = context.getCleaningPlanRuntimeState().getTypeBlockSandBlastSourceIds();
+        Set<String> confirmedTypeBlocks = new LinkedHashSet<>();
         try {
             context.setPreviousAlternateScheduling(true);
             for (LhMouldChangePlan plan : context.getEligiblePreviousAlternatePlans().stream()
@@ -322,6 +324,10 @@ public class PreviousAlternatePlanReuseService {
                     continue;
                 }
                 preparedMachines.add(plan.getLhMachineCode());
+                if (typeBlockSources.containsKey(plan.getLhMachineCode()) && event != null && event.getPlan() == plan
+                        && event.getOriginalMouldCodes().equals(new LinkedHashSet<>(allocation.getAllocatedMouldCodeList()))) {
+                    confirmedTypeBlocks.add(plan.getLhMachineCode());
+                }
                 List<String> reserved = allocation.getAllocatedMouldCodeList().stream()
                         .filter(freeMoulds::contains).filter(mould -> !initiallyOccupied.contains(mould))
                         .collect(Collectors.toList());
@@ -333,6 +339,8 @@ public class PreviousAlternatePlanReuseService {
                             plan.getAfterMaterialCode(), plan.getProductStatus(), resourceTime, reserved));
                 }
             }
+            // 复用已有历史需求及模具预检，缺少合法需求或已选其他组时直接沿用离机分支。
+            typeBlockSources.keySet().retainAll(confirmedTypeBlocks);
         } finally {
             context.setPreviousAlternateScheduling(previousScope);
             context.setActivePreviousAlternateEvent(previousEvent);

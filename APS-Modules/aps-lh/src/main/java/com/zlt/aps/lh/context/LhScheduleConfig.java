@@ -19,6 +19,16 @@ import java.util.*;
 @Slf4j
 public class LhScheduleConfig {
 
+    /**
+     * 中班首件限制缺省关闭，由工厂明确配置后启用。
+     */
+    public static final int UNLIMITED_AFTERNOON_FIRST_INSPECTION = -1;
+
+    /**
+     * 本批次已解析的中班首件限制。
+     */
+    private final int afternoonFirstInspectionLimit;
+
     /** 已解析的参数快照（值均为字符串，按需转换） */
     private final Map<String, String> resolvedParamMap;
 
@@ -45,6 +55,9 @@ public class LhScheduleConfig {
      */
     public LhScheduleConfig(Map<String, String> resolvedParamMap) {
         this.resolvedParamMap = new HashMap<>(resolvedParamMap);
+        this.afternoonFirstInspectionLimit = Math.max(UNLIMITED_AFTERNOON_FIRST_INSPECTION,
+                this.getParamIntValue(LhScheduleParamConstant.AFTERNOON_FIRST_INSPECTION_LIMIT,
+                        UNLIMITED_AFTERNOON_FIRST_INSPECTION));
         this.lightweightLogistics = LightweightLogisticsMatchService.parse(this.resolvedParamMap.getOrDefault(
                 LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG, LhScheduleConstant.LIGHTWEIGHT_LOGISTICS_CONFIG));
         this.firstShiftPlanQtyLimit = this.parseFirstShiftPlanQtyLimit();
@@ -113,6 +126,15 @@ public class LhScheduleConfig {
      */
     public int getFirstShiftPlanQtyLimit() {
         return this.firstShiftPlanQtyLimit;
+    }
+
+    /**
+     * 获取当前工厂本批次的中班首件限制。
+     *
+     * @return 非负次数上限，或表示不限的 -1
+     */
+    public int getAfternoonFirstInspectionLimit() {
+        return this.afternoonFirstInspectionLimit;
     }
 
     /**

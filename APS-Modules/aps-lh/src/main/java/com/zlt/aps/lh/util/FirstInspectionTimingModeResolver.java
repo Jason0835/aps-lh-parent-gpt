@@ -40,8 +40,11 @@ public final class FirstInspectionTimingModeResolver {
             "试制或量试首检属于开产，从生产就绪时间正向执行";
     private static final String REASON_PRODUCTION_GATE =
             "硬性生产门禁晚于切换完成时间，首检随生产就绪时间正向执行";
+    /**
+     * 占用下限可来自机台名额或生产日期，供首检时间轴说明共用。
+     */
     private static final String REASON_PRODUCTION_OCCUPATION_BOUNDARY =
-            "结构机台名额释放后，首检从允许占用时刻正向执行";
+            "首检从允许占用机台的时刻正向执行";
 
     private FirstInspectionTimingModeResolver() {
     }
