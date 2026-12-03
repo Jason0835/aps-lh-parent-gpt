@@ -55,6 +55,9 @@ public class LhScheduleConfig {
      */
     public LhScheduleConfig(Map<String, String> resolvedParamMap) {
         this.resolvedParamMap = new HashMap<>(resolvedParamMap);
+        String fixedPlanKey = LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED;
+        String fixedPlanValue = this.resolvedParamMap.get(fixedPlanKey);
+        this.resolvedParamMap.put(fixedPlanKey, "1".equals(fixedPlanValue) ? "1" : "0");
         this.afternoonFirstInspectionLimit = Math.max(UNLIMITED_AFTERNOON_FIRST_INSPECTION,
                 this.getParamIntValue(LhScheduleParamConstant.AFTERNOON_FIRST_INSPECTION_LIMIT,
                         UNLIMITED_AFTERNOON_FIRST_INSPECTION));
@@ -68,6 +71,15 @@ public class LhScheduleConfig {
         this.priorityContinuationMachinePrefixSet = configuredPrefixSet.isEmpty()
                 ? parseCommaSeparatedValueSet(LhScheduleConstant.PRIORITY_CONTINUATION_MACHINE_PREFIXES)
                 : configuredPrefixSet;
+    }
+
+    /**
+     * 判断本批是否禁止原定未来的历史新增交替提前至T日。
+     *
+     * @return 工厂参数值为 1 时返回 true
+     */
+    public boolean isTDayChangeoverPlanFixed() {
+        return "1".equals(resolvedParamMap.get(LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED));
     }
 
     /**
@@ -765,6 +777,17 @@ public class LhScheduleConfig {
                     LhScheduleConstant.CONTINUOUS_ENDING_SURPLUS_TOLERANCE_QTY);
             return LhScheduleConstant.CONTINUOUS_ENDING_SURPLUS_TOLERANCE_QTY;
         }
+    }
+
+    /**
+     * 获取本批次正规物料完全新增所需的最小硫化余量。
+     *
+     * @return 非负条数，零允许任意余量通过本规则
+     */
+    public int getFormalNewMinSurplusQty() {
+        int minimum = this.getParamIntValue(LhScheduleParamConstant.FORMAL_NEW_MIN_SURPLUS_QTY,
+                LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY);
+        return minimum >= 0 ? minimum : LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY;
     }
 
     /**

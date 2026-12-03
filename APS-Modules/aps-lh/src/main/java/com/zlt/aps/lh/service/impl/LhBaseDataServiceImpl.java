@@ -5,11 +5,13 @@ import com.zlt.aps.lh.component.LhMachineOnlineDurationResolver;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.zlt.aps.common.core.constant.ApsConstant;
 import com.zlt.aps.common.engine.domain.LhDayPlanAdjustVo;
 import com.zlt.aps.common.engine.domain.LhMonthStartDayResult;
 import com.zlt.aps.common.engine.domain.LhSurplusResultVo;
 import com.zlt.aps.common.engine.domain.dto.MonthPlanFirstDateDTO;
 import com.zlt.aps.common.engine.service.IMonthPlanEarlyProductionService;
+import com.zlt.aps.common.engine.utils.EmbryoSurplusContinuityFilter;
 import com.zlt.aps.cx.api.domain.entity.CxStructureTreadConfig;
 import com.zlt.aps.cx.entity.CxStock;
 import com.zlt.aps.cx.entity.config.CxEmbryoLhTime;
@@ -23,6 +25,7 @@ import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
 import com.zlt.aps.lh.component.LhMachineSupplyStructureRule;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.SkuDecrementChecker;
+import com.zlt.aps.lh.engine.strategy.support.SmallEndingSurplusSkipRule;
 import com.zlt.aps.lh.context.LhScheduleConfig;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.exception.ScheduleDomainExceptionHelper;
@@ -103,14 +106,16 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     private static final String STRUCTURE_ALLOCATION_NORMAL_PLAN_TYPE = "01";
 
     /**
-     * 非主销合并胎胚的收尾余量阈值：胎胚余量 <= 该值视为收尾
-     */
-    private static final int NON_MAIN_PRODUCT_ENDING_THRESHOLD = 2;
-
-    /**
-     * 主销合并胎胚的收尾余量阈值：胎胚余量 <= 该值视为收尾
+     * 主销正规合并胎胚的收尾余量阈值：胎胚余量 &lt;= 该值视为收尾。
      */
     private static final int MAIN_PRODUCT_ENDING_THRESHOLD = 0;
+
+    /**
+     * 非主销正规合并胎胚的收尾余量阈值：胎胚余量 &lt;= 该值后再判 SYS0304033。
+     * <p>有正规账户时试验/量试不进余量桶；纯试验/量试另走全量余量≤0；非主销达 keep 比例则不标收尾
+     * （见 {@link #loadEmbryoEndingFlagMap}）。</p>
+     */
+    private static final int NON_MAIN_PRODUCT_ENDING_THRESHOLD = 2;
 
     /**
      * 胎胚收尾标识：收尾
@@ -2765,15 +2770,16 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
      * 合并前先按「余量段」做<b>断点过滤</b>（与成型 S5.1.R {@code resolveContinuousEmbryoSurplusKeys} 同源）：
      * 计划段与当前排产周期断开的账户（典型是次月或更远未来才生产的物料）不计入胎胚余量，
      * 否则胎胚余量会被未来段长期顶在阈值之上、永远判不了收尾。</p>
-     * <p>结合胎胚实时库存计算胎胚余量，按主销产品参与情况判定收尾标识：
+     * <p>结合胎胚实时库存计算胎胚余量，按主销正规参与情况判定收尾标识：
      * <ul>
-     *   <li>合并余量中含主销产品：胎胚余量 &lt;= 0 标识收尾(1)</li>
-     *   <li>合并余量全为非主销：胎胚余量 &lt;= 2 标识收尾(1)</li>
+     *   <li>合并余量中含主销正规：仅以主销正规账户余量合计 − 胎胚库存，&lt;= 0 标识收尾(1)</li>
+     *   <li>无主销仅非主销正规：非主销正规余量 − 库存 ≤2 且未命中 SYS0304033 keep → 收尾</li>
+     *   <li>纯试验 / 量试（无正规账户）：全量余量 − 库存 ≤0 → 收尾；与正规混排时试验账户仍不进正规余量桶</li>
      *   <li>结构切换完成（成型在机双结构判定，与成型侧 {@code buildMachineOnlineEmbryoMap} 同源）：
-     *       前结构胎胚无论余量多少强制标识收尾(1)，优先级高于前两条余量判定</li>
+     *       前结构胎胚无论余量多少强制标识收尾(1)，优先级高于余量判定</li>
      *   <li>其余标识非收尾(0)</li>
      * </ul>
-     * 胎胚余量 = 合并后硫化余量 - 胎胚库存；key取月计划中所有胎胚代码全集，无库存记录默认0。
+     * 胎胚全量余量（含试验/量试/非主销）仍用于交班收尾同步；key取月计划中所有胎胚代码全集，无库存记录默认0。
      * 同时把「结构切换完成」的那些机台的<b>后结构</b>（= 机台当前在产结构）集合写入
      * {@link LhScheduleContext#getSwitchedNextStructureNameSet()}，供硫化算法后续使用。</p>
      *
@@ -2809,20 +2815,29 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
         // 1.6 前结构已结束判定（交班在机标识 + 月度结构配置时间线，含跨月回溯）：
         //     机台交班在产结构在配置时间线上已有后继 → 其前结构不再成型，前结构胎胚强制收尾。
         //     与在机双结构判定互补：双结构依赖切换当天的在机快照（跨天即消失），本判定跨天、跨月仍可判。
+        //     本批 LH_TIME 后结构（structureEarliestLhTimeMap）不得判为已结束（跨月同名再入）。
         PrevStructureEndedResult prevStructureEndedResult = this.detectPrevStructureEndedStructures(context);
 
-        // 2. 以胎胚维度合并硫化余量，并记录该胎胚下是否含主销产品
-        //    合并前先按「余量段」做断点过滤（与成型 S5.1.R 同源）：
+        // 2. 以胎胚维度合并硫化余量；余量收尾：主销正规≤0；非主销正规≤2 后再判 SYS0304033；
+        //    纯试验/量试（无正规）全量余量≤0；与正规混排时试验账户仍不进正规余量桶。
+        //    合并前先按「余量段」做断点过滤（EmbryoSurplusContinuityFilter，与成型 S5.1.R 同源）：
         //    计划段与当前排产周期断开的账户（典型是次月或更远未来才开始生产的物料）不计入胎胚余量，
         //    否则这类账户会把胎胚余量长期顶在阈值之上，胎胚永远判不了收尾。
         Map<String, Integer> embryoSurplusMap = new LinkedHashMap<>();
-        Map<String, Boolean> embryoHasMainMap = new LinkedHashMap<>();
+        Map<String, Integer> embryoMainFormalSurplusMap = new LinkedHashMap<>();
+        Map<String, Integer> embryoNonMainFormalSurplusMap = new LinkedHashMap<>();
+        Map<String, Integer> embryoNonMainFormalMonthTotalMap = new LinkedHashMap<>();
+        Map<String, Boolean> embryoHasMainFormalMap = new LinkedHashMap<>();
+        Map<String, Boolean> embryoHasNonMainFormalMap = new LinkedHashMap<>();
         long[] productionCycleRange = this.resolveProductionCycleRange(context);
         int skuMaxDiscontinueDays = this.resolveSkuMaxDiscontinueDays(context);
-        // 账户键（物料|*|状态）→ 硫化余量、余量段、所属胎胚
+        // 账户键（物料|*|状态）→ 硫化余量、原始TOTAL、余量段、所属胎胚、账户类型
         Map<String, Integer> accountSurplusMap = new LinkedHashMap<>();
+        Map<String, Integer> accountOriginalTotalMap = new LinkedHashMap<>();
         Map<String, long[]> accountSegmentMap = new LinkedHashMap<>();
         Map<String, String> accountEmbryoMap = new LinkedHashMap<>();
+        Map<String, Boolean> accountMainFormalMap = new LinkedHashMap<>();
+        Map<String, Boolean> accountNonMainFormalMap = new LinkedHashMap<>();
         for (FactoryMonthPlanProductionFinalResult plan : monthPlanList) {
             String embryoCode = plan.getEmbryoCode();
             if (StringUtils.isEmpty(embryoCode) || StringUtils.isEmpty(plan.getMaterialCode())) {
@@ -2840,6 +2855,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
             }
             String accountKey = plan.getMaterialStatusKey();
             accountSurplusMap.put(accountKey, surplusQty);
+            accountOriginalTotalMap.put(accountKey, plan.getTotalQty() == null ? 0 : Math.max(0, plan.getTotalQty()));
             accountEmbryoMap.put(accountKey, embryoCode);
             if (Objects.nonNull(surplusInfo) && Objects.nonNull(surplusInfo.getSegmentStart())
                     && Objects.nonNull(surplusInfo.getSegmentEnd())) {
@@ -2847,11 +2863,27 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                         surplusInfo.getSegmentStart().toEpochDay(),
                         surplusInfo.getSegmentEnd().toEpochDay()});
             }
-            // 任一主销参与合并即标记为含主销，否则保持默认false
-            if (mainProductCodes.contains(plan.getMaterialCode())) {
-                embryoHasMainMap.put(embryoCode, Boolean.TRUE);
+            // 空状态按正规；试验(X)/量试(T)不进主销/非主销正规桶（纯试验另走全量余量≤0）；
+            // TOTAL<=0 的空正规行不计入主销/非主销正规账户（仍进 embryoSurplusMap 供交班同步），
+            // 避免同料量试行被幽灵 S 拖进非主销小余量收尾
+            String productStatus = StringUtils.defaultIfBlank(StringUtils.trimToEmpty(plan.getProductStatus()),
+                    TrialStatusEnum.FORMAL.getCode());
+            boolean trial = TrialStatusEnum.isTrialStatus(productStatus);
+            int planTotalQty = plan.getTotalQty() == null ? 0 : Math.max(0, plan.getTotalQty());
+            boolean countableFormal = !trial && planTotalQty > 0;
+            boolean mainFormal = countableFormal && mainProductCodes.contains(plan.getMaterialCode());
+            boolean nonMainFormal = countableFormal && !mainProductCodes.contains(plan.getMaterialCode());
+            accountMainFormalMap.put(accountKey, mainFormal);
+            accountNonMainFormalMap.put(accountKey, nonMainFormal);
+            if (mainFormal) {
+                embryoHasMainFormalMap.put(embryoCode, Boolean.TRUE);
             } else {
-                embryoHasMainMap.putIfAbsent(embryoCode, Boolean.FALSE);
+                embryoHasMainFormalMap.putIfAbsent(embryoCode, Boolean.FALSE);
+            }
+            if (nonMainFormal) {
+                embryoHasNonMainFormalMap.put(embryoCode, Boolean.TRUE);
+            } else {
+                embryoHasNonMainFormalMap.putIfAbsent(embryoCode, Boolean.FALSE);
             }
         }
 
@@ -2870,7 +2902,28 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                     .filter(Objects::nonNull)
                     .mapToInt(Integer::intValue)
                     .sum();
+            int mainFormalSurplusQty = includedKeys.stream()
+                    .filter(accountKey -> Boolean.TRUE.equals(accountMainFormalMap.get(accountKey)))
+                    .map(accountSurplusMap::get)
+                    .filter(Objects::nonNull)
+                    .mapToInt(Integer::intValue)
+                    .sum();
+            int nonMainFormalSurplusQty = includedKeys.stream()
+                    .filter(accountKey -> Boolean.TRUE.equals(accountNonMainFormalMap.get(accountKey)))
+                    .map(accountSurplusMap::get)
+                    .filter(Objects::nonNull)
+                    .mapToInt(Integer::intValue)
+                    .sum();
+            int nonMainFormalMonthTotal = includedKeys.stream()
+                    .filter(accountKey -> Boolean.TRUE.equals(accountNonMainFormalMap.get(accountKey)))
+                    .map(accountOriginalTotalMap::get)
+                    .filter(Objects::nonNull)
+                    .mapToInt(Integer::intValue)
+                    .sum();
             embryoSurplusMap.put(embryoCode, mergedSurplusQty);
+            embryoMainFormalSurplusMap.put(embryoCode, mainFormalSurplusQty);
+            embryoNonMainFormalSurplusMap.put(embryoCode, nonMainFormalSurplusQty);
+            embryoNonMainFormalMonthTotalMap.put(embryoCode, nonMainFormalMonthTotal);
             if (includedKeys.size() < accountKeys.size()) {
                 List<String> skippedKeys = accountKeys.stream()
                         .filter(accountKey -> !includedKeys.contains(accountKey))
@@ -2898,16 +2951,39 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                 handoverStoppedEndingEmbryoSet.size(), handoverStoppedEndingEmbryoSet,
                 context.getCxHandoverEndingEmbryoSet().size(), context.getCxHandoverInProdEmbryoSet().size());
 
-        // 3. 判定收尾标识：交班收尾同步 > 结构切换完成 > 前结构已结束 > 主销参与情况下的余量判定
+        // 3. 判定收尾标识：交班收尾同步 > 结构切换完成 > 前结构已结束 > 余量阈值
+        //    有主销正规：余量−库存 ≤0；无主销仅非主销正规：≤2 且未命中 SYS0304033 keep → 收尾；
+        //    纯试验/量试（无正规账户）：全量余量−库存 ≤0 → 收尾
+        int keepRatioPercent = Objects.nonNull(context.getScheduleConfig())
+                ? context.getScheduleConfig().getSmallEndingSurplusKeepRatioPercent()
+                : LhScheduleConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT;
         Map<String, Integer> embryoStockMap = context.getEmbryoRealtimeStockMap();
         for (Map.Entry<String, Integer> entry : embryoSurplusMap.entrySet()) {
             String embryoCode = entry.getKey();
-            int mergedSurplusQty = entry.getValue();
             int embryoStock = embryoStockMap.getOrDefault(embryoCode, 0);
-            int embryoRemainQty = mergedSurplusQty - embryoStock;
-            boolean hasMain = embryoHasMainMap.getOrDefault(embryoCode, Boolean.FALSE);
-            int threshold = hasMain ? MAIN_PRODUCT_ENDING_THRESHOLD : NON_MAIN_PRODUCT_ENDING_THRESHOLD;
-            int endingFlag = resolveEmbryoEndingFlag(embryoRemainQty, threshold,
+            boolean hasMainFormal = embryoHasMainFormalMap.getOrDefault(embryoCode, Boolean.FALSE);
+            boolean hasNonMainFormal = embryoHasNonMainFormalMap.getOrDefault(embryoCode, Boolean.FALSE);
+            int mainFormalSurplusQty = embryoMainFormalSurplusMap.getOrDefault(embryoCode, 0);
+            int nonMainFormalSurplusQty = embryoNonMainFormalSurplusMap.getOrDefault(embryoCode, 0);
+            int nonMainFormalMonthTotal = embryoNonMainFormalMonthTotalMap.getOrDefault(embryoCode, 0);
+            int totalEmbryoSurplusQty = entry.getValue() == null ? 0 : entry.getValue();
+            boolean surplusEnding = resolveSurplusEndingByFormalAccounts(
+                    hasMainFormal, hasNonMainFormal, mainFormalSurplusQty, nonMainFormalSurplusQty,
+                    nonMainFormalMonthTotal, embryoStock, keepRatioPercent, totalEmbryoSurplusQty);
+            if (!hasMainFormal && hasNonMainFormal) {
+                int nonMainRemainQty = nonMainFormalSurplusQty - embryoStock;
+                if (nonMainFormalMonthTotal <= 0 && nonMainFormalSurplusQty <= 0
+                        || nonMainRemainQty <= NON_MAIN_PRODUCT_ENDING_THRESHOLD) {
+                    log.info("非主销小余量收尾判定, embryoCode: {}, nonMainRemainQty: {}, monthTotal: {}, "
+                                    + "nonMainSurplus: {}, keepRatioPercent: {}, surplusEnding: {}",
+                            embryoCode, nonMainRemainQty, nonMainFormalMonthTotal, nonMainFormalSurplusQty,
+                            keepRatioPercent, surplusEnding);
+                }
+            } else if (!hasMainFormal && !hasNonMainFormal) {
+                log.info("纯试验/量试余量收尾判定, embryoCode: {}, totalSurplus: {}, stock: {}, surplusEnding: {}",
+                        embryoCode, totalEmbryoSurplusQty, embryoStock, surplusEnding);
+            }
+            int endingFlag = resolveEmbryoEndingFlag(surplusEnding,
                     handoverStoppedEndingEmbryoSet.contains(embryoCode),
                     switchedStructureEmbryoSet.contains(embryoCode),
                     prevStructureEndedResult.getEndedEmbryoCodeSet().contains(embryoCode));
@@ -2975,13 +3051,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     /**
      * 胎胚维度断点合并：返回与当前排产周期连续的账户键。
      *
-     * <p>规则与成型 {@code resolveContinuousEmbryoSurplusKeys} 同源：</p>
-     * <ol>
-     *   <li>无可靠余量段的账户无法判定断点，沿用旧口径纳入；</li>
-     *   <li>余量段与排产周期相接（允许 {@code skuMaxDiscontinueDays} 天间隔）的账户作为种子纳入；</li>
-     *   <li>剩余账户与已纳入账户的余量段相接时链式纳入，直到无新增；</li>
-     *   <li>始终接不上的账户视为断点（未来另起一段或历史独立段），不计入胎胚余量。</li>
-     * </ol>
+     * <p>委托 {@link EmbryoSurplusContinuityFilter}（与成型 {@code resolveContinuousEmbryoSurplusKeys} 同源）。</p>
      *
      * @param accountKeys           同一胎胚下的账户键列表
      * @param segmentMap            账户键 → 余量段 [起始日, 断点日]（epochDay）
@@ -2993,65 +3063,8 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                                                    Map<String, long[]> segmentMap,
                                                    long[] anchorRange,
                                                    int skuMaxDiscontinueDays) {
-        Set<String> includedKeys = new LinkedHashSet<>();
-        if (CollectionUtils.isEmpty(accountKeys)) {
-            return includedKeys;
-        }
-        int maxGapDays = Math.max(0, skuMaxDiscontinueDays);
-        Map<String, long[]> includedRanges = new LinkedHashMap<>();
-        List<String> pendingKeys = new ArrayList<>();
-        for (String accountKey : accountKeys) {
-            long[] range = Objects.isNull(segmentMap) ? null : segmentMap.get(accountKey);
-            if (Objects.isNull(range)) {
-                // 无可靠余量段：无法判定断点，沿用旧口径纳入
-                includedKeys.add(accountKey);
-                continue;
-            }
-            pendingKeys.add(accountKey);
-        }
-        // 与排产周期相接的账户先纳入；无周期锚（数据异常）时全部纳入，避免误判收尾
-        Iterator<String> iterator = pendingKeys.iterator();
-        while (iterator.hasNext()) {
-            String accountKey = iterator.next();
-            long[] range = segmentMap.get(accountKey);
-            if (Objects.isNull(anchorRange) || rangesConnected(range, anchorRange, maxGapDays)) {
-                includedKeys.add(accountKey);
-                includedRanges.put(accountKey, range);
-                iterator.remove();
-            }
-        }
-        // 链式扩展：与已纳入区间相接的账户继续纳入，直到无新增
-        boolean expanded = true;
-        while (expanded && !pendingKeys.isEmpty()) {
-            expanded = false;
-            Iterator<String> pendingIterator = pendingKeys.iterator();
-            while (pendingIterator.hasNext()) {
-                String accountKey = pendingIterator.next();
-                long[] range = segmentMap.get(accountKey);
-                boolean connected = includedRanges.values().stream()
-                        .anyMatch(includedRange -> rangesConnected(range, includedRange, maxGapDays));
-                if (connected) {
-                    includedKeys.add(accountKey);
-                    includedRanges.put(accountKey, range);
-                    pendingIterator.remove();
-                    expanded = true;
-                }
-            }
-        }
-        return includedKeys;
-    }
-
-    /**
-     * 判断两个余量段是否相接/重叠（允许 {@code maxGapDays} 天间隔）。
-     *
-     * @param leftRange  待判断余量段
-     * @param rightRange 已纳入余量段
-     * @param maxGapDays 允许断开的自然日数
-     * @return true=相接（同一段连续生产）
-     */
-    private static boolean rangesConnected(long[] leftRange, long[] rightRange, int maxGapDays) {
-        return leftRange[0] <= rightRange[1] + maxGapDays + 1
-                && leftRange[1] >= rightRange[0] - maxGapDays - 1;
+        return EmbryoSurplusContinuityFilter.filterContinuousAccountKeys(
+                accountKeys, segmentMap, anchorRange, skuMaxDiscontinueDays);
     }
 
     /**
@@ -3114,22 +3127,87 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     }
 
     /**
-     * 胎胚收尾标识判定（优先级：交班收尾同步 &gt; 结构切换完成 &gt; 前结构已结束 &gt; 余量阈值）。
+     * 余量路径收尾判定：主销正规 / 非主销正规 / 纯试验量试。
      *
-     * @param embryoRemainQty       胎胚余量（Σ硫化余量 − 胎胚库存）
-     * @param threshold             余量阈值（主销 0 / 非主销 2）
+     * <p>调用方须保证 TOTAL&lt;=0 的空正规行未计入 hasMain/hasNonMain。非主销在 monthTotal 与硫余皆
+     * &lt;=0 时直接不收尾，避免仅库存把 remain 打成负数误标（如同料幽灵 S + 量试 T）；
+     * 无任何正规账户（纯试验/量试）时用胎胚全量余量 − 库存 ≤0 判收尾。</p>
+     *
+     * @param hasMainFormal            胎胚是否有可计入的主销正规账户
+     * @param hasNonMainFormal         胎胚是否有可计入的非主销正规账户
+     * @param mainFormalSurplusQty     主销正规硫余合计
+     * @param nonMainFormalSurplusQty  非主销正规硫余合计
+     * @param nonMainFormalMonthTotal  非主销正规月计划 TOTAL 合计
+     * @param embryoStock              胎胚实时库存
+     * @param keepRatioPercent         SYS0304033 继续排产比例
+     * @param totalEmbryoSurplusQty    胎胚全量硫余（含试验/量试；仅无正规账户时使用）
+     * @return true-余量路径判收尾
+     */
+    static boolean resolveSurplusEndingByFormalAccounts(boolean hasMainFormal,
+                                                        boolean hasNonMainFormal,
+                                                        int mainFormalSurplusQty,
+                                                        int nonMainFormalSurplusQty,
+                                                        int nonMainFormalMonthTotal,
+                                                        int embryoStock,
+                                                        int keepRatioPercent,
+                                                        int totalEmbryoSurplusQty) {
+        if (hasMainFormal) {
+            return mainFormalSurplusQty - embryoStock <= MAIN_PRODUCT_ENDING_THRESHOLD;
+        }
+        if (hasNonMainFormal) {
+            // 双保险：无有效非主销需求且硫余亦为 0 时，不因库存负 remain 误收尾
+            if (nonMainFormalMonthTotal <= 0 && nonMainFormalSurplusQty <= 0) {
+                return false;
+            }
+            int nonMainRemainQty = nonMainFormalSurplusQty - embryoStock;
+            if (nonMainRemainQty > NON_MAIN_PRODUCT_ENDING_THRESHOLD) {
+                return false;
+            }
+            boolean keepByRatio = SmallEndingSurplusSkipRule.isKeepScheduleBySurplusRatio(
+                    Math.max(0, nonMainRemainQty), nonMainFormalMonthTotal, keepRatioPercent);
+            return !keepByRatio;
+        }
+        // 纯试验/量试：全量余量耗尽即收尾（与正规混排时不会走到此分支）
+        return totalEmbryoSurplusQty - embryoStock <= MAIN_PRODUCT_ENDING_THRESHOLD;
+    }
+
+    /**
+     * 胎胚收尾标识判定（优先级：交班收尾同步 &gt; 结构切换完成 &gt; 前结构已结束 &gt; 余量路径）。
+     *
+     * <p>余量路径由调用方算好：主销正规 ≤0；非主销正规 ≤2 且未命中 SYS0304033 keep；
+     * 纯试验/量试全量余量 ≤0；与正规混排时试验账户不进正规余量桶。</p>
+     *
+     * @param surplusEnding         余量路径是否判收尾
      * @param handoverStoppedEnding 交班收尾同步命中
      * @param switchedStructure     结构切换完成（在机双结构）
      * @param prevStructureEnded    前结构已结束
      * @return 1-收尾；0-非收尾
      */
-    static int resolveEmbryoEndingFlag(int embryoRemainQty, int threshold,
+    static int resolveEmbryoEndingFlag(boolean surplusEnding,
                                        boolean handoverStoppedEnding, boolean switchedStructure,
                                        boolean prevStructureEnded) {
         if (handoverStoppedEnding || switchedStructure || prevStructureEnded) {
             return EMBRYO_ENDING_FLAG_YES;
         }
-        return embryoRemainQty <= threshold ? EMBRYO_ENDING_FLAG_YES : EMBRYO_ENDING_FLAG_NO;
+        return surplusEnding ? EMBRYO_ENDING_FLAG_YES : EMBRYO_ENDING_FLAG_NO;
+    }
+
+    /**
+     * 兼容旧签名：余量路径 = applySurplusEnding 且 remain ≤ threshold。
+     *
+     * @param embryoRemainQty       比较余量
+     * @param threshold             余量阈值
+     * @param applySurplusEnding    是否适用余量收尾
+     * @param handoverStoppedEnding 交班收尾同步命中
+     * @param switchedStructure     结构切换完成
+     * @param prevStructureEnded    前结构已结束
+     * @return 1-收尾；0-非收尾
+     */
+    static int resolveEmbryoEndingFlag(int embryoRemainQty, int threshold, boolean applySurplusEnding,
+                                       boolean handoverStoppedEnding, boolean switchedStructure,
+                                       boolean prevStructureEnded) {
+        boolean surplusEnding = applySurplusEnding && embryoRemainQty <= threshold;
+        return resolveEmbryoEndingFlag(surplusEnding, handoverStoppedEnding, switchedStructure, prevStructureEnded);
     }
 
     /**
@@ -3330,7 +3408,9 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
      *       窗口内无该标识时本判定整体跳过，保持原有「在机双结构 + 余量」口径，不改变既有结果；</li>
      *   <li>同一机台交班在机存在多个结构（MES 残留）→ 该机台跳过并告警，宁可漏标不误杀；</li>
      *   <li>结构配置时间线缺失（当月/上月无配置或排产版本为空）→ 对应机台判不出前结构，跳过；</li>
-     *   <li>前结构仍有配置机台无交班在机数据（停机/未上报）→ 无法确认已切走，本次不标。</li>
+     *   <li>前结构仍有配置机台无交班在机数据（停机/未上报）→ 无法确认已切走，本次不标；</li>
+     *   <li>候选前结构若属于本批成型 LH_TIME 后结构（{@code structureEarliestLhTimeMap}）→ 不得判结束
+     *       （跨月同名再入：历史段已切走不等于当前批次正在开产的后结构已结束）。</li>
      * </ul>
      *
      * @param context 排程上下文
@@ -3399,9 +3479,12 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                     machineCurrentStructureMap.size());
             return emptyResult;
         }
-        // 4. 纯函数判定：机台当前结构 -> 前结构 -> 结构级收敛
+        // 4. 纯函数判定：机台当前结构 -> 前结构 -> 排除本批 LH_TIME 后结构 -> 结构级收敛
+        Set<String> activeLhTimeNextStructures = CollectionUtils.isEmpty(context.getStructureEarliestLhTimeMap())
+                ? Collections.emptySet()
+                : context.getStructureEarliestLhTimeMap().keySet();
         Set<String> endedStructureSet = resolvePrevStructureEndedStructures(
-                machineCurrentStructureMap, machineTimelineMap);
+                machineCurrentStructureMap, machineTimelineMap, activeLhTimeNextStructures);
         // 5. 前结构下的胎胚 = 强制收尾对象
         Set<String> endedEmbryoCodeSet = embryoStructureMap.entrySet().stream()
                 .filter(entry -> endedStructureSet.contains(entry.getValue()))
@@ -3500,6 +3583,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
      * <ul>
      *   <li>在机台时间线上定位当前结构（精确匹配优先，前缀互匹配兜底），取它起点之前最近的异结构段为前结构；</li>
      *   <li>当前结构是时间线第一段（无前段）→ 该机台无候选；</li>
+     *   <li>候选前结构若属于本批成型 LH_TIME 后结构 → 不得判结束（跨月同名再入，正在开产）；</li>
      *   <li>结构级收敛：前结构的全部配置机台都必须有交班在机数据、且都不在产该前结构，才判定已结束
      *       （多机台同结构时防止某台已切走、另一台仍在产被误杀）。</li>
      * </ul>
@@ -3511,10 +3595,28 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     static Set<String> resolvePrevStructureEndedStructures(
             Map<String, String> machineCurrentStructureMap,
             Map<String, List<StructureSegment>> machineTimelineMap) {
+        return resolvePrevStructureEndedStructures(
+                machineCurrentStructureMap, machineTimelineMap, Collections.emptySet());
+    }
+
+    /**
+     * 前结构判定纯函数（含本批 LH_TIME 后结构排除）。
+     *
+     * @param machineCurrentStructureMap 机台 -> 当前在产结构（来自交班在机标识）
+     * @param machineTimelineMap         机台 -> 结构时间线
+     * @param activeLhTimeNextStructures 本批成型 LH_TIME 后结构名称集合；可空
+     * @return 已结束的前结构名称集合
+     */
+    static Set<String> resolvePrevStructureEndedStructures(
+            Map<String, String> machineCurrentStructureMap,
+            Map<String, List<StructureSegment>> machineTimelineMap,
+            Set<String> activeLhTimeNextStructures) {
         Set<String> endedStructureSet = new LinkedHashSet<>();
         if (CollectionUtils.isEmpty(machineCurrentStructureMap) || CollectionUtils.isEmpty(machineTimelineMap)) {
             return endedStructureSet;
         }
+        Set<String> lhTimeNextStructures = CollectionUtils.isEmpty(activeLhTimeNextStructures)
+                ? Collections.emptySet() : activeLhTimeNextStructures;
         // 结构 -> 配置机台集合（结构级收敛用）
         Map<String, Set<String>> structureMachineMap = new LinkedHashMap<>();
         for (Map.Entry<String, List<StructureSegment>> entry : machineTimelineMap.entrySet()) {
@@ -3538,6 +3640,11 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
         }
         // 结构级收敛：前结构的配置机台必须全部有交班在机数据且都不在产该结构
         for (String prevStructure : prevStructureCandidateSet) {
+            // 本批 LH_TIME 后结构正在开产：跨月时间线历史切走不能当成全局已结束
+            if (lhTimeNextStructures.contains(prevStructure)) {
+                log.info("前结构已结束跳过(本批LH_TIME后结构), 结构={}", prevStructure);
+                continue;
+            }
             Set<String> configuredMachines = structureMachineMap.get(prevStructure);
             if (CollectionUtils.isEmpty(configuredMachines)) {
                 continue;
@@ -4561,7 +4668,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     }
 
     /**
-     * 加载MES硫化在机信息，按机台编号建立"追溯窗口内最近记录"Map
+     * 加载全班次硫化在机历史用于精度计日，并按机台保留回溯窗口内最近的 MES 晚班快照。
      *
      * @param context      排程上下文
      * @param factoryCode  分厂编号
@@ -4576,7 +4683,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
         Date durationStartDay = LhScheduleTimeUtil.addDays(tDay,
                 -Math.max(safeLookbackDays, LhMachineOnlineDurationResolver.LONG_ONLINE_DAYS));
 
-        // 在 [T-lookbackDays, T] 内加载窗口数据，并按机台保留距离T最近的一条记录。
+        // 精度计日需要各班次的有效在机事实，晚班限制仅用于下方当前快照。
         List<LhMachineOnlineInfo> machineOnlineInfoList = lhMachineOnlineInfoMapper.selectList(
                 buildMachineOnlineBaseQuery(factoryCode)
                         .isNotNull(LhMachineOnlineInfo::getOnlineDate)
@@ -4592,10 +4699,13 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
         log.info("物理机台连续硫化在机天数加载完成, 工厂: {}, T日: {}, 已满天数: {}",
                 factoryCode, LhScheduleTimeUtil.formatDate(tDay), context.getMachineContinuousOnlineDaysMap());
         machineOnlineInfoList = machineOnlineInfoList.stream()
-                .filter(record -> !record.getOnlineDate().before(lookbackStartDay)).collect(Collectors.toList());
+                .filter(record -> ApsConstant.SHIFT_CODE_MES_NIGHT.equals(record.getShiftCode()))
+                .filter(record -> !record.getOnlineDate().before(lookbackStartDay))
+                .collect(Collectors.toList());
         if (CollectionUtils.isEmpty(machineOnlineInfoList)) {
             context.setMachineOnlineInfoMap(new HashMap<>(16));
-            log.info("MES硫化在机信息未命中, 回溯窗口: [{} ~ {}], 回溯天数: {}, 命中机台: 0",
+            log.info("MES硫化在机信息未命中, 工厂: {}, 批次: {}, MES班次: {}, 回溯窗口: [{} ~ {}], 回溯天数: {}, 命中机台: 0",
+                    factoryCode, context.getBatchNo(), ApsConstant.SHIFT_CODE_MES_NIGHT,
                     LhScheduleTimeUtil.formatDate(lookbackStartDay),
                     LhScheduleTimeUtil.formatDate(tDay),
                     safeLookbackDays);
@@ -4607,7 +4717,7 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
             if (StringUtils.isEmpty(onlineInfo.getLhCode())) {
                 continue;
             }
-            // 查询结果已按日期倒序排列，首条即为该机台在追溯窗口内距离T最近的记录。
+            // 首条晚班记录即该机台在追溯窗口内的最新晚班版本。
             machineOnlineInfoMap.putIfAbsent(onlineInfo.getLhCode(), onlineInfo);
         }
         /*
@@ -4632,7 +4742,8 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                 .forEach(machineCode -> transferredSources.put(machineCode, originalOnlineSources.get(machineCode)));
         context.setTransferredMouldOnlineSourceMap(transferredSources);
         context.setMachineOnlineInfoMap(machineOnlineInfoMap);
-        log.info("MES硫化在机信息加载完成, 回溯窗口: [{} ~ {}], 回溯天数: {}, 命中机台: {}",
+        log.info("MES硫化在机信息加载完成, 工厂: {}, 批次: {}, MES班次: {}, 回溯窗口: [{} ~ {}], 回溯天数: {}, 命中机台: {}",
+                factoryCode, context.getBatchNo(), ApsConstant.SHIFT_CODE_MES_NIGHT,
                 LhScheduleTimeUtil.formatDate(lookbackStartDay),
                 LhScheduleTimeUtil.formatDate(tDay),
                 safeLookbackDays,

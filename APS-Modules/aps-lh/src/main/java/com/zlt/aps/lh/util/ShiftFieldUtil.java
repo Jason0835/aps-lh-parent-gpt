@@ -11,7 +11,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.util.*;
 
 /**
- * 通过 Hutool BeanUtil 统一读写 {@link LhScheduleResult} 的 class1～class8 班次字段（与 shiftIndex 对应）。
+ * 统一读写 {@link LhScheduleResult} 的 class1～class8 班次字段（与 shiftIndex 对应）。
  *
  * <p>业务说明：</p>
  * <ul>
@@ -186,7 +186,7 @@ public final class ShiftFieldUtil {
         if (!isValidIndex(shiftIndex)) {
             return null;
         }
-        return toInteger(BeanUtil.getProperty(result, propertyPrefix(shiftIndex) + "PlanQty"));
+        return toInteger(readShiftField(result, propertyPrefix(shiftIndex) + "PlanQty"));
     }
 
     /**
@@ -534,8 +534,22 @@ public final class ShiftFieldUtil {
         if (!isValidIndex(shiftIndex)) {
             return null;
         }
-        Object value = BeanUtil.getProperty(result, propertyPrefix(shiftIndex) + "Analysis");
+        Object value = readShiftField(result, propertyPrefix(shiftIndex) + "Analysis");
         return value == null ? null : String.valueOf(value);
+    }
+
+    /**
+     * 读取普通排程结果的单层班次属性，扩展实体沿用原有的字段读取语义。
+     *
+     * @param result 当前排程结果
+     * @param fieldName 完整的班次字段名
+     * @return 当前字段值，结果或字段值为空时返回 null
+     */
+    private static Object readShiftField(LhScheduleResult result, String fieldName) {
+        if (result != null && result.getClass() == LhScheduleResult.class) {
+            return result.getFieldValueByFieldName(fieldName);
+        }
+        return BeanUtil.getProperty(result, fieldName);
     }
 
     /**

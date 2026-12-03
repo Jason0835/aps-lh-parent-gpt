@@ -26,6 +26,7 @@ import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.aps.lh.util.PriorityTraceLogHelper;
+import com.zlt.aps.lh.util.ResultShiftTimeUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -126,6 +127,7 @@ public class StructureSwitchResultSubstitutionCoordinator {
         List<DailyNewSpecCandidate> pending = DailyUnscheduledSkuSubstitutionPolicy.collectCandidates(
                 context, day, candidates);
         Set<String> consumedMachines = new LinkedHashSet<>();
+        boolean rebuildStructureIndex = true;
         for (DailyNewSpecCandidate candidate : pending) {
             if (candidate.getRemainingMachineCount() <= 0) {
                 continue;
@@ -141,17 +143,25 @@ public class StructureSwitchResultSubstitutionCoordinator {
             List<SkuScheduleDTO> affectedSkus = available.stream().map(ActiveMachineBinding::getSku)
                     .collect(Collectors.toList());
             affectedSkus.add(candidate.getSku());
+            // 失败尝试恢复同一完整索引；接管或迁移成功后，下一候选以最新结果重新建基线。
+            if (rebuildStructureIndex) {
+                structureEndingAlignmentService.prepareStructureEndingAlignmentIndex(context);
+                rebuildStructureIndex = false;
+            }
             // 同一目标的失败尝试均回到同一资源版本，只捕获一次完整快照和一次外层进度。
             ScheduleSubstitutionAttemptSnapshot snapshot = ScheduleSubstitutionAttemptSnapshot.capture(context, affectedSkus);
             snapshotCount++;
             Runnable restoreState = state.captureEndingDeferredAttemptRollback();
-            for (ActiveMachineBinding victim : this.rankVictims(context, day, state, candidate,
-                    available, snapshot, restoreState)) {
+            // 唯一绑定无需预先排序，正式尝试仍逐项检查合法性及更优空闲机。
+            List<ActiveMachineBinding> ranked = available.size() == 1 ? available
+                    : this.rankVictims(context, day, state, candidate, available, snapshot, restoreState);
+            for (ActiveMachineBinding victim : ranked) {
                 attemptCount++;
                 if (this.trySubstitute(context, day, state, candidate, victim, consumedMachines,
                         snapshot, restoreState)) {
                     consumedMachines.add(LhSingleControlMachineUtil.resolvePhysicalMachineCode(victim.getMachineCode()));
                     successCount++;
+                    rebuildStructureIndex = true;
                     break;
                 }
             }
@@ -163,7 +173,7 @@ public class StructureSwitchResultSubstitutionCoordinator {
     }
 
     /**
-     * 对当前资源版本的可撤销绑定排序，失败候选只预演一次。
+     * 在各绑定释放后的资源状态下筛除不可接管或已有更优空闲机的组合，再按原优先级排序。
      * 完整提案用后释放，仅缓存绑定、历史来源、软指标和前料结束时间。
      *
      * @param context 资源上下文
@@ -185,16 +195,22 @@ public class StructureSwitchResultSubstitutionCoordinator {
                 if (!this.releaseVictim(context, day, state, candidate.getSku(), binding)) {
                     continue;
                 }
-                NewSpecMachineAssignmentPlan plan = this.previewTakeover(context, day, candidate, binding);
-                if (Objects.nonNull(plan)) {
-                    ranked.add(new RankedVictim(binding, plan.getMatchResult().getPriorityMetricSnapshot(),
-                            plan.getAvailabilityPlan().getOccupationEndTime(),
-                            plan.getAvailabilityPlan().getHistoricalResidualCapacityInfo()));
-                } else {
+                NewSpecProposalRoundCache roundCache = new NewSpecProposalRoundCache(1);
+                NewSpecMachineAssignmentPlan plan = this.previewTakeover(context, day, candidate, binding, roundCache);
+                if (Objects.isNull(plan)) {
                     log.info("结构切换置换接管预演拒绝, batchNo={}, businessDate={}, target={}, victim={}, machine={}, reason={}",
                             context.getBatchNo(), day.getScheduleDate(), candidate.getSku().getMaterialCode(),
                             binding.getSku().getMaterialCode(), binding.getMachineCode(), candidate.getLastFailure());
+                    continue;
                 }
+                if (this.hasBetterAvailableMachine(context, day, candidate, plan, roundCache)) {
+                    log.debug("结构切换置换排序排除已有更优空闲机的绑定, batchNo={}, target={}, machine={}",
+                            context.getBatchNo(), candidate.getSku().getMaterialCode(), binding.getMachineCode());
+                    continue;
+                }
+                ranked.add(new RankedVictim(binding, plan.getMatchResult().getPriorityMetricSnapshot(),
+                        plan.getAvailabilityPlan().getOccupationEndTime(),
+                        plan.getAvailabilityPlan().getHistoricalResidualCapacityInfo()));
             } catch (RuntimeException exception) {
                 log.error("结构切换置换候选预演失败, batchNo={}, machine={}",
                         context.getBatchNo(), binding.getMachineCode(), exception);
@@ -300,7 +316,7 @@ public class StructureSwitchResultSubstitutionCoordinator {
     }
 
     /**
-     * 撤销结果贡献和前置绑定后重建结构、模具及胶囊运行态。
+     * 撤销绑定后按受影响物理机刷新结构班次占用，并重建模具、胶囊及结构切换运行态。
      *
      * @param context 资源上下文
      * @param day 当前日
@@ -330,7 +346,13 @@ public class StructureSwitchResultSubstitutionCoordinator {
         context.rebuildScheduledMachineCountMaps(context.getScheduleWindowShifts());
         context.getStructureSwitchRuntimeMap().remove(victim.getSku().getStructureName());
         StructureSwitchSchedulingPolicy.rebuildCommittedState(context);
-        structureEndingAlignmentService.prepareStructureEndingAlignmentIndex(context);
+        // 撤销只改变原机及配对侧的占用；单控机的左右侧由同一次物理机刷新共同计算。
+        ResultShiftTimeUtil.refreshStructureMachineIndex(context, victim.getMachineCode());
+        if (victim.hasPairMachine() && !Objects.equals(
+                LhSingleControlMachineUtil.resolvePhysicalMachineCode(victim.getMachineCode()),
+                LhSingleControlMachineUtil.resolvePhysicalMachineCode(victim.getPairMachineCode()))) {
+            ResultShiftTimeUtil.refreshStructureMachineIndex(context, victim.getPairMachineCode());
+        }
         capsuleReplacementRuleService.rebuildRuntimeState(context, null);
         return true;
     }
@@ -361,15 +383,15 @@ public class StructureSwitchResultSubstitutionCoordinator {
      * @param day 当前日
      * @param candidate 正常候选
      * @param victim 已撤销绑定
+     * @param roundCache 释放当前绑定后的候选预演缓存
      * @return 当前日合法完整提案，失败为空
      */
     private NewSpecMachineAssignmentPlan previewTakeover(LhScheduleContext context, DayScheduleContext day,
-            DailyNewSpecCandidate candidate, ActiveMachineBinding victim) {
+            DailyNewSpecCandidate candidate, ActiveMachineBinding victim, NewSpecProposalRoundCache roundCache) {
         NewSpecMachineAssignmentPlan plan = productionStrategy.previewMachineAssignment(context, day, candidate,
                 context.getMachineScheduleMap().get(victim.getMachineCode()), strategyFactory.getMachineMatchStrategy(),
                 strategyFactory.getMouldChangeBalanceStrategy(), strategyFactory.getFirstInspectionBalanceStrategy(),
-                strategyFactory.getCapacityCalculateStrategy(), day.getDayStartTime(), false,
-                new NewSpecProposalRoundCache(1));
+                strategyFactory.getCapacityCalculateStrategy(), day.getDayStartTime(), false, roundCache);
         return Objects.isNull(plan) ? null : plan.forPostProcessing();
     }
 
@@ -381,10 +403,11 @@ public class StructureSwitchResultSubstitutionCoordinator {
      * @param day 当前业务日
      * @param candidate 接管候选
      * @param selected 已选中的接管提案
+     * @param roundCache 与接管原机共用的当前资源状态缓存
      * @return 存在更优且当天合法开产的空闲机台时返回 true
      */
     private boolean hasBetterAvailableMachine(LhScheduleContext context, DayScheduleContext day,
-            DailyNewSpecCandidate candidate, NewSpecMachineAssignmentPlan selected) {
+            DailyNewSpecCandidate candidate, NewSpecMachineAssignmentPlan selected, NewSpecProposalRoundCache roundCache) {
         String selectedCode = selected.getMatchResult().getMachine().getMachineCode();
         HistoricalResidualCapacityInfo selectedHistory = selected.getAvailabilityPlan().getHistoricalResidualCapacityInfo();
         for (MachineScheduleDTO machine : new ArrayList<>(context.getMachineScheduleMap().values())) {
@@ -409,8 +432,7 @@ public class StructureSwitchResultSubstitutionCoordinator {
             NewSpecMachineAssignmentPlan alternative = productionStrategy.previewMachineAssignment(context, day,
                     candidate, machine, strategyFactory.getMachineMatchStrategy(),
                     strategyFactory.getMouldChangeBalanceStrategy(), strategyFactory.getFirstInspectionBalanceStrategy(),
-                    strategyFactory.getCapacityCalculateStrategy(), day.getDayStartTime(), false,
-                    new NewSpecProposalRoundCache(1));
+                    strategyFactory.getCapacityCalculateStrategy(), day.getDayStartTime(), false, roundCache);
             if (Objects.isNull(alternative)) {
                 continue;
             }
@@ -535,13 +557,15 @@ public class StructureSwitchResultSubstitutionCoordinator {
             if (!this.releaseVictim(context, day, state, candidate.getSku(), victim)) {
                 return false;
             }
-            NewSpecMachineAssignmentPlan plan = this.previewTakeover(context, day, candidate, victim);
+            // 原机和备选机使用同一次释放后的资源，切换原绑定时重新建立缓存。
+            NewSpecProposalRoundCache roundCache = new NewSpecProposalRoundCache(1);
+            NewSpecMachineAssignmentPlan plan = this.previewTakeover(context, day, candidate, victim, roundCache);
             if (Objects.isNull(plan)) {
                 log.info("结构切换置换接管重检失败, batchNo={}, machine={}, reason={}",
                         context.getBatchNo(), victim.getMachineCode(), candidate.getLastFailure());
                 return false;
             }
-            if (this.hasBetterAvailableMachine(context, day, candidate, plan)) {
+            if (this.hasBetterAvailableMachine(context, day, candidate, plan, roundCache)) {
                 log.info("结构切换置换存在更优空闲机台, batchNo={}, target={}, machine={}",
                         context.getBatchNo(), candidate.getSku().getMaterialCode(), victim.getMachineCode());
                 return false;

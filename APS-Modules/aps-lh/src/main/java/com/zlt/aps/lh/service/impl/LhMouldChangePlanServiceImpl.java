@@ -1591,7 +1591,7 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
     }
 
     /**
-     * 构建指定计划对应的在机模具信息映射。
+     * 按交替计划的回查截止日期构建 MES 晚班在机模具信息映射。
      *
      * @param planList     模具交替计划列表
      * @param factoryCode  工厂编码
@@ -1622,7 +1622,8 @@ public class LhMouldChangePlanServiceImpl extends AbstractDocService<LhMouldChan
                 prefixWrapper.or().likeRight(LhMachineOnlineInfo::getLhCode, machinePrefix);
             }
         });
-        wrapper.isNotNull(LhMachineOnlineInfo::getOnlineDate)
+        wrapper.eq(LhMachineOnlineInfo::getShiftCode, ApsConstant.SHIFT_CODE_MES_NIGHT)
+                .isNotNull(LhMachineOnlineInfo::getOnlineDate)
                 .le(LhMachineOnlineInfo::getOnlineDate, onlineDateEnd)
                 .isNotNull(LhMachineOnlineInfo::getInMachineMouldCode)
                 .ne(LhMachineOnlineInfo::getInMachineMouldCode, "");

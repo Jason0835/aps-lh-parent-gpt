@@ -1256,15 +1256,17 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
 
         // 窗口首日无夜班，中间表1班(夜)不赋值
 
-        // 示方类型：将施工阶段编码(01/02/03)转换为MES字典值(X/T/S)
-        String exampleTypeMarkFlag = ConstructionStageEnum.getInstance(source.getConstructionStage()).getMarkFlag();
+        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
+        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
+        String class2ExampleType = this.resolveExampleType(source.getClass1LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class3ExampleType = this.resolveExampleType(source.getClass2LhType(), source.getConstructionStage(), source.getMaterialCode());
 
         // 中间表2班 = 早班（对应APS 1班）
         target.setClass2PlanQtySeq(2);
         target.setClass2AnalysisInput(null);
         target.setClass2Analysis(source.getClass1Analysis());
         target.setClass2PlanQty(source.getClass1PlanQty());
-        target.setClass2ExampleType(exampleTypeMarkFlag);
+        target.setClass2ExampleType(class2ExampleType);
         target.setClass2ExampleNo(null);
 
         // 中间表3班 = 中班（对应APS 2班）
@@ -1272,7 +1274,7 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass3AnalysisInput(null);
         target.setClass3Analysis(source.getClass2Analysis());
         target.setClass3PlanQty(source.getClass2PlanQty());
-        target.setClass3ExampleType(exampleTypeMarkFlag);
+        target.setClass3ExampleType(class3ExampleType);
         target.setClass3ExampleNo(null);
 
         target.setLhTime(source.getLhTime());
@@ -1320,15 +1322,18 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         int day2DailyPlanQty = safeAdd(source.getClass3PlanQty(), source.getClass4PlanQty(), source.getClass5PlanQty());
         target.setDailyPlanQty(day2DailyPlanQty);
 
-        // 示方类型：将施工阶段编码(01/02/03)转换为MES字典值(X/T/S)
-        String exampleTypeMarkFlag = ConstructionStageEnum.getInstance(source.getConstructionStage()).getMarkFlag();
-
+        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
+        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
         // 中间表1班 = 夜班（对应APS 3班）
+        String class1ExampleType = this.resolveExampleType(source.getClass3LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class2ExampleType = this.resolveExampleType(source.getClass4LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class3ExampleType = this.resolveExampleType(source.getClass5LhType(), source.getConstructionStage(), source.getMaterialCode());
+
         target.setClass1PlanQtySeq(1);
         target.setClass1AnalysisInput(null);
         target.setClass1Analysis(source.getClass3Analysis());
         target.setClass1PlanQty(source.getClass3PlanQty());
-        target.setClass1ExampleType(exampleTypeMarkFlag);
+        target.setClass1ExampleType(class1ExampleType);
         target.setClass1ExampleNo(null);
 
         // 中间表2班 = 早班（对应APS 4班）
@@ -1336,7 +1341,7 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass2AnalysisInput(null);
         target.setClass2Analysis(source.getClass4Analysis());
         target.setClass2PlanQty(source.getClass4PlanQty());
-        target.setClass2ExampleType(exampleTypeMarkFlag);
+        target.setClass2ExampleType(class2ExampleType);
         target.setClass2ExampleNo(null);
 
         // 中间表3班 = 中班（对应APS 5班）
@@ -1344,7 +1349,7 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass3AnalysisInput(null);
         target.setClass3Analysis(source.getClass5Analysis());
         target.setClass3PlanQty(source.getClass5PlanQty());
-        target.setClass3ExampleType(exampleTypeMarkFlag);
+        target.setClass3ExampleType(class3ExampleType);
         target.setClass3ExampleNo(null);
 
         target.setLhTime(source.getLhTime());
@@ -1393,15 +1398,18 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         int day3DailyPlanQty = safeAdd(source.getClass6PlanQty(), source.getClass7PlanQty(), source.getClass8PlanQty());
         target.setDailyPlanQty(day3DailyPlanQty);
 
-        // 示方类型：将施工阶段编码(01/02/03)转换为MES字典值(X/T/S)
-        String exampleTypeMarkFlag = ConstructionStageEnum.getInstance(source.getConstructionStage()).getMarkFlag();
-
+        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
+        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
         // 中间表1班 = 夜班（对应APS 6班）
+        String class1ExampleType = this.resolveExampleType(source.getClass6LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class2ExampleType = this.resolveExampleType(source.getClass7LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class3ExampleType = this.resolveExampleType(source.getClass8LhType(), source.getConstructionStage(), source.getMaterialCode());
+
         target.setClass1PlanQtySeq(1);
         target.setClass1AnalysisInput(null);
         target.setClass1Analysis(source.getClass6Analysis());
         target.setClass1PlanQty(source.getClass6PlanQty());
-        target.setClass1ExampleType(exampleTypeMarkFlag);
+        target.setClass1ExampleType(class1ExampleType);
         target.setClass1ExampleNo(null);
 
         // 中间表2班 = 早班（对应APS 7班）
@@ -1409,7 +1417,7 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass2AnalysisInput(null);
         target.setClass2Analysis(source.getClass7Analysis());
         target.setClass2PlanQty(source.getClass7PlanQty());
-        target.setClass2ExampleType(exampleTypeMarkFlag);
+        target.setClass2ExampleType(class2ExampleType);
         target.setClass2ExampleNo(null);
 
         // 中间表3班 = 中班（对应APS 8班）
@@ -1417,7 +1425,7 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass3AnalysisInput(null);
         target.setClass3Analysis(source.getClass8Analysis());
         target.setClass3PlanQty(source.getClass8PlanQty());
-        target.setClass3ExampleType(exampleTypeMarkFlag);
+        target.setClass3ExampleType(class3ExampleType);
         target.setClass3ExampleNo(null);
 
         target.setLhTime(source.getLhTime());
@@ -1433,6 +1441,39 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         target.setClass3PlanType(convertPlanTypeToMes(source.getClass8IsEnd()));
 
         return target;
+    }
+
+    /**
+     * 解析下发MES的班次示方类型
+     * 1. 优先取班次维度的硫化示方类型（classXLhType，值域S-正规/T-量试/X-试制），该值即MES字典值，可直接下发
+     * 2. 班次示方类型为空或非法值时，回退按施工阶段编码转换：01(试制)→X、02(量试)→T、03(正式)→S
+     * 3. 施工阶段为空、无施工('00')或非法脏值（如历史导入数据写入的'T'、'收尾'）时返回null，
+     *    避免兜底逻辑将NO_CONSTRUCTION的标记'00'下发MES（修复CLASSx_EXAMPLE_TYPE传'00'的问题）
+     *
+     * @param classLhType       班次维度的硫化示方类型（S/T/X）
+     * @param constructionStage 排程结果施工阶段编码（00/01/02/03，历史数据可能存在脏值）
+     * @param materialCode      物料编码，仅用于异常日志定位
+     * @return MES示方类型（S/T/X），无法解析时返回null
+     */
+    private String resolveExampleType(String classLhType, String constructionStage, String materialCode) {
+        // 优先使用班次维度的硫化示方类型，非法值（如导入脏数据）告警后回退施工阶段转换
+        if (StringUtils.isNotBlank(classLhType)) {
+            if (ConstructionStageEnum.isValidMarkFlag(classLhType)) {
+                return classLhType.toUpperCase();
+            }
+            log.warn("物料{}班次示方类型为非法值[{}]，回退按施工阶段转换，请检查排程数据", materialCode, classLhType);
+        }
+        // 施工阶段为空或非法值时getInstance会兜底返回NO_CONSTRUCTION，其标记为'00'，禁止下发
+        ConstructionStageEnum stageEnum = ConstructionStageEnum.getInstance(constructionStage);
+        if (ConstructionStageEnum.NO_CONSTRUCTION == stageEnum) {
+            // 施工阶段为非空的非法脏值时告警，便于排查数据问题；空值/'00'属正常场景不打日志
+            if (StringUtils.isNotBlank(constructionStage)
+                    && !ConstructionStageEnum.NO_CONSTRUCTION.getStage().equals(constructionStage)) {
+                log.warn("物料{}施工阶段为非法值[{}]，示方类型不下发，请检查排程数据", materialCode, constructionStage);
+            }
+            return null;
+        }
+        return stageEnum.getMarkFlag();
     }
 
     /**

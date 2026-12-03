@@ -24,12 +24,14 @@ import com.zlt.aps.lh.api.enums.LhScheduleSceneTypeEnum;
 import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.api.domain.entity.LhMachineOnlineInfo;
+import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
 import com.zlt.aps.lh.component.StructureEndingAlignmentService;
 import com.zlt.aps.lh.context.LhScheduleContext;
@@ -146,7 +148,7 @@ public class PreviousAlternatePlanReuseService {
     /**
      * 在续作排量前冻结历史交替动作和实际在机身份。
      *
-     * <p>历史前料本次不参与本机续作时从T日历史班次起点准备交替；其他动作以计划班次起点为边界。
+     * <p>历史前料本次不参与本机续作时以T日历史班次起点确定默认释放；其他动作以计划班次起点为边界。
      * 续作排量稳定后，再由真实完工时刻与边界共同确定实际下机时刻。</p>
      *
      * @param context 已完成MES续作识别的上下文
@@ -796,18 +798,33 @@ public class PreviousAlternatePlanReuseService {
                         materialEligibilityService.prepareNormalPlanOnDueDate(context, sku, day.getScheduleDate()));
                 // 前日复用已在机的组合先连续生产，不能把其次日产能交给普通换活字块抢占。
                 newSpecProductionStrategy.continueSpecifiedMachines(context, day);
+                List<LhMouldChangePlan> dayPlans = eligiblePlanList;
+                List<String> dayMachines = machineCodes;
+                if (NewProductionDateAdmissionPolicy.restrictsHistoricalCandidates(context, day.getScheduleDate())) {
+                    dayPlans = eligiblePlanList.stream()
+                            .filter(plan -> !NewProductionDateAdmissionPolicy.requiresHistoricalDateFloor(context, plan))
+                            .collect(Collectors.toList());
+                    // 首日仅扫描有合法指令的机台，保持原机台顺序及同机多计划的独立校验。
+                    Set<String> allowedMachines = dayPlans.stream().map(LhMouldChangePlan::getLhMachineCode)
+                            .collect(Collectors.toSet());
+                    dayMachines = machineCodes.stream().filter(allowedMachines::contains).collect(Collectors.toList());
+                    this.traceAlternate(context, "历史指定交替首日准入", String.format(
+                            "工厂=%s, 批次=%s, 业务日=%s, 原始指定当日=%d, 顺延计划=%d",
+                            context.getFactoryCode(), context.getBatchNo(), day.getScheduleDate(), dayPlans.size(),
+                            eligiblePlanList.size() - dayPlans.size()));
+                }
                 // 故障释放SKU先按“历史后物料→目标机台”尝试，失败后仍保留在普通候选池。
                 this.tryReuseTemporaryFaultTransfers(
-                        context, day, eligiblePlanList, completedMachineCodes);
+                        context, day, dayPlans, completedMachineCodes);
                 // 同日历史交替先共用一份已释放资源快照预演，再重放确定的模具组合。
                 this.tryReuseReleasedGroup(context, day, completedMachineCodes);
-                for (String machineCode : machineCodes) {
+                for (String machineCode : dayMachines) {
                     if (!completedMachineCodes.contains(machineCode)) {
                         this.tryReuseMachine(context, day, machineCode, index, completedMachineCodes);
                     }
                 }
                 // 覆盖强制释放与普通历史复用，前段全部完成后才推进同侧下一段试验。
-                this.tryReuseTrialChains(context, day, eligiblePlanList);
+                this.tryReuseTrialChains(context, day, dayPlans);
                 context.rebuildScheduledMachineCountMaps(shifts);
             }
         } finally {
@@ -1135,7 +1152,8 @@ public class PreviousAlternatePlanReuseService {
         }
         int order = 0;
         for (LhMouldChangePlan plan : plans) {
-            if (!StructureEndingContinuationPolicy.acceptsHistoricalPlan(context, plan)) {
+            if (!StructureEndingContinuationPolicy.acceptsHistoricalPlan(context, plan)
+                    || !NewProductionDateAdmissionPolicy.isHistoricalDateAllowed(context, plan, day.getScheduleDate())) {
                 continue;
             }
             order++;
@@ -1219,6 +1237,8 @@ public class PreviousAlternatePlanReuseService {
                 .filter(event -> !context.isTimedMachineOffLoadPreview()
                         || context.getNewSpecMachineResourceScopeCodeSet().contains(event.getMachineCode()))
                 .filter(event -> !completed.contains(event.getMachineCode()))
+                .filter(event -> NewProductionDateAdmissionPolicy.isHistoricalDateAllowed(
+                        context, event.getPlan(), day.getScheduleDate()))
                 .filter(event -> event.getOfflineTime().before(day.getDayEndTime()))
                 .sorted(this.resolveReleasedHandoffOrder(context))
                 .collect(Collectors.toList());
@@ -1544,9 +1564,12 @@ public class PreviousAlternatePlanReuseService {
      *
      * @param context 已选时间下机请求及固定余量收尾结果
      * @param event 当前历史承接关系
-     * @return 普通可调整时间下机后料为 1，其他已释放后料为 0
+     * @return 历史原模喷砂节点及其他固定交接为 0，可调整时间下机为 1
      */
     private int resolveReleasedHandoffPriority(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event) {
+        if (this.isHistoricalSandBlastHandoff(context, event)) {
+            return 0;
+        }
         String physicalCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(event.getMachineCode());
         return context.getTimedMachineOffRequests().stream()
                 .flatMap(request -> request.getProfile().getOriginals().stream())
@@ -1554,6 +1577,25 @@ public class PreviousAlternatePlanReuseService {
                 .anyMatch(result -> StringUtils.equals(physicalCode,
                         LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode()))
                         && context.getTimedMachineOffDecisionMap().containsKey(result)) ? 1 : 0;
+    }
+
+    /**
+     * 判断正式释放是否已赶在同侧历史指定班次和保留喷砂之前。
+     *
+     * @param context 当前历史联合尝试的喷砂来源
+     * @param event 正在排序或准备的历史交替
+     * @return 此次时间下机可按固定历史交接申请资源时为真
+     */
+    private boolean isHistoricalSandBlastHandoff(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event) {
+        MachineCleaningWindowDTO window = context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts()
+                .get(event.getMachineCode());
+        if (window == null || event.getConfirmedTimedHandoffWindowEndTime() == null
+                || event.getPlannedShiftStartTime() == null) {
+            return false;
+        }
+        Date historicalStart = event.getPlannedShiftStartTime();
+        Date boundary = window.getCleanStartTime().before(historicalStart) ? window.getCleanStartTime() : historicalStart;
+        return boundary.equals(event.getOfflineTime());
     }
 
     /**
@@ -2167,7 +2209,7 @@ public class PreviousAlternatePlanReuseService {
     /**
      * 解析指定交替在本窗口内最早可准备的资源时刻。
      * <p>日计划和目标台数仍按当前生产业务日准入；仅准备动作回看已释放的机台，
-     * 不能早于窗口首班、机台实际占用结束或历史事件确定的下机边界。
+     * 原定未来且固定开启时叠加T+1首班下限，两种模式均保留机台占用与实际下机边界。
      * 固定前料前缀即使提前完成，后料仍不得早于原历史指定班次起点准备。</p>
      *
      * @param context 本次排程窗口及资源状态
@@ -2179,7 +2221,8 @@ public class PreviousAlternatePlanReuseService {
             PreviousAlternatePlanReleaseEvent event, MachineScheduleDTO machine) {
         Date resourceTime = LhScheduleTimeUtil.resolveWindowResourceReferenceTime(context, machine);
         // 前料余量不足可提前完成，但指定后料不能借此跨到历史指定班次之前准备。
-        if (event.isFixedHistoricalCutover() && event.getPlannedShiftStartTime().after(resourceTime)) {
+        if ((event.isFixedHistoricalCutover() || this.isHistoricalSandBlastHandoff(context, event))
+                && event.getPlannedShiftStartTime().after(resourceTime)) {
             resourceTime = event.getPlannedShiftStartTime();
         }
         resourceTime = event.getOfflineTime().after(resourceTime) ? event.getOfflineTime() : resourceTime;
@@ -2187,7 +2230,7 @@ public class PreviousAlternatePlanReuseService {
                 && event.getExecutionPlan().getResourceReadyTime() > resourceTime.getTime()) {
             resourceTime = new Date(event.getExecutionPlan().getResourceReadyTime());
         }
-        return resourceTime;
+        return NewProductionDateAdmissionPolicy.alignHistoricalStart(context, event.getPlan(), resourceTime);
     }
 
     /**

@@ -16,6 +16,7 @@ import com.zlt.aps.lh.engine.strategy.support.ContinuationEndingAllocationSnapsh
 import com.zlt.aps.lh.engine.strategy.support.ContinuationMachineFinishPlan;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationSurplusCompletionSupport;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
+import com.zlt.aps.lh.engine.strategy.support.RepairPlanResult;
 import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanOverlapResult;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
 import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
@@ -1362,6 +1363,18 @@ public class LhMaintenanceScheduleService {
                 "等待后续重新安排");
     }
 
+    /**
+     * 兼容旧入口，按已选日期为同一物理机台的运行侧登记维护窗口和每日名额。
+     *
+     * @param context 排程上下文
+     * @param machine 触发精度的运行侧机台
+     * @param plan 年度精度计划
+     * @param planDate 已选执行日
+     * @param forceDown 是否强制精度
+     * @param preInsertAllowed 是否允许精度前插排
+     * @param triggerReason 安排依据
+     * @return 窗口实际登记成功
+     */
     private boolean attachMaintenanceWindow(LhScheduleContext context,
                                             MachineScheduleDTO machine,
                                             LhPrecisionPlan plan,
@@ -1391,6 +1404,15 @@ public class LhMaintenanceScheduleService {
         Date endTime = LhScheduleTimeUtil.addHours(startTime, durationHours);
         Date productionResumeTime = LhScheduleTimeUtil.addMinutes(
                 endTime, LhScheduleTimeUtil.getCapsulePreheatMinutes(context));
+        if (forceDown && this.hasPrecisionInventoryOverlap(context, machine.getMachineCode(), startTime, endTime)) {
+            RepairPlanResult overlap = LhRepairOverlapResolver.resolvePrecisionPreparation(context,
+                    LhSingleControlMachineUtil.resolvePhysicalMachineCode(machine.getMachineCode()),
+                    startTime, productionResumeTime, endTime);
+            if (overlap.getOverlapStatus() == RepairPlanResult.OverlapStatus.UNSUPPORTED) {
+                return false;
+            }
+            productionResumeTime = overlap.getProductionNotBefore();
+        }
         Date productionCutoffTime = buildProductionCutoffTime(planDate);
 
         // 单控 L/R 属于同一物理机台：任一侧触发时两侧同步挂载相同占用窗口，
@@ -1465,6 +1487,8 @@ public class LhMaintenanceScheduleService {
             return;
         }
         MachineMaintenanceWindowDTO window = new MachineMaintenanceWindowDTO();
+        window.setPrecisionPlanFixedQty(context.getParamIntValue(
+                LhScheduleParamConstant.PRECISION_PLAN_FIXED_QTY, LhScheduleConstant.PRECISION_PLAN_FIXED_QTY));
         window.setPrecisionPlanId(Objects.nonNull(targetPlan) ? targetPlan.getId() : null);
         window.setMachineCode(targetMachine.getMachineCode());
         window.setMaintenanceType(Objects.nonNull(targetPlan) ? targetPlan.getPrecisionType() : null);
@@ -2676,17 +2700,10 @@ public class LhMaintenanceScheduleService {
                 || downtimeStart.after(precisionStart)) {
             return rejected;
         }
-        String reason = this.resolveJudgeQuotaUnavailableReason(context, executeDate, machineCode, null);
-        if (StringUtils.isEmpty(reason)) {
-            reason = this.resolveJudgeCalendarUnavailableReason(context, executeDate);
-        }
+        String reason = this.resolveJudgeDateUnavailableReason(context, executeDate, plan, machineCode, null, false);
         if (StringUtils.isNotEmpty(reason)) {
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
                     precisionStart, reason, "本次停机机会不安排精度，保留原业务，不顺延预约");
-            return rejected;
-        }
-        if (!LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, executeDate)) {
-            LhPrecisionDatePolicy.recordDeferred(context, plan, executeDate);
             return rejected;
         }
         return this.buildSuccessJudgeDTO(context, machine, plan, executeDate, false, null,
@@ -2742,36 +2759,38 @@ public class LhMaintenanceScheduleService {
         if (Objects.nonNull(firstForcedDate)) {
             return this.resolveForceDownJudgeResult(context, machine, plan, firstForcedDate, batchAllocatedMachineMap);
         }
-        // 常规路径必须依赖真实收尾时间；续作尚未收尾时无法证明满足8点前收尾，等待下一轮再判。
+        // 单机和批量试算也遵循正式复评已冻结的结论；试算本身不冻结机会。
+        if (context.getEquipmentPlanRuntimeState().isOrdinaryOpportunityClosed(
+                LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode))) {
+            judgeDTO.setOrdinaryOpportunityClosed(true);
+            return judgeDTO;
+        }
+        // 尚无真实收尾时留待本窗口后续复评。
         if (Objects.isNull(endingTime)) {
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
-                    null, "机台尚未形成真实收尾时间", "本轮不做精度，返回0");
+                    null, "机台尚未形成真实收尾时间", "等待确认收尾，返回0");
             return judgeDTO;
         }
-        // 处理条件1.1：3天预警窗口外，收尾落在早班或中班时段先不触发精度，防止空着夜班；
-        // 夜班收尾或空闲机台零点就绪等无法识别为早中班的时刻放行。
-        LhScheduleResult endingResult = this.resolveAccuracyEndingResult(context, machine, endingTime);
-        int endingShiftIndex = ShiftFieldUtil.resolveLastPlannedShiftIndex(endingResult);
-        LhShiftConfigVO endingShift = endingShiftIndex > 0
-                ? LhScheduleTimeUtil.getShiftByIndex(context, context.getScheduleDate(), endingShiftIndex) : null;
-        boolean daytimeEnding = Objects.nonNull(endingShift)
-                ? endingShift.isMorningShift() || endingShift.isAfternoonShift()
-                : this.isEndingInDayOrAfternoonShift(context, endingTime);
-        if (this.shouldDelayOrdinaryAccuracyPlan(context, plan, endingTime, daytimeEnding)) {
+        Date endingDate = LhScheduleTimeUtil.clearTime(endingTime);
+        Date startTime = this.buildMaintenanceStartTime(context, endingDate);
+        String reason;
+        if (!endingTime.before(startTime)) {
+            reason = "真实收尾未早于当日精度开始时刻";
+        } else if (endingDate.before(LhScheduleTimeUtil.clearTime(context.getScheduleDate()))
+                || !this.isExecutionDateWithinPlanDate(plan, endingDate)) {
+            reason = "收尾日期不在排程起点至计划日之间";
+        } else {
+            reason = this.resolveJudgeDateUnavailableReason(context, endingDate, plan, machineCode,
+                    batchAllocatedMachineMap, false);
+        }
+        if (StringUtils.isNotEmpty(reason)) {
+            // 仅返回判定；编排排除被拒绝的临时预留后，才冻结最终失去的机会。
+            judgeDTO.setOrdinaryOpportunityClosed(true);
             this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
-                    endingTime, "普通精度且08:00后收尾落在早班/中班时段", "先不触发精度保留夜班产能，返回0");
+                    endingTime, reason, "普通精度收尾日不可用，本次判定不顺延");
             return judgeDTO;
         }
-        // 处理条件1：前SKU须在保养开始（默认08:00）前收尾；晚于08:00收尾的从下一自然日开始找候选。
-        Date candidateDate = this.resolveJudgeCandidateDate(context, endingTime);
-        Date executeDate = this.searchAvailableJudgeDate(context, candidateDate, plan.getPlanDate(),
-                plan, machineCode, batchAllocatedMachineMap);
-        if (Objects.isNull(executeDate)) {
-            this.appendMaintenanceProcessLog(context, MAINTENANCE_PROCESS_LOG_TITLE, machineCode, plan,
-                    candidateDate, "计划日前无满足每日额度及日历约束的执行日", "本轮未安排，返回0");
-            return judgeDTO;
-        }
-        return this.buildSuccessJudgeDTO(context, machine, plan, executeDate, false, batchAllocatedMachineMap);
+        return this.buildSuccessJudgeDTO(context, machine, plan, endingDate, false, batchAllocatedMachineMap);
     }
 
     /**
@@ -2807,11 +2826,7 @@ public class LhMaintenanceScheduleService {
     }
 
     /**
-     * 从候选日开始逐日搜索第一个满足判定约束的精度执行日。
-     *
-     * <p>按紧急度分配后的后续机台在额度不足时向后搜索，不能抢占前序机台的精度时段。
-     * 周日、盘点日和节假日继续按既有日历规则跳过，普通精度可搜索至原计划日，强制精度还须止于本轮窗口末日。
-     * 与换模、清洗、停机的重叠由排程主流程判断。</p>
+     * 在强制精度的有效区间内寻找最早可用日期。
      *
      * @param context 排程上下文
      * @param candidateDate 搜索起始候选日
@@ -2833,19 +2848,37 @@ public class LhMaintenanceScheduleService {
         Date cursorDate = LhScheduleTimeUtil.clearTime(candidateDate);
         Date limit = LhScheduleTimeUtil.clearTime(lastCandidate);
         while (!cursorDate.after(limit)) {
-            String quotaReason = this.resolveJudgeQuotaUnavailableReason(
-                    context, cursorDate, machineCode, batchAllocatedMachineMap);
-            String unavailableReason = StringUtils.isNotEmpty(quotaReason) ? quotaReason
-                    : this.resolveJudgeCalendarUnavailableReason(context, cursorDate);
-            if (StringUtils.isEmpty(unavailableReason)) {
-                if (LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, cursorDate)) {
-                    return cursorDate;
-                }
-                LhPrecisionDatePolicy.recordDeferred(context, plan, cursorDate);
+            if (StringUtils.isEmpty(this.resolveJudgeDateUnavailableReason(context, cursorDate, plan,
+                    machineCode, batchAllocatedMachineMap, true))) {
+                return cursorDate;
             }
             cursorDate = LhScheduleTimeUtil.addDays(cursorDate, 1);
         }
         return null;
+    }
+
+    /**
+     * 校验单个执行日的物理额度、日历和维修互斥，并保留维修诊断。
+     *
+     * @param context 排程上下文
+     * @param date 候选执行日
+     * @param plan 年度精度计划
+     * @param machineCode 运行侧机台编码
+     * @param batchAllocatedMachineMap 尚未正式接受的批内物理机台预留
+     * @param forceDown 是否在强制精度区间内选日
+     * @return 日期不可用的原因，可用时为空
+     */
+    private String resolveJudgeDateUnavailableReason(LhScheduleContext context, Date date, LhPrecisionPlan plan,
+            String machineCode, Map<String, Set<String>> batchAllocatedMachineMap, boolean forceDown) {
+        String reason = this.resolveJudgeQuotaUnavailableReason(context, date, machineCode, batchAllocatedMachineMap);
+        if (StringUtils.isEmpty(reason)) {
+            reason = this.resolveJudgeCalendarUnavailableReason(context, date, machineCode, forceDown);
+        }
+        if (StringUtils.isEmpty(reason) && !LhPrecisionDatePolicy.isPrecisionAllowedOnDate(context, date)) {
+            LhPrecisionDatePolicy.recordDeferred(context, plan, date);
+            return "当日存在互斥的计划性维修";
+        }
+        return reason;
     }
 
     /**
@@ -2894,19 +2927,41 @@ public class LhMaintenanceScheduleService {
      *
      * @param context 排程上下文
      * @param targetDate 待检查的精度执行日
+     * @param machineCode 候选机台
+     * @param forceDown 是否已满足长期在机强制精度条件
      * @return 日历不可用原因；可用返回null
      */
-    private String resolveJudgeCalendarUnavailableReason(LhScheduleContext context, Date targetDate) {
+    private String resolveJudgeCalendarUnavailableReason(LhScheduleContext context, Date targetDate,
+                                                        String machineCode, boolean forceDown) {
         if (!this.isSundayAllowed(context) && this.isSunday(targetDate)) {
             return "周日不安排保养";
         }
         if (this.isLastDayOfMonth(targetDate) && !this.isMaintenanceOnInventoryDayAllowed(context)) {
-            return "月末盘点日不安排保养";
+            Date start = this.buildMaintenanceStartTime(context, targetDate);
+            Date end = LhScheduleTimeUtil.addHours(start, this.resolveMaintenanceDurationHours(context));
+            if (!forceDown || !this.hasPrecisionInventoryOverlap(context, machineCode, start, end)) {
+                return "月末盘点日不安排保养";
+            }
         }
         if (this.isHolidayOrHolidayBeforeDay(context, targetDate)) {
             return "节假日当天及节假日前限制天数内不安排保养";
         }
         return null;
+    }
+
+    /**
+     * 按机台现有盘点匹配优先级核对强制精度本体实际覆盖的停机。
+     *
+     * @param context 当前排程上下文
+     * @param machineCode 候选运行侧机台
+     * @param start 精度开始
+     * @param end 精度本体结束
+     * @return 有匹配的盘点与精度实际重叠
+     */
+    private boolean hasPrecisionInventoryOverlap(LhScheduleContext context, String machineCode, Date start, Date end) {
+        String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
+        return LhInventoryPlanMatcher.matchPhysicalStopPlans(context.getDevicePlanShutList(), physical).stream()
+                .anyMatch(plan -> LhRepairOverlapResolver.isPrecisionInventoryOverlap(plan, start, end));
     }
 
     /**
@@ -3020,36 +3075,6 @@ public class LhMaintenanceScheduleService {
     }
 
     /**
-     * 解析8点收尾规则下的首个候选执行日。
-     * <p>前SKU须在保养开始（默认08:00）前收尾：收尾不晚于当天保养开始时刻可用当天，
-     * 否则从下一自然日开始搜索。</p>
-     *
-     * @param context 排程上下文
-     * @param endingTime 物理机台最晚收尾时间
-     * @return 首个候选执行日零点
-     */
-    private Date resolveJudgeCandidateDate(LhScheduleContext context, Date endingTime) {
-        Date endingDate = LhScheduleTimeUtil.clearTime(endingTime);
-        Date maintenanceStartTime = this.buildMaintenanceStartTime(context, endingDate);
-        return endingTime.after(maintenanceStartTime)
-                ? LhScheduleTimeUtil.addDays(endingDate, 1) : endingDate;
-    }
-
-    /**
-     * 判断收尾时间是否落在早班或中班时段。
-     * <p>3天预警窗口外的普通精度只在夜班收尾（或无法识别为早中班的时刻）时触发，
-     * 防止早/中班收尾后保养占用整个夜班产能。</p>
-     *
-     * @param context 排程上下文
-     * @param endingTime 收尾时间
-     * @return true-早班或中班时段收尾
-     */
-    private boolean isEndingInDayOrAfternoonShift(LhScheduleContext context, Date endingTime) {
-        return LhScheduleTimeUtil.isMorningShift(context, endingTime)
-                || LhScheduleTimeUtil.isAfternoonShift(context, endingTime);
-    }
-
-    /**
      * 登记本批判定占用的每日台数额度（按物理机台去重）。
      *
      * @param batchAllocatedMachineMap 批内每日台数额度记账；单机调用传null时不登记
@@ -3139,7 +3164,8 @@ public class LhMaintenanceScheduleService {
                 startTime, "占用时长=" + durationHours + "小时，结束="
                         + PriorityTraceLogHelper.formatDateTime(endTime)
                         + "（首检由对应排程链路分配）",
-                triggerReason);
+                forceDown && this.hasPrecisionInventoryOverlap(context, machine.getMachineCode(), startTime, endTime)
+                        ? triggerReason + "，与本机09盘点重叠，停产按时间并集扣减" : triggerReason);
         return judgeDTO;
     }
 }

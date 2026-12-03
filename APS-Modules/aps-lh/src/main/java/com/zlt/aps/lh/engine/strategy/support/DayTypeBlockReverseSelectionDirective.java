@@ -22,6 +22,11 @@ public class DayTypeBlockReverseSelectionDirective implements Serializable {
     /** 反选所属业务日（T/T+1/T+2），用于跨天重新检测和日志对账 */
     private LocalDate scheduleDate;
 
+    /**
+     * 真实收尾共模反选可使用的未来增机需求日。
+     */
+    private LocalDate expansionDemandDate;
+
     /** 反选机台编码 */
     private String machineCode;
 

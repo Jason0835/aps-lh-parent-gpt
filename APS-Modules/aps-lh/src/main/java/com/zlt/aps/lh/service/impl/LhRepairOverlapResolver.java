@@ -3,6 +3,7 @@ package com.zlt.aps.lh.service.impl;
 import com.zlt.aps.lh.api.domain.dto.MachineMaintenanceWindowDTO;
 import com.zlt.aps.lh.api.enums.MachineStopTypeEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanTimeline;
 import com.zlt.aps.lh.engine.strategy.support.RepairPlanResult;
 import com.zlt.aps.lh.engine.strategy.support.RepairPlanRuntimeState;
 import com.zlt.aps.lh.util.LhInventoryPlanMatcher;
@@ -182,6 +183,35 @@ public final class LhRepairOverlapResolver {
      */
     public static RepairPlanResult resolvePrecisionPreparation(LhScheduleContext context,
             String physicalMachineCode, Date start, Date readyTime) {
+        return resolvePrecisionPreparation(context, physicalMachineCode, start, readyTime, null);
+    }
+
+    /**
+     * 从独立精度安排读取本体区间，试算与正式接受共享强制精度身份。
+     *
+     * @param context 排程上下文
+     * @param timeline 本次接受或复核的设备安排
+     * @param readyTime 对应阶段需要检查的准备或恢复边界
+     * @return 物理机台停机组合判定
+     */
+    static RepairPlanResult resolvePrecisionPreparation(LhScheduleContext context, EquipmentPlanTimeline timeline,
+            Date readyTime) {
+        return resolvePrecisionPreparation(context, timeline.getPhysicalMachineCode(), timeline.getMaintenanceStartTime(),
+                readyTime, timeline.isForceDown() ? timeline.getMaintenanceEndTime() : null);
+    }
+
+    /**
+     * 按实际停机来源解析精度准备边界。仅强制精度本体相交的盘点可并行，盘点结束无需追加预热。
+     *
+     * @param context 排程上下文
+     * @param physicalMachineCode 精度所属机台
+     * @param start 精度或准备开始时间
+     * @param readyTime 已知准备完成时间
+     * @param forcedPrecisionEnd 强制精度本体结束时间，普通精度及切换组合传空
+     * @return 停机组合判定及最早恢复时间
+     */
+    static RepairPlanResult resolvePrecisionPreparation(LhScheduleContext context, String physicalMachineCode,
+            Date start, Date readyTime, Date forcedPrecisionEnd) {
         RepairPlanResult result = new RepairPlanResult();
         result.setPhysicalMachineCode(LhSingleControlMachineUtil.resolvePhysicalMachineCode(physicalMachineCode));
         result.setProductionNotBefore(RepairPlanRuntimeState.copyDate(readyTime));
@@ -195,6 +225,13 @@ public final class LhRepairOverlapResolver {
         Date combinedReady = readyTime;
         for (MdmDevicePlanShut plan : plans) {
             if (!overlaps(start, combinedReady, plan.getBeginDate(), plan.getEndDate())) {
+                continue;
+            }
+            if (isPrecisionInventoryOverlap(plan, start, forcedPrecisionEnd)) {
+                result.setOverlapStatus(RepairPlanResult.OverlapStatus.SUPPORTED);
+                if (plan.getEndDate().after(combinedReady)) {
+                    combinedReady = plan.getEndDate();
+                }
                 continue;
             }
             if (!MachineStopTypeEnum.PLANNED_REPAIR.getCode().equals(plan.getMachineStopType())) {
@@ -211,8 +248,25 @@ public final class LhRepairOverlapResolver {
             result.setOverlapStatus(RepairPlanResult.OverlapStatus.SUPPORTED);
         }
         result.setProductionNotBefore(RepairPlanRuntimeState.copyDate(combinedReady));
-        result.setReason("维修及精度、切换按实际准备完成时刻取最晚值，公共首检仅执行一次");
+        if (result.getOverlapStatus() == RepairPlanResult.OverlapStatus.SUPPORTED && result.getSourcePlans().isEmpty()) {
+            result.setReason("强制精度与盘点并行，恢复取盘点和精度准备的较晚结束");
+        } else {
+            result.setReason("维修及精度、切换按实际准备完成时刻取最晚值，公共首检仅执行一次");
+        }
         return result;
+    }
+
+    /**
+     * 判断已匹配到物理机台的盘点是否与强制精度本体真正相交。
+     *
+     * @param plan 匹配后的停机来源
+     * @param start 精度本体开始
+     * @param end 强制精度本体结束，普通精度传空
+     * @return 两个有效区间有交集时允许并行
+     */
+    static boolean isPrecisionInventoryOverlap(MdmDevicePlanShut plan, Date start, Date end) {
+        return LhInventoryOverlapResolver.isInventory(plan)
+                && overlaps(start, end, plan.getBeginDate(), plan.getEndDate());
     }
 
     /**

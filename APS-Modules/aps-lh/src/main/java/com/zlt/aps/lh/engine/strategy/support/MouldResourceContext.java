@@ -10,6 +10,7 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.impl.ContinuationSandBlastRecoveryService;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.util.LhMouldCodeUtil;
+import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.HistoricalMouldCleaningTransferSupport;
 import com.zlt.aps.lh.util.CleaningDispositionResolver;
 import com.zlt.aps.lh.util.MouldStatusUtil;
@@ -558,6 +559,11 @@ public class MouldResourceContext {
                 || !scheduleContext.matchesPreviousAlternateAfterMaterial(event.getPlan(), materialCode, sku.getProductStatus()))) {
             event = null;
         }
+        // 配对侧只借本侧指令确认原模前料；精确重放、资源领取仍由当前主侧事件控制。
+        PreviousAlternatePlanReleaseEvent relationEvent = event;
+        if (relationEvent == null && !excluded.isEmpty() && preference.getPlanId() != null) {
+            relationEvent = this.resolvePairedPreparationEvent(sku, machineCode, preference.getPlanId(), original);
+        }
         List<String> replayMoulds = scheduleContext.getPreviousAlternatePlannedMouldMap().get(machineCode);
         boolean fixed = HistoricalMouldCleaningTransferSupport.resolveCrossMachineSource(scheduleContext, machineCode) != null
                 || !CollectionUtils.isEmpty(replayMoulds) || StringUtils.isNotBlank(scheduleContext.getCleaningPlanRuntimeState().getActiveRecoverySourceMachineCode())
@@ -573,7 +579,7 @@ public class MouldResourceContext {
             if (!allocation.isAllowed() || !Collections.disjoint(excluded, allocation.getAllocatedMouldCodeList())) {
                 return Collections.emptyList();
             }
-            String action = this.canRetainTypeBlock(sku, machine, original, allocation.getAllocatedMouldCodeList(), event)
+            String action = this.canRetainTypeBlock(sku, machine, original, allocation.getAllocatedMouldCodeList(), relationEvent)
                     ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
             if (event != null && event.getExecutionPlan() != null) {
                 action = event.getExecutionPlan().getAction().getChangeMouldType();
@@ -621,7 +627,7 @@ public class MouldResourceContext {
             if (!seen.add(new LinkedHashSet<>(selected)) || !this.resolveExactAllocation(materialCode, machineCode, selected, resourceTime).isAllowed()) {
                 continue;
             }
-            String action = this.canRetainTypeBlock(sku, machine, original, selected, event)
+            String action = this.canRetainTypeBlock(sku, machine, original, selected, relationEvent)
                     ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
             candidates.add(this.selectionDecision(sku, machineCode, original, selected, action,
                     preference, resourceTime, "来源层级=" + tier + "；不可用指定模具已按资源及完整组约束排除"));
@@ -635,7 +641,7 @@ public class MouldResourceContext {
                 || MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(preference.getActionType()))
                 && original.size() == required && Collections.disjoint(original, excluded)
                 && this.resolveExactAllocation(materialCode, machineCode, new ArrayList<>(original), resourceTime).isAllowed()) {
-            String action = this.canRetainTypeBlock(sku, machine, original, new ArrayList<>(original), event)
+            String action = this.canRetainTypeBlock(sku, machine, original, new ArrayList<>(original), relationEvent)
                     ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
             MouldSelectionDecision originalDecision = this.selectionDecision(sku, machineCode, original,
                     new ArrayList<>(original), action, preference, resourceTime, "完整原组合法回退");
@@ -650,6 +656,44 @@ public class MouldResourceContext {
         }
         candidates.sort(preference::compare);
         return candidates;
+    }
+
+    /**
+     * 按已匹配且未消费的本侧计划，确认同班整机承接的真实前料或后料待准备身份。
+     *
+     * @param sku 指定后物料及状态
+     * @param machineCode 配对侧运行机台
+     * @param planId 配对侧模具偏好已核对的历史计划编号
+     * @param original 本侧实际完整装机组
+     * @return 本侧仍保留历史原模的准备事件，条件不符时返回空
+     */
+    private PreviousAlternatePlanReleaseEvent resolvePairedPreparationEvent(SkuScheduleDTO sku, String machineCode,
+            Long planId, Set<String> original) {
+        PreviousAlternatePlanReleaseEvent primary = scheduleContext.getActivePreviousAlternateEvent();
+        if (primary == null || primary.getPlannedShiftStartTime() == null
+                || !scheduleContext.isPreviousAlternateAction(sku, primary.getMachineCode())
+                || !machineCode.equals(LhSingleControlMachineUtil.resolvePairMachineCode(primary.getMachineCode()))) {
+            return null;
+        }
+        PreviousAlternatePlanReleaseEvent pair = scheduleContext.getPreviousAlternateReleaseEventMap().get(machineCode);
+        if (pair == null || pair.getPlan() == null || !planId.equals(pair.getPlan().getId())
+                || !primary.getPlannedShiftStartTime().equals(pair.getPlannedShiftStartTime())
+                || pair.isOriginalMouldsTransferred() || !original.equals(pair.getOriginalMouldCodes())) {
+            return null;
+        }
+        PreviousAlternatePlanReleaseEvent.ProductionRole role = pair.resolveProductionRole();
+        if (role != PreviousAlternatePlanReleaseEvent.ProductionRole.AFTER_MATERIAL_PREPARATION
+                && role != PreviousAlternatePlanReleaseEvent.ProductionRole.BEFORE_MATERIAL_PRODUCTION) {
+            return null;
+        }
+        // 普通整机提交只在配对结果上登记前料展示来源，也代表本侧已执行过该指令。
+        for (LhScheduleResult assigned : scheduleContext.getMachineAssignmentMap()
+                .getOrDefault(machineCode, Collections.emptyList())) {
+            if (scheduleContext.getPreviousAlternateBeforeMaterialSourceMap().get(assigned) == pair.getPlan()) {
+                return null;
+            }
+        }
+        return pair;
     }
 
     /**

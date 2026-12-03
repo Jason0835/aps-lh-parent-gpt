@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.FormalNewSurplusRule;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchRuntimeState;
 import com.zlt.aps.lh.engine.strategy.support.ScheduleResultSceneTypeSupport;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchFirstShiftQuantityPolicy;
@@ -21,6 +22,7 @@ import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.StructureEndingAlignmentService;
 import com.zlt.aps.lh.component.TargetScheduleQtyResolver;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.DailyMachineExpansionPlanner;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftRemarkRuntime;
 import com.zlt.aps.lh.engine.factory.ScheduleStrategyFactory;
 import com.zlt.aps.lh.engine.strategy.ICapacityCalculateStrategy;
@@ -332,6 +334,20 @@ public class LhNextShiftNewPlanService {
             }
             isolatedContext.setAfternoonFirstInspectionBaseline(Collections.unmodifiableMap(baseline));
         }
+        // 班次9清空原结果前，只为已提前兑现的增机需求冻结物理机集合，不生成虚拟产量。
+        Map<String, Set<String>> endingBaseline = new LinkedHashMap<>();
+        if (!sourceContext.getEndingTypeBlockDemandDates().isEmpty()) {
+            for (SkuScheduleDTO source : sourceSkuCopyMap.keySet()) {
+                Set<String> committed = DailyMachineExpansionPlanner.endingTypeBlockBaseline(sourceContext, source,
+                        this.toLocalDate(sourceEndingShift.getWorkDate()), targetBusinessDate);
+                if (!committed.isEmpty()) {
+                    endingBaseline.put(MonthPlanDateResolver.buildMaterialStatusKey(source.getMaterialCode(),
+                            StringUtils.defaultIfEmpty(source.getProductStatus(), FORMAL_PRODUCT_STATUS)), committed);
+                }
+            }
+        }
+        isolatedContext.setNextShiftEndingTypeBlockBaseline(endingBaseline);
+        isolatedContext.setEndingTypeBlockDemandDates(new IdentityHashMap<>());
         isolatedContext.setScheduleResultList(new ArrayList<LhScheduleResult>());
         isolatedContext.setScheduleResultSourceSkuMap(
                 new IdentityHashMap<LhScheduleResult, SkuScheduleDTO>());
@@ -606,6 +622,9 @@ public class LhNextShiftNewPlanService {
             LocalDate poolDate = context.getNextShiftNewPlanPoolDateMap().get(skuKey);
             if (Objects.isNull(poolDate) || poolDate.isBefore(baseDate.plusDays(FIRST_POOL_DAY_OFFSET))
                     || poolDate.isAfter(baseDate.plusDays(LAST_POOL_DAY_OFFSET))) {
+                continue;
+            }
+            if (FormalNewSurplusRule.blockedSurplus(context, sourceSku) != null) {
                 continue;
             }
             int remainingQty = this.resolveFinalRemainingQty(context, sourceSku, skuKey);

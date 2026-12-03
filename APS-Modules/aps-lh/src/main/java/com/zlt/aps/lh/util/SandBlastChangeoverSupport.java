@@ -2,6 +2,7 @@ package com.zlt.aps.lh.util;
 
 import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
+import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
@@ -59,7 +60,7 @@ public final class SandBlastChangeoverSupport {
     }
 
     /**
-     * 按精确历史指令读取保留在机的喷砂窗口，仅供该次换活字块使用。
+     * 读取历史指定或已登记降模联合交接的原机喷砂窗口，后续切换沿用其自身首检。
      *
      * @param context 当前候选所在批次
      * @param sku 承接物料及状态
@@ -71,6 +72,11 @@ public final class SandBlastChangeoverSupport {
             SkuScheduleDTO sku, String machineCode, String scheduleType) {
         if (context == null || !ScheduleTypeEnum.TYPE_BLOCK.getCode().equals(scheduleType)) {
             return null;
+        }
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+        MachineCleaningWindowDTO parallel = context.getCleaningPlanRuntimeState().reductionTypeBlockWindow(machine);
+        if (parallel != null && sku != null && !StringUtils.equals(machine.getCurrentMaterialCode(), sku.getMaterialCode())) {
+            return parallel;
         }
         MachineCleaningWindowDTO window = context.getCleaningPlanRuntimeState()
                 .getRetainedTypeBlockSandBlasts().get(machineCode);

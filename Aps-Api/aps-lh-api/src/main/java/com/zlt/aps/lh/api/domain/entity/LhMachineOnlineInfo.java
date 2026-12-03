@@ -131,11 +131,13 @@ public class LhMachineOnlineInfo extends BaseEntity implements Serializable {
 
     /**
      * 班次编码
-     * <p>MES侧同步中间表新增字段，MES存储口径：01早班、02中班、03夜班
+     * <p>MES侧同步中间表字段（必填），MES存储口径：01早班（白班）、02中班、03夜班
      * （注意：与APS三班字典 class_num_three_plan 的编码01夜班正好相反，本字段存MES原始值，不可用该字典反显）；
-     * APS从MES抓取时只抓班次为空或值为03（夜班）的数据，01/02班次数据不落APS库</p>
+     * 2026-11-25起MES从持续推送改为固定批次推送：6点日常批次SHIFT_CODE='03'（夜班）、
+     * 14点快照批次SHIFT_CODE='01'（白班），两批数据同表同日并存、以本字段区分互不覆盖；
+     * 历史日常行（持续推送时期）本字段可能为NULL，日常同步的取数与删除范围均兼容NULL</p>
      */
-    @ApiModelProperty(value = "班次编码", name = "shiftCode")
+    @ApiModelProperty(value = "班次编码（01早班/02中班/03夜班，MES批次区分字段）", name = "shiftCode")
     @TableField(value = "SHIFT_CODE")
     private String shiftCode;
 }

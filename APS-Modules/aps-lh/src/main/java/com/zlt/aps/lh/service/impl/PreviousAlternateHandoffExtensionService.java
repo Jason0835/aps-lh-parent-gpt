@@ -13,6 +13,7 @@ import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.DayScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftRemarkRuntime;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftDelayReason;
@@ -290,6 +291,8 @@ public class PreviousAlternateHandoffExtensionService {
     private boolean trySlotsWithEvidence(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event, Date earliest,
             BiPredicate<PreviousAlternatePlanReleaseEvent, Date> release,
             BiPredicate<PreviousAlternatePlanReleaseEvent, DayScheduleContext> attempt) {
+        // 原定未来的动作受首日保护，前料真实释放时间仍参与取晚。
+        earliest = NewProductionDateAdmissionPolicy.alignHistoricalStart(context, event.getPlan(), earliest);
         for (LhShiftConfigVO shift : context.getScheduleWindowShifts()) {
             if ((!shift.isMorningShift() && !shift.isAfternoonShift())
                     || !shift.getShiftEndDateTime().after(earliest)) {

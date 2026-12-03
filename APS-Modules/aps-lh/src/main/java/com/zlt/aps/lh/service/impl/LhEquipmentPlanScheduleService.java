@@ -8,8 +8,10 @@ import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.PrecisionMaintenanceJudgeDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhPrecisionPlan;
+import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationEndingAllocationSnapshot;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationMachineFinishPlan;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationSurplusCompletionSupport;
@@ -17,6 +19,7 @@ import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanArrangement;
 import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanRuntimeState;
 import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanTimeline;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
+import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
@@ -36,6 +39,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import javax.annotation.Resource;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -77,7 +81,7 @@ public class LhEquipmentPlanScheduleService {
     }
 
     /**
-     * 续作收口后复评真实收尾，先撤销普通余量完成依据已经失效的自然精度安排。
+     * 续作收口后复评真实收尾，先撤销普通余量或历史承接依据已经失效的自然精度安排。
      * 普通零判定不撤销其他有效安排，强制精度继续沿原规则执行。
      *
      * @param context 已提交当前生产事实的上下文
@@ -87,7 +91,7 @@ public class LhEquipmentPlanScheduleService {
         if (context.isTimedMachineOffLoadPreview() || context.isNewSpecProposalPreview()) {
             return false;
         }
-        boolean changed = this.revokeUnfinishedSurplusArrangements(context);
+        boolean changed = this.revokeInvalidNaturalArrangements(context);
         changed = this.restoreUnboundParallelInspections(context) || changed;
         changed = this.evaluateChangedInputs(context, false) || changed;
         if (changed && context.isContinuousDailyQuotaSynced() && this.hasUnreconciledForceConstraint(context)) {
@@ -257,7 +261,8 @@ public class LhEquipmentPlanScheduleService {
         for (MachineScheduleDTO side : this.physicalMachines(context, timeline.getPhysicalMachineCode())) {
             side.getMaintenanceWindowList().replaceAll(window -> Objects.nonNull(window) && window.isEquipmentPlanManaged()
                     && Objects.equals(window.getPrecisionPlanId(), timeline.getPrecisionPlanId())
-                    ? timeline.toMaintenanceWindow(side.getMachineCode()) : window);
+                    ? timeline.toMaintenanceWindow(side.getMachineCode(), context.getParamIntValue(
+                            LhScheduleParamConstant.PRECISION_PLAN_FIXED_QTY, LhScheduleConstant.PRECISION_PLAN_FIXED_QTY)) : window);
         }
         context.getEquipmentPlanRuntimeState().getArrangementMap().put(timeline.getPrecisionPlanId(),
                 arrangement.withTimeline(timeline, reason));
@@ -336,7 +341,9 @@ public class LhEquipmentPlanScheduleService {
         Set<String> changedPhysicalMachines = new LinkedHashSet<>();
         for (MachineScheduleDTO machine : machines) {
             String physicalMachine = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machine.getMachineCode());
-            if (this.hasEffectiveArrangement(context, physicalMachine)
+            // 额度变化不重开已失去的普通机会，提前跳过收尾事实及占用指纹的扫描。
+            if (state.isOrdinaryOpportunityClosed(physicalMachine)
+                    || this.hasEffectiveArrangement(context, physicalMachine)
                     || (beforeCommit && !maintenanceScheduleService.shouldCheckLongOnlineMaintenance(context, machine))) {
                 continue;
             }
@@ -350,6 +357,12 @@ public class LhEquipmentPlanScheduleService {
             // 指纹按运行态机台保存，判定结果按物理归集，避免L/R的0覆盖有效一侧。
             if (!Objects.equals(state.getInputVersionMap().get(machine.getMachineCode()), version)) {
                 changedPhysicalMachines.add(physicalMachine);
+                LhMouldChangePlan handoff = this.historicalPreparationPlan(context, machine.getMachineCode());
+                if (!beforeCommit && ending == null && handoff != null) {
+                    log.info("普通精度等待历史后料合规收尾, 工厂={}, 批次={}, 机台={}, 历史计划={}, 后料={}/{}",
+                            context.getFactoryCode(), context.getBatchNo(), machine.getMachineCode(), handoff.getId(),
+                            handoff.getAfterMaterialCode(), handoff.getProductStatus());
+                }
             }
         }
         // 任一侧事实变化时整台复评，仍由唯一判定入口按精度优先级选择有效计划主键。
@@ -368,7 +381,11 @@ public class LhEquipmentPlanScheduleService {
             PrecisionMaintenanceJudgeDTO decision = entry.getValue();
             state.getDecisionMap().put(entry.getKey(), EquipmentPlanRuntimeState.copyDecision(decision));
             if (decision.getDurationHours() <= 0) {
-                state.getPendingPhysicalMachines().add(entry.getKey());
+                if (decision.isOrdinaryOpportunityClosed()) {
+                    state.getPendingPhysicalMachines().remove(entry.getKey());
+                } else {
+                    state.getPendingPhysicalMachines().add(entry.getKey());
+                }
                 state.getCandidateTimelineMap().remove(entry.getKey());
                 continue;
             }
@@ -410,7 +427,8 @@ public class LhEquipmentPlanScheduleService {
                     context, remaining, predictions, confirmed)) {
                 String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(decision.getMachineCode());
                 PrecisionMaintenanceJudgeDTO previous = physicalDecisions.get(physical);
-                if (Objects.isNull(previous) || (previous.getDurationHours() <= 0 && decision.getDurationHours() > 0)) {
+                // L/R 中仅一侧代表实际判定；占位零结果不能覆盖该侧的终止结论。
+                if (previous == null || decision.getDurationHours() > 0 || decision.isOrdinaryOpportunityClosed()) {
                     physicalDecisions.put(physical, decision);
                 }
             }
@@ -429,8 +447,14 @@ public class LhEquipmentPlanScheduleService {
                 }
                 if (StringUtils.isNotBlank(reason)) {
                     rejected.add(entry.getKey());
+                    decision.setOrdinaryOpportunityClosed(!decision.isForceDown());
                     state.getDecisionMap().put(entry.getKey(), EquipmentPlanRuntimeState.copyDecision(decision));
-                    state.getPendingPhysicalMachines().add(entry.getKey());
+                    if (decision.isOrdinaryOpportunityClosed()) {
+                        state.getPendingPhysicalMachines().remove(entry.getKey());
+                        state.getCandidateTimelineMap().remove(entry.getKey());
+                    } else {
+                        state.getPendingPhysicalMachines().add(entry.getKey());
+                    }
                     this.recordUnsupported(context, entry.getKey(), reason);
                 }
             }
@@ -522,7 +546,8 @@ public class LhEquipmentPlanScheduleService {
      * @return 全部活跃侧均被证明后的最晚释放时间
      */
     private Date resolveConfirmedPhysicalEnding(LhScheduleContext context, MachineScheduleDTO machine) {
-        for (MachineScheduleDTO side : this.physicalMachines(context, machine.getMachineCode())) {
+        List<MachineScheduleDTO> sides = this.physicalMachines(context, machine.getMachineCode());
+        for (MachineScheduleDTO side : sides) {
             if (ContinuationSurplusCompletionSupport.hasUnfinishedContinuation(context, side)) {
                 return null;
             }
@@ -548,7 +573,94 @@ public class LhEquipmentPlanScheduleService {
                 return null;
             }
         }
-        return maintenanceScheduleService.resolvePhysicalKnownEndingTime(context, machine);
+        Date knownEnding = maintenanceScheduleService.resolvePhysicalKnownEndingTime(context, machine);
+        if (knownEnding == null) {
+            return null;
+        }
+        return this.resolveHistoricalPreparationEnding(context, this.historicalPreparationPlans(context, sides,
+                maintenanceScheduleService.resolveMaintenancePlan(context, machine.getMachineCode()).getId()),
+                knownEnding);
+    }
+
+    /**
+     * 取得本侧仍须核实后料生产的历史计划。
+     *
+     * @param context 本批历史交替事件
+     * @param machineCode 运行侧编码
+     * @return 后料待准备事件的来源计划，其他生产身份返回空
+     */
+    private LhMouldChangePlan historicalPreparationPlan(LhScheduleContext context, String machineCode) {
+        PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(machineCode);
+        return event != null && event.resolveProductionRole()
+                == PreviousAlternatePlanReleaseEvent.ProductionRole.AFTER_MATERIAL_PREPARATION
+                ? event.getPlan() : null;
+    }
+
+    /**
+     * 取物理机台上必须完成历史后料的运行侧及其正式计划。
+     *
+     * @param context 当前有效历史交替事件
+     * @param sides 同一物理机台上的各运行侧
+     * @param precisionPlanId 本轮候选年度精度计划主键
+     * @return 需确认指定生产结果的来源表
+     */
+    private Map<String, LhMouldChangePlan> historicalPreparationPlans(LhScheduleContext context,
+            List<MachineScheduleDTO> sides, Long precisionPlanId) {
+        // 已接受过的来源可越过局部交替作用域，防止撤销后立即使用同一旧释放时间重新挂窗。
+        EquipmentPlanArrangement prior = context.getEquipmentPlanRuntimeState().getArrangementMap().get(precisionPlanId);
+        Map<String, LhMouldChangePlan> plans = prior == null ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(prior.getHistoricalPlans());
+        for (MachineScheduleDTO side : sides) {
+            LhMouldChangePlan plan = this.historicalPreparationPlan(context, side.getMachineCode());
+            if (plan != null) {
+                plans.put(side.getMachineCode(), plan);
+            }
+        }
+        return plans;
+    }
+
+    /**
+     * 按指定来源核实后料的实际收尾。待准备、跨日尚有余量或任一运行侧缺少正量收尾结果时继续等待。
+     *
+     * @param context 含正式结果、历史来源及生产余额的上下文
+     * @param plans 各侧已冻结的指定后料来源
+     * @param knownEnding 已知的其他生产或释放边界
+     * @return 整机最晚真实收尾时刻，后料事实不足时返回空，由普通精度判定统一校验时刻
+     */
+    private Date resolveHistoricalPreparationEnding(LhScheduleContext context, Map<String, LhMouldChangePlan> plans,
+            Date knownEnding) {
+        Date latest = knownEnding;
+        for (Map.Entry<String, LhMouldChangePlan> entry : plans.entrySet()) {
+            LhMouldChangePlan plan = entry.getValue();
+            String skuKey = MonthPlanDateResolver.buildMaterialStatusKey(
+                    plan.getAfterMaterialCode(), plan.getProductStatus());
+            if (!Integer.valueOf(0).equals(context.getSkuProductionRemainingQtyMap().get(skuKey))) {
+                return null;
+            }
+            // 预演恢复、同料旧行和其他机台上的承接均不能证明本侧指定生产段已经结束。
+            boolean hasProduction = false;
+            for (LhScheduleResult row : context.getScheduleResultList()) {
+                if (!entry.getKey().equals(row.getLhMachineCode())
+                        || context.getPreviousAlternateResultPlanMap().get(row) != plan
+                        || !context.matchesPreviousAlternateAfterMaterial(plan, row.getMaterialCode(), row.getProductStatus())) {
+                    continue;
+                }
+                int lastShift = ShiftFieldUtil.resolveLastPlannedShiftIndex(row);
+                if (lastShift <= 0) {
+                    continue;
+                }
+                hasProduction = true;
+                Date productionEnd = ShiftFieldUtil.getShiftEndTime(row, lastShift);
+                if (!"1".equals(row.getIsEnd()) || productionEnd == null || row.getSpecEndTime() == null) {
+                    return null;
+                }
+                latest = this.later(latest, this.later(productionEnd, row.getSpecEndTime()));
+            }
+            if (!hasProduction) {
+                return null;
+            }
+        }
+        return latest;
     }
 
     /**
@@ -567,9 +679,9 @@ public class LhEquipmentPlanScheduleService {
             return;
         }
         this.registerAcceptedTimeline(context, timeline);
-        RepairPlanResult repair = LhRepairOverlapResolver.resolvePrecisionPreparation(context,
-                timeline.getPhysicalMachineCode(), timeline.getMaintenanceStartTime(), timeline.getMaintenanceReadyTime());
-        if (repair.getOverlapStatus() == RepairPlanResult.OverlapStatus.SUPPORTED) {
+        RepairPlanResult repair = LhRepairOverlapResolver.resolvePrecisionPreparation(context, timeline,
+                timeline.getMaintenanceReadyTime());
+        if (!repair.getSourcePlans().isEmpty() && repair.getOverlapStatus() == RepairPlanResult.OverlapStatus.SUPPORTED) {
             PriorityTraceLogHelper.appendProcessLog(context, "维修精度并行准备时间轴",
                     "批次=" + context.getBatchNo() + "，物理机台=" + timeline.getPhysicalMachineCode()
                             + "，精度计划主键=" + timeline.getPrecisionPlanId()
@@ -588,7 +700,8 @@ public class LhEquipmentPlanScheduleService {
      */
     private void registerAcceptedTimeline(LhScheduleContext context, EquipmentPlanTimeline timeline) {
         for (MachineScheduleDTO side : this.physicalMachines(context, timeline.getPhysicalMachineCode())) {
-            side.getMaintenanceWindowList().add(timeline.toMaintenanceWindow(side.getMachineCode()));
+            side.getMaintenanceWindowList().add(timeline.toMaintenanceWindow(side.getMachineCode(), context.getParamIntValue(
+                    LhScheduleParamConstant.PRECISION_PLAN_FIXED_QTY, LhScheduleConstant.PRECISION_PLAN_FIXED_QTY)));
             side.setHasMaintenancePlan(true);
             side.setMaintenancePlanTime(LhScheduleTimeUtil.clearTime(timeline.getMaintenanceStartTime()));
         }
@@ -599,11 +712,16 @@ public class LhEquipmentPlanScheduleService {
         machines.add(timeline.getPhysicalMachineCode());
         context.getDailyMaintenanceCountMap().put(dateKey, machines.size() + legacyCount);
         EquipmentPlanRuntimeState state = context.getEquipmentPlanRuntimeState();
+        List<LhScheduleResult> sources = context.getScheduleResultList().stream().filter(result -> StringUtils.equals(
+                timeline.getPhysicalMachineCode(), LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode())))
+                .collect(Collectors.toList());
+        MachineScheduleDTO source = context.getMachineScheduleMap().get(timeline.getSourceMachineCode());
+        Map<String, LhMouldChangePlan> historicalPlans = timeline.isForceDown() ? Collections.emptyMap()
+                : this.historicalPreparationPlans(context, this.physicalMachines(context, timeline.getPhysicalMachineCode()),
+                        timeline.getPrecisionPlanId());
+        Date independentEnding = this.resolveIndependentEnding(context, source, historicalPlans, sources);
         state.getArrangementMap().put(timeline.getPrecisionPlanId(), new EquipmentPlanArrangement(
-                timeline, EquipmentPlanArrangement.Status.ACCEPTED, "单场景时间计划正式接受",
-                context.getScheduleResultList().stream().filter(result -> StringUtils.equals(
-                        timeline.getPhysicalMachineCode(), LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode())))
-                        .collect(Collectors.toList())));
+                timeline, EquipmentPlanArrangement.Status.ACCEPTED, "单场景时间计划正式接受", sources, independentEnding, historicalPlans));
         state.getPendingPhysicalMachines().remove(timeline.getPhysicalMachineCode());
         state.constraintsChanged();
         PriorityTraceLogHelper.appendProcessLog(context, "精准计划最终安排",
@@ -614,6 +732,33 @@ public class LhEquipmentPlanScheduleService {
                         + "，上胶囊及预热完成=" + LhScheduleTimeUtil.formatDateTime(timeline.getMaintenanceReadyTime())
                         + "，首检=待明确SKU后按当班参数分配"
                         + "，强制精度=" + timeline.isForceDown());
+    }
+
+    /**
+     * 冻结普通精度接受时独立于历史承接的最晚释放时刻，供后料延长或回裁后重新比较。
+     *
+     * @param context 当前已确认的物理机台状态
+     * @param source 判定来源运行侧
+     * @param historicalPlans 本次需要确认收尾的交替来源
+     * @param sources 接受时在该物理机台上的结果
+     * @return 独立释放时刻，后料本身提供最晚边界或无需冻结时返回空
+     */
+    private Date resolveIndependentEnding(LhScheduleContext context, MachineScheduleDTO source,
+            Map<String, LhMouldChangePlan> historicalPlans, List<LhScheduleResult> sources) {
+        if (source == null || historicalPlans.isEmpty()) {
+            return null;
+        }
+        Date knownEnding = maintenanceScheduleService.resolvePhysicalKnownEndingTime(context, source);
+        if (knownEnding != null) {
+            for (LhScheduleResult row : sources) {
+                LhMouldChangePlan plan = historicalPlans.get(row.getLhMachineCode());
+                if (plan != null && context.getPreviousAlternateResultPlanMap().get(row) == plan
+                        && knownEnding.equals(row.getSpecEndTime())) {
+                    return null;
+                }
+            }
+        }
+        return knownEnding;
     }
 
     /**
@@ -683,33 +828,43 @@ public class LhEquipmentPlanScheduleService {
             return false;
         }
         arrangements.forEach(arrangement -> this.revokeArrangement(context,
-                arrangement.getTimeline().getPrecisionPlanId(), "历史交接后普通余量未完成，恢复原机续作"));
+                arrangement.getTimeline().getPrecisionPlanId(), "历史交接后自然收尾依据失效，恢复机台排程"));
         return true;
     }
 
     /**
-     * 在复评和保存前复核已有自然安排，不能因安排已接受而跳过整组完成依据的变化。
+     * 在复评及保存前核对普通余量和历史后料的自然收尾依据，并撤销已失效的安排。
      *
      * @param context 当前最终有效生产及精度安排
      * @return 是否撤销了失效的自然精度
      * @throws IllegalStateException 失效安排已有正式消费者，无法脱离原生产恢复边界撤销
      */
-    private boolean revokeUnfinishedSurplusArrangements(LhScheduleContext context) {
-        Set<String> arranged = context.getEquipmentPlanRuntimeState().getArrangementMap().values().stream()
-                .filter(EquipmentPlanArrangement::isEffective)
-                .filter(arrangement -> !arrangement.getTimeline().isForceDown())
-                .map(arrangement -> arrangement.getTimeline().getPhysicalMachineCode()).collect(Collectors.toSet());
-        if (arranged.isEmpty()) {
-            return false;
+    private boolean revokeInvalidNaturalArrangements(LhScheduleContext context) {
+        Set<String> machines = new LinkedHashSet<>();
+        for (EquipmentPlanArrangement arrangement : context.getEquipmentPlanRuntimeState().getArrangementMap().values()) {
+            EquipmentPlanTimeline timeline = arrangement.getTimeline();
+            if (!arrangement.isEffective() || timeline.isForceDown()) {
+                continue;
+            }
+            List<MachineScheduleDTO> sides = this.physicalMachines(context, timeline.getPhysicalMachineCode());
+            boolean unfinished = sides.stream().anyMatch(side ->
+                    ContinuationSurplusCompletionSupport.hasUnfinishedContinuation(context, side));
+            // 清洗停机提供独立机会，只有依赖自然收尾的安排才核对指定后料。
+            if (!unfinished && !this.isCleaningInspectionManaged(context, timeline.getPrecisionPlanId())
+                    && !arrangement.getHistoricalPlans().isEmpty()) {
+                Date independentEnding = arrangement.getIndependentEnding();
+                Date ending = this.resolveHistoricalPreparationEnding(context, arrangement.getHistoricalPlans(),
+                        independentEnding == null ? context.getScheduleDate() : independentEnding);
+                unfinished = ending == null || !ending.before(timeline.getMaintenanceStartTime())
+                        || !LhScheduleTimeUtil.isSameDay(ending, timeline.getMaintenanceStartTime());
+            }
+            if (unfinished) {
+                machines.add(timeline.getPhysicalMachineCode());
+            }
         }
-        Set<String> machines = context.getMachineScheduleMap().values().stream()
-                .filter(machine -> arranged.contains(
-                        LhSingleControlMachineUtil.resolvePhysicalMachineCode(machine.getMachineCode())))
-                .filter(machine -> ContinuationSurplusCompletionSupport.hasUnfinishedContinuation(context, machine))
-                .map(MachineScheduleDTO::getMachineCode).collect(Collectors.toSet());
         long version = context.getEquipmentPlanRuntimeState().getConstraintVersion();
         if (!this.revokeNaturalPrecisionForContinuation(context, machines)) {
-            throw new IllegalStateException("普通余量未完成的失效精度已有正式消费，必须恢复原交接尝试");
+            throw new IllegalStateException("自然收尾依据失效的精度已有正式消费，必须恢复原交接尝试");
         }
         return version != context.getEquipmentPlanRuntimeState().getConstraintVersion();
     }
@@ -721,7 +876,7 @@ public class LhEquipmentPlanScheduleService {
      * @return 按有效判定主键去重的安排日期
      */
     public Map<Long, Date> finalizeArrangements(LhScheduleContext context) {
-        this.revokeUnfinishedSurplusArrangements(context);
+        this.revokeInvalidNaturalArrangements(context);
         this.restoreUnboundParallelInspections(context);
         Map<Long, Date> result = new LinkedHashMap<>();
         for (EquipmentPlanArrangement arrangement : new ArrayList<>(
@@ -810,8 +965,9 @@ public class LhEquipmentPlanScheduleService {
                 Integer quantity = ShiftFieldUtil.getShiftPlanQty(result, shift.getShiftIndex());
                 Date start = ShiftFieldUtil.getShiftStartTime(result, shift.getShiftIndex());
                 Date end = ShiftFieldUtil.getShiftEndTime(result, shift.getShiftIndex());
-                if (Objects.isNull(quantity) || quantity <= 0 || !this.overlaps(start, end,
-                        timeline.getMaintenanceStartTime(), timeline.getProductionResumeTime())) {
+                if (Objects.isNull(quantity) || quantity <= 0 || start == null || end == null
+                        || !this.overlaps(shift.getShiftStartDateTime(), shift.getShiftEndDateTime(),
+                                timeline.getMaintenanceStartTime(), timeline.getProductionResumeTime())) {
                     continue;
                 }
                 if (Objects.isNull(sku)) {
@@ -820,9 +976,7 @@ public class LhEquipmentPlanScheduleService {
                             shift.getShiftIndex(), quantity);
                     continue;
                 }
-                int baseCapacity = ShiftCapacityResolverUtil.resolveActualShiftPlanQty(
-                        ShiftCapacityResolverUtil.resolveRuntimeShiftCapacity(context, machine, sku.getShiftCapacity()),
-                        shift, ShiftCapacityResolverUtil.resolveOddShiftCapacityPlusShiftType(context), result.getScheduleType());
+                int baseCapacity = ShiftCapacityResolverUtil.resolveRuntimeShiftCapacity(context, machine, sku.getShiftCapacity());
                 int normalCapacity = ShiftCapacityResolverUtil.resolveShiftCapacityWithDowntime(
                         context.getDevicePlanShutList(), machine.getCleaningWindowList(), windows,
                         machine.getMachineCode(), start, end, baseCapacity, sku.getLhTimeSeconds(),
@@ -830,6 +984,7 @@ public class LhEquipmentPlanScheduleService {
                         ShiftCapacityResolverUtil.resolveShiftDurationSeconds(shift),
                         context.getParamIntValue(LhScheduleParamConstant.DRY_ICE_LOSS_QTY, LhScheduleConstant.DRY_ICE_LOSS_QTY),
                         context.getParamIntValue(LhScheduleParamConstant.DRY_ICE_DURATION_HOURS, LhScheduleConstant.DRY_ICE_DURATION_HOURS),
+                        shift, ShiftCapacityResolverUtil.resolveOddShiftCapacityPlusShiftType(context), result.getScheduleType(),
                         context.getParamIntValue(LhScheduleParamConstant.PLANNED_REPAIR_FIXED_QTY, LhScheduleConstant.PLANNED_REPAIR_FIXED_QTY));
                 int inspectionQty = inspectionQuantities.getOrDefault(shift.getShiftIndex(), 0);
                 if (quantity > normalCapacity + inspectionQty) {
@@ -871,7 +1026,7 @@ public class LhEquipmentPlanScheduleService {
         Date start = timeline.getMaintenanceStartTime();
         Date end = timeline.getProductionResumeTime();
         RepairPlanResult repairOverlap = LhRepairOverlapResolver.resolvePrecisionPreparation(
-                context, timeline.getPhysicalMachineCode(), start, end);
+                context, timeline, end);
         if (repairOverlap.getOverlapStatus() == RepairPlanResult.OverlapStatus.UNSUPPORTED) {
             return repairOverlap.getReason();
         }

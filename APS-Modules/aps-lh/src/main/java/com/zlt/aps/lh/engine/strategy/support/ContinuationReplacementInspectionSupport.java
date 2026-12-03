@@ -186,7 +186,7 @@ public final class ContinuationReplacementInspectionSupport {
      * @param event 完整置换事件
      * @return 物理机台、来源计划、开始时刻及物料状态组成的键
      */
-    private static String buildEventKey(String machineCode, MachineCleaningWindowDTO event) {
+    static String buildEventKey(String machineCode, MachineCleaningWindowDTO event) {
         return LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode) + "|" + event.getSourcePlanId()
                 + "|" + event.getCleanStartTime().getTime() + "|" + event.getContinuationMaterialCode()
                 + "|" + event.getContinuationProductStatus();

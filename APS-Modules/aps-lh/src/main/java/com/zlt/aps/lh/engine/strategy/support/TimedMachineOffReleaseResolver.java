@@ -52,7 +52,11 @@ public final class TimedMachineOffReleaseResolver {
             }
         }
         Date available = Objects.nonNull(completed) ? completed : zeroQuantityAvailableTime;
-        if (request.isReductionProductionAllocated() && !request.isReleasedOnCompletion()) {
+        if (ruleDecision.getEarlyReleaseStart() != null) {
+            if (completed == null || completed.before(ruleDecision.getEarlyReleaseStart())) {
+                available = ruleDecision.getEarlyReleaseStart();
+            }
+        } else if (request.isReductionProductionAllocated() && !request.isReleasedOnCompletion()) {
             // 停产后的空闲不能提前使用换模名额，无可用节点时保留至窗口末。
             Date handoff = Objects.nonNull(ruleDecision.getRuleOffMachineTime())
                     ? ruleDecision.getRuleOffMachineTime() : ruleDecision.getOccupancyEndTime();
@@ -60,8 +64,12 @@ public final class TimedMachineOffReleaseResolver {
                 available = handoff;
             }
         }
-        Date released = request.getProfile().physicalReadyTime(available, ruleDecision.getRuleOffMachineTime());
+        Date released = request.getProfile().physicalReadyTime(available, ruleDecision.getRuleOffMachineTime(),
+                request.getHistoricalSandBlastWindows());
         OffMachineDecision resolved = BeanUtil.copyProperties(ruleDecision, OffMachineDecision.class);
+        if (ruleDecision.getEarlyReleaseStart() != null) {
+            resolved.setRuleOffMachineTime(released);
+        }
         resolved.setScheduledQty(totalQuantity);
         resolved.setProductionEndTime(completed);
         Date windowEnd = shifts.stream().map(LhShiftConfigVO::getShiftEndDateTime)

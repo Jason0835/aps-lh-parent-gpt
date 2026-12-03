@@ -61,11 +61,12 @@ public class LhScheduleConfigResolver {
                         .eq(LhParams::getIsDelete, DeleteFlagEnum.NORMAL.getCode()));
         if (paramsList != null) {
             for (LhParams param : paramsList) {
-                // 首班上限及物流配置允许显式清空，缺少参数行时才启用各自业务默认值。
+                // 这些参数区分缺行和显式空值，加载时保留空记录。
                 if (StringUtils.isNotEmpty(param.getParamCode())
                         && (StringUtils.isNotEmpty(param.getParamValue())
                         || LhScheduleParamConstant.FIRST_SHIFT_PLAN_QTY_LIMIT.equals(param.getParamCode())
-                        || LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG.equals(param.getParamCode()))) {
+                        || LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG.equals(param.getParamCode())
+                        || LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED.equals(param.getParamCode()))) {
                     lhParamsMap.put(param.getParamCode(), param.getParamValue());
                 }
             }
@@ -92,6 +93,11 @@ public class LhScheduleConfigResolver {
         resolvedParamMap.put(LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG,
                 lhParamsMap.getOrDefault(LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG,
                         LhScheduleConstant.LIGHTWEIGHT_LOGISTICS_CONFIG));
+
+        if (lhParamsMap.containsKey(LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED)) {
+            resolvedParamMap.put(LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED,
+                    lhParamsMap.get(LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED));
+        }
 
         // 班次与时间窗口参数
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.NIGHT_START_HOUR, LhScheduleConstant.NIGHT_SHIFT_START_HOUR);
@@ -227,6 +233,9 @@ public class LhScheduleConfigResolver {
                 LhScheduleParamConstant.PRECISION_PRE_INSERT_MAX_QTY,
                 LhScheduleConstant.PRECISION_PRE_INSERT_MAX_QTY);
 
+        putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.PRECISION_PLAN_FIXED_QTY,
+                LhScheduleConstant.PRECISION_PLAN_FIXED_QTY, 0);
+
         // 精度计划与维修计划1天只能1台：默认是，沿用硫化参数统一加载机制。
         putStringValue(resolvedParamMap, lhParamsMap,
                 LhScheduleParamConstant.PRECISION_REPAIR_DAILY_EXCLUSIVE, "1");
@@ -266,6 +275,8 @@ public class LhScheduleConfigResolver {
                 LhScheduleConstant.NEW_SPEC_SHORTAGE_LOOK_AHEAD_DAYS, 1);
         putIntValue(resolvedParamMap, lhParamsMap, LhScheduleParamConstant.NEW_SPEC_SHORTAGE_ADD_MACHINE_THRESHOLD,
                 LhScheduleConstant.NEW_SPEC_SHORTAGE_ADD_MACHINE_THRESHOLD, 0);
+        this.putNonNegativeIntValue(resolvedParamMap, lhParamsMap,
+                LhScheduleParamConstant.FORMAL_NEW_MIN_SURPLUS_QTY, LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY);
         // 收尾小余量两个阈值必须进入同一批次配置快照，避免数据库配置只写入原始参数Map而未实际生效。
         putNonNegativeIntValue(resolvedParamMap, lhParamsMap,
                 LhScheduleParamConstant.CONTINUOUS_ENDING_SURPLUS_TOLERANCE_QTY,

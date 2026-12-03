@@ -321,6 +321,11 @@ public final class LhScheduleParamConstant {
     public static final String CLEANING_ONLINE_MOULD_CHECK_ENABLED = "SYS0308005";
 
     /**
+     * 精度计划执行日固定计划量，按物理机台配置（条）。
+     */
+    public static final String PRECISION_PLAN_FIXED_QTY = "SYS0307013";
+
+    /**
      * 计划性维修固定排产量（条），维修开始班次固定只排该数量，不按时间折算
      */
     public static final String PLANNED_REPAIR_FIXED_QTY = "SYS0308010";
@@ -532,13 +537,18 @@ public final class LhScheduleParamConstant {
      * 轻量化物流配置（减少EMS小车输送时间）。
      */
     public static final String LIGHTWEIGHT_LOGISTICS_CONFIG = "SYS0304039";
+
+    /**
+     * T日交替计划固定不变开关，按工厂配置。
+     */
+    public static final String T_DAY_CHANGEOVER_PLAN_FIXED = "SYS0304040";
     /**
      * 结构切换非等结果首班物理机台数上限。
      */
     public static final String STRUCTURE_SWITCH_NO_WAIT_FIRST_SHIFT_MACHINE_LIMIT = "SYS0303008";
 
     /**
-     * 早班换模且中班首检的每日次数上限，-1 表示不限。
+     * 按实际首检开始班次累计换模、换活字块和独立喷砂的中班次数上限，-1 表示不限。
      */
     public static final String AFTERNOON_FIRST_INSPECTION_LIMIT = "SYS0303009";
 
@@ -546,4 +556,8 @@ public final class LhScheduleParamConstant {
      * 精度计划与维修计划1天只能1台；1为是，0为否，默认是。
      */
     public static final String PRECISION_REPAIR_DAILY_EXCLUSIVE = "SYS0307012";
+    /**
+     * 正规物料完全新增最小硫化余量（条）。
+     */
+    public static final String FORMAL_NEW_MIN_SURPLUS_QTY = "SYS0304041";
 }

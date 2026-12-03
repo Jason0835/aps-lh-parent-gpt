@@ -21,12 +21,14 @@ import com.zlt.aps.lh.context.LhScheduleConfig;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.IEndingJudgmentStrategy;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationSkuMatcher;
+import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
 import com.zlt.aps.lh.engine.strategy.support.DailyMachineExpansionPlanner;
 import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
 import com.zlt.aps.lh.engine.strategy.support.PendingSkuUnscheduledRule;
 import com.zlt.aps.lh.engine.strategy.support.SmallEndingSurplusSkipRule;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.service.impl.HistoricalBeforeMaterialContinuationService;
+import com.zlt.aps.lh.service.impl.ContinuationSandBlastDispositionService;
 import com.zlt.aps.lh.service.impl.PreviousAlternateTrialDemandService;
 import com.zlt.aps.lh.util.*;
 import com.zlt.aps.mdm.api.domain.entity.MdmSkuLhCapacity;
@@ -3341,8 +3343,13 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
             sku.setScheduleType(null);
             sku.setContinuousMachineCode(null);
         });
+        Set<String> staleMachines = ContinuationSkuMatcher.resolveSupersededMachines(context);
         Map<String, SkuScheduleDTO> matches = ContinuationSkuMatcher.resolve(
-                context, context::resolveContinuationOnlineInfo);
+                context, context::resolveContinuationOnlineInfo, staleMachines);
+        // 仅在正式分类时登记首日暂缓来源，逐日选机复用这次匹配的事实。
+        staleMachines.removeAll(matches.keySet());
+        context.getDeferredMountedMachineCodes().clear();
+        context.getDeferredMountedMachineCodes().addAll(staleMachines);
         Set<SkuScheduleDTO> assignedTemplates = Collections.newSetFromMap(new IdentityHashMap<>());
         matches.forEach((machineCode, sourceSku) -> {
             SkuScheduleDTO matchedSku = assignedTemplates.add(sourceSku) ? sourceSku
@@ -3358,6 +3365,58 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
                         machineCode, matchedSku.getMaterialCode(), source.getProductStatus(), matchedSku.getProductStatus());
             }
         });
+    }
+
+    /**
+     * 历史预留占用最后一组备用模具时，为旧装机恢复已获准的同料、同状态续作需求。
+     *
+     * @param context 已完成本次历史模具预留的上下文
+     * @return 新增了需要校验实际在机模具的续作来源时返回 true
+     */
+    boolean restoreReservedSandBlastContinuations(LhScheduleContext context) {
+        Set<String> assigned = new HashSet<>();
+        Map<String, SkuScheduleDTO> templates = new LinkedHashMap<>();
+        for (SkuScheduleDTO sku : context.getContinuousSkuList()) {
+            assigned.add(sku.getContinuousMachineCode());
+            if (sku.resolveTargetScheduleQty() > 0) {
+                templates.putIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(
+                        sku.getMaterialCode(), sku.getProductStatus()), sku);
+            }
+        }
+        ContinuationSandBlastDispositionService sandBlast = new ContinuationSandBlastDispositionService();
+        Map<Date, MouldResourceContext> resources = new HashMap<>();
+        boolean restored = false;
+        for (String code : ContinuationSkuMatcher.resolveSupersededMachines(context)) {
+            LhMachineOnlineInfo online = context.getMachineOnlineInfoMap().get(code);
+            if (assigned.contains(code) || context.resolveContinuationOnlineInfo(code) != online
+                    || context.getCleaningPlanRuntimeState().getCrossMachineTransferSources().containsKey(code)
+                    || context.getCleaningPlanRuntimeState().getTypeBlockSandBlastSourceIds().containsKey(code)) {
+                continue;
+            }
+            SkuScheduleDTO source = templates.get(MonthPlanDateResolver.buildMaterialStatusKey(
+                    online.getMaterialCode(), this.normalizeOnlineProductStatus(online.getProductStatus())));
+            if (source == null || !sandBlast.requiresInPlaceContinuation(context, code, resources, true)) {
+                continue;
+            }
+            SkuScheduleDTO copy = this.copySkuForContinuousMachine(context, source, code);
+            copy.setScheduleType(ScheduleTypeEnum.CONTINUOUS.getCode());
+            context.getContinuousSkuList().add(copy);
+            // 分类时已将旧机释放到首班起点，恢复在机清洗的真实占用并同步回滚基线。
+            Date start = context.getScheduleWindowShifts().get(0).getShiftStartDateTime();
+            MachineScheduleDTO machine = context.getMachineScheduleMap().get(code);
+            Date ready = MachineCleaningOverlapUtil.resolveEarliestAvailableTime(start, machine.getCleaningWindowList(),
+                    machine.getPlanStopStartTime(), machine.getPlanStopEndTime());
+            for (MachineScheduleDTO state : Arrays.asList(machine, context.getInitialMachineScheduleMap().get(code))) {
+                if (state != null && (state.getEstimatedEndTime() == null || ready.after(state.getEstimatedEndTime()))) {
+                    state.setEstimatedEndTime(ready);
+                }
+            }
+            log.info("历史预留后恢复原机喷砂续作, 工厂={}, 批次={}, T日={}, 机台={}, 物料={}, 状态={}, 首班可用时间={}",
+                    context.getFactoryCode(), context.getBatchNo(), context.getScheduleDate(), code,
+                    source.getMaterialCode(), source.getProductStatus(), ready);
+            restored = true;
+        }
+        return restored;
     }
 
     /**

@@ -39,7 +39,8 @@ public final class PreviousAlternateNormalProductionPolicy {
         PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
         return (Objects.nonNull(event) && StringUtils.isNotBlank(event.getMachineCode())
                 && context.isEligiblePreviousAlternateCombination(
-                sku, event.getPlan(), event.getMachineCode())) || hasHistoricalBinding(context, sku);
+                sku, event.getPlan(), event.getMachineCode()))
+                || hasHistoricalBinding(context, sku, context.getActivePreviousAlternateProductionBinding());
     }
 
     /**
@@ -47,10 +48,11 @@ public final class PreviousAlternateNormalProductionPolicy {
      *
      * @param context 当前结果及历史关系
      * @param sku 当前计算的来源对象
+     * @param binding 当前原机续排使用的绑定
      * @return 当前原机绑定确由有效历史承接形成时返回true
      */
-    private static boolean hasHistoricalBinding(LhScheduleContext context, SkuScheduleDTO sku) {
-        ActiveMachineBinding binding = context.getActivePreviousAlternateProductionBinding();
+    public static boolean hasHistoricalBinding(LhScheduleContext context, SkuScheduleDTO sku,
+                                               ActiveMachineBinding binding) {
         if (Objects.isNull(binding) || binding.getSku() != sku) {
             return false;
         }

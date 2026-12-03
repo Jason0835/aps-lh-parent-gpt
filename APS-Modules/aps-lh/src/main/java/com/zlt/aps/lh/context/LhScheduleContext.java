@@ -535,12 +535,12 @@ public class LhScheduleContext {
     private Map<LhScheduleResult, FirstInspectionAllocationPlan> firstInspectionResultPlanMap = new IdentityHashMap<>(16);
 
     /**
-     * 命中中班首件限制口径的已提交结果及物理换模代表结果。存活状态以本轮结果列表为准。
+     * 中班首检已提交结果及实际首检起点，同一次物理动作的配对结果共享时间对象。
      */
-    private Map<LhScheduleResult, LhScheduleResult> afternoonFirstInspectionEventMap = new IdentityHashMap<>(16);
+    private Map<LhScheduleResult, Date> afternoonFirstInspectionEventMap = new IdentityHashMap<>(16);
 
     /**
-     * 独立班次窗口继承的原八班中班首件次数，按换模实际日期索引。
+     * 独立班次窗口继承的原八班中班首件次数，按首检实际日期索引。
      */
     private Map<String, Integer> afternoonFirstInspectionBaseline = Collections.emptyMap();
 
@@ -774,6 +774,38 @@ public class LhScheduleContext {
      * 窗口起点口径互相隔离。</p>
      */
     private List<LhMouldChangePlan> historicalReverseMouldChangePlanList = new ArrayList<>();
+
+    /**
+     * 按历史源对象身份保存本轮首次读取的动作日期，预演回滚和资格刷新均不覆盖。
+     */
+    @lombok.Getter(lombok.AccessLevel.NONE)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
+    private final Map<LhMouldChangePlan, LocalDate> originalAlternateDates = new IdentityHashMap<>(16);
+
+    /**
+     * 加载归并后的源计划并冻结每条动作的原始指定日期。
+     *
+     * @param plans 本轮工厂的历史交替源记录
+     */
+    public void setHistoricalReverseMouldChangePlanList(List<LhMouldChangePlan> plans) {
+        historicalReverseMouldChangePlanList = plans;
+        if (plans != null) {
+            plans.stream().filter(Objects::nonNull).filter(plan -> plan.getPlanDate() != null)
+                    .forEach(this::originalAlternateDate);
+        }
+    }
+
+    /**
+     * 读取历史动作原始指定日，独立注入的源计划也按首次读取冻结。
+     *
+     * @param plan 已通过有效期校验的源计划
+     * @return 与该源计划绑定的原始业务日期
+     */
+    public LocalDate originalAlternateDate(LhMouldChangePlan plan) {
+        return originalAlternateDates.computeIfAbsent(plan,
+                source -> source.getPlanDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate());
+    }
 
     /**
      * 前日交替强制下机快照；只影响事件时刻之后的资源。
@@ -1394,6 +1426,12 @@ public class LhScheduleContext {
      * <p>只保留需求基数，供后置阶段扣除最终结果；不保留提前生产资格或临时日计划账本。</p>
      */
     private Map<String, Integer> inactiveFutureDemandQtySnapshotMap = Collections.emptyMap();
+
+    /**
+     * 提前生产视图清理后，供后置首次上机按原需求身份读取未来月硫化余量。
+     */
+    private Map<SkuScheduleDTO, Integer> futureNewSpecSurplusSnapshot = new IdentityHashMap<>();
+
     /**
      * 新增SKU进入S4.5时是否命中结构五天内收尾层级快照，使用对象身份避免SKU出队后判定漂移
      */
@@ -1418,6 +1456,11 @@ public class LhScheduleContext {
      * 续作首日/窗口无计划释放的机台集合，仅用于S4.5选机降优先级，不代表禁止生产
      */
     private Set<String> releasedContinuousMachineCodeSet = new LinkedHashSet<>();
+
+    /**
+     * 首日匹配后仍暂缓的旧 MES 机台，仅在后续增机选机时核实原模，不占机台名额。
+     */
+    private final Set<String> deferredMountedMachineCodes = new HashSet<>();
 
     /**
      * 已按降模规则释放过续作机台的物料集合，避免后续补偿链路把降模机台重新补回
@@ -1481,6 +1524,14 @@ public class LhScheduleContext {
      */
     private Map<String, Integer> continuousReducedMachineReleaseBoundaryShiftIndexMap =
             new LinkedHashMap<String, Integer>(8);
+    /**
+     * 独立班次目标日已落实的收尾换块需求，按物料状态冻结原窗口物理机集合。
+     */
+    private Map<String, Set<String>> nextShiftEndingTypeBlockBaseline = Collections.emptyMap();
+    /**
+     * 已兑现的收尾换活字块结果及其占用的未来增机需求日。
+     */
+    private Map<LhScheduleResult, LocalDate> endingTypeBlockDemandDates = new IdentityHashMap<>();
     /**
      * 运行态结果来源SKU映射，使用对象身份避免结果行可变字段影响Map命中，供后置校验回到原始日计划账本
      */
@@ -2536,6 +2587,12 @@ public class LhScheduleContext {
      * <p>同物料同状态副本只保留一份需求，不累加重复的未来月余量；后置阶段实时扣除实际结果。</p>
      */
     public void freezeInactiveFutureDemand() {
+        futureNewSpecSurplusSnapshot = new IdentityHashMap<>();
+        earlyProductionRuntimePlanMap.forEach((sku, plan) -> {
+            if (plan.isFutureOnlyCandidate()) {
+                futureNewSpecSurplusSnapshot.put(sku, plan.getFutureMonthSurplusQty());
+            }
+        });
         inactiveFutureDemandQtySnapshotMap = Collections.unmodifiableMap(
                 earlyProductionRuntimePlanMap.entrySet().stream()
                         .filter(entry -> entry.getValue().isFutureOnlyCandidate()

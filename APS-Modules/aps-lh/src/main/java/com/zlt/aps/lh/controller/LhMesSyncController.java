@@ -114,10 +114,12 @@ public class LhMesSyncController implements ILhMesSyncRemoteService {
     }
 
     @Override
-    @ApiOperation("先删后插批量保存硫化在机信息（按工厂+日期逐组删除后插入，事务性操作）")
+    @ApiOperation("先删后插批量保存硫化在机信息（按工厂+日期+班次批次逐组删除后插入，事务性操作）")
     @PostMapping("/deleteAndSaveMachineOnlineInfoBatch")
-    public AjaxResult deleteAndSaveMachineOnlineInfoBatch(@RequestParam("updateBy") String updateBy, @RequestBody List<LhMachineOnlineInfo> list) {
-        int count = lhMachineOnlineInfoService.deleteAndSaveBatch(updateBy, list);
+    public AjaxResult deleteAndSaveMachineOnlineInfoBatch(@RequestParam("updateBy") String updateBy,
+                                                          @RequestParam("isSnapshot14") boolean isSnapshot14,
+                                                          @RequestBody List<LhMachineOnlineInfo> list) {
+        int count = lhMachineOnlineInfoService.deleteAndSaveBatch(updateBy, isSnapshot14, list);
         return AjaxResult.success("硫化在机先删后插完成，处理数量：" + count);
     }
 

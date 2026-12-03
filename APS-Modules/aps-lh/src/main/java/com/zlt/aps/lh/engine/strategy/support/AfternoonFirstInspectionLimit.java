@@ -1,6 +1,5 @@
 package com.zlt.aps.lh.engine.strategy.support;
 
-import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
@@ -14,13 +13,14 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * 早班换模且中班首检的全厂日额度和顺延边界。
+ * 实际中班首检的全厂日额度和顺延边界。
  *
  * @author APS
  * @date 2026/11/25
@@ -62,47 +62,32 @@ public final class AfternoonFirstInspectionLimit {
     }
 
     /**
-     * 判断实际换模起点和已解析的首检资源班次是否共同满足计数条件。
+     * 按真实首检开始时刻判断切换是否占用中班额度。
      *
      * @param context 本轮排程上下文
      * @param changeStart 实际换模开始
      * @param inspectionTime 现有排程链确定的首检资源归属时刻
-     * @return 当日 06:00 后、14:00 前切换并归同日中班首检时返回 true
+     * @return 切换的实际首检在中班开始时返回 true
      */
     public static boolean counts(LhScheduleContext context, Date changeStart, Date inspectionTime) {
         if (changeStart == null || inspectionTime == null) {
             return false;
         }
         LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(), inspectionTime);
-        if (shift == null || !shift.isAfternoonShift() || shift.getWorkDate() == null) {
-            return false;
-        }
-        return isMorningStart(changeStart, shift.getWorkDate());
+        return shift != null && shift.isAfternoonShift() && shift.getWorkDate() != null;
     }
 
     /**
-     * 判断动作是否可能触发顺延，避免额度充足时为换活字块建立试排快照。
+     * 检查可写中班是否存在满额日期，只有可能顺延的换块尝试才需建立资源回滚快照。
      *
      * @param context 本轮排程上下文
-     * @param start 实际开始时刻
-     * @return 具有受限开始时刻且该日额度已满时返回 true
+     * @return 至少一个中班已达到有效上限时返回 true
      */
-    public static boolean couldDefer(LhScheduleContext context, Date start) {
-        int upperLimit = limit(context);
-        return upperLimit >= 0 && start != null && isMorningStart(start, start) && used(context, start) >= upperLimit;
-    }
-
-    /**
-     * 判断换模开始是否位于指定日期的受限开区间。
-     *
-     * @param changeStart 换模开始时刻
-     * @param day 要核验的业务日
-     * @return 落在当日 06:00 与 14:00 之间时返回 true
-     */
-    private static boolean isMorningStart(Date changeStart, Date day) {
-        Date morning = LhScheduleTimeUtil.buildTime(day, LhScheduleConstant.MORNING_SHIFT_START_HOUR, 0, 0);
-        Date afternoon = LhScheduleTimeUtil.buildTime(day, LhScheduleConstant.AFTERNOON_SHIFT_START_HOUR, 0, 0);
-        return changeStart.after(morning) && changeStart.before(afternoon);
+    public static boolean couldDefer(LhScheduleContext context) {
+        int maximum = limit(context);
+        return maximum >= 0 && context.getScheduleWindowShifts().stream()
+                .filter(shift -> shift.isAfternoonShift() && shift.getWorkDate() != null)
+                .anyMatch(shift -> used(context, shift.getWorkDate()) >= maximum);
     }
 
     /**
@@ -115,16 +100,15 @@ public final class AfternoonFirstInspectionLimit {
      */
     public static int used(LhScheduleContext context, Date day) {
         String dateKey = LhScheduleTimeUtil.formatDate(day);
-        Map<LhScheduleResult, LhScheduleResult> events = context.getAfternoonFirstInspectionEventMap();
-        Set<LhScheduleResult> counted = Collections.newSetFromMap(new IdentityHashMap<>());
+        Map<LhScheduleResult, Date> events = context.getAfternoonFirstInspectionEventMap();
+        Set<Date> counted = Collections.newSetFromMap(new IdentityHashMap<>());
         if (!events.isEmpty()) {
             Date from = LhScheduleTimeUtil.clearTime(day);
             Date until = LhScheduleTimeUtil.addDays(from, 1);
             for (LhScheduleResult result : context.getScheduleResultList()) {
-                LhScheduleResult event = events.get(result);
-                Date start = result.getMouldChangeStartTime();
-                if (event != null && result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0
-                        && start != null && !start.before(from) && start.before(until)) {
+                Date event = events.get(result);
+                if (event != null && !event.before(from) && event.before(until)
+                        && result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0) {
                     counted.add(event);
                 }
             }
@@ -132,14 +116,22 @@ public final class AfternoonFirstInspectionLimit {
         if (context.isIsolatedNextShiftPlan()) {
             return counted.size() + context.getAfternoonFirstInspectionBaseline().getOrDefault(dateKey, 0);
         }
-        int fixed = 0;
-        for (Date start : context.getCleaningPlanRuntimeState().getReplacementQuotaReservationMap().values()) {
-            if (dateKey.equals(LhScheduleTimeUtil.formatDate(start))) {
-                Date end = LhScheduleTimeUtil.addHours(start, LhScheduleTimeUtil.getMouldChangeTotalHours(context));
-                // 固定置换首检资源取换模完成前一刻，沿用其现有首检归属。
-                if (counts(context, start, new Date(end.getTime() - 1L))) {
-                    fixed++;
+        Set<String> replacements = new HashSet<>();
+        context.getContinuationSandBlastWindowMap().forEach((side, window) -> {
+            Date inspection = window.getReplacementInspectionStartTime();
+            if (inspection != null && window.getCleanStartTime() != null
+                    && dateKey.equals(LhScheduleTimeUtil.formatDate(inspection))
+                    && counts(context, window.getCleanStartTime(), inspection)) {
+                String key = ContinuationReplacementInspectionSupport.buildEventKey(side, window);
+                if (context.getCleaningPlanRuntimeState().getReplacementQuotaReservationMap().containsKey(key)) {
+                    replacements.add(key);
                 }
+            }
+        });
+        int fixed = replacements.size();
+        for (LhShiftConfigVO shift : context.getCleaningPlanRuntimeState().getIndependentInspectionQuotaMap().values()) {
+            if (shift.isAfternoonShift() && dateKey.equals(LhScheduleTimeUtil.formatDate(shift.getWorkDate()))) {
+                fixed++;
             }
         }
         return counted.size() + fixed;
@@ -171,7 +163,7 @@ public final class AfternoonFirstInspectionLimit {
         if (upperLimit < 0 || !counts(context, changeStart, inspectionTime)) {
             return null;
         }
-        int used = used(context, changeStart) + previewUsed;
+        int used = used(context, inspectionTime) + previewUsed;
         return used >= upperLimit ? new Deferral(changeStart, inspectionTime, used, upperLimit) : null;
     }
 
@@ -191,10 +183,12 @@ public final class AfternoonFirstInspectionLimit {
             return;
         }
         if (counts(context, changeStart, inspectionTime)) {
-            int total = used(context, changeStart) + 1;
-            context.getAfternoonFirstInspectionEventMap().put(result, result);
+            int total = used(context, inspectionTime) + 1;
+            // 每次物理动作使用独立时间对象，配对侧共享身份，同秒发生的其他动作仍各算一次。
+            Date event = new Date(inspectionTime.getTime());
+            context.getAfternoonFirstInspectionEventMap().put(result, event);
             if (pairResult != null) {
-                context.getAfternoonFirstInspectionEventMap().put(pairResult, result);
+                context.getAfternoonFirstInspectionEventMap().put(pairResult, event);
             }
             if (log.isInfoEnabled()) {
                 log.info("中班首件额度登记, 工厂={}, 批次={}, 机台={}, 物料={}, 状态={}, 换模开始={}, 首检时刻={}, 首检班次=中班, 已用={}, 上限={}",
@@ -363,7 +357,7 @@ public final class AfternoonFirstInspectionLimit {
             if (this.firstDeferral == null) {
                 this.firstDeferral = this.activeDeferral;
             }
-            this.nextStart = this.activeDeferral.firstRetry();
+            this.nextStart = this.activeDeferral.firstRetry(context);
             return false;
         }
 
@@ -440,10 +434,12 @@ public final class AfternoonFirstInspectionLimit {
         /**
          * 得到当天中班重新搜索的下限。
          *
-         * @return 原换模日 15:00
+         * @param context 本轮排程上下文
+         * @return 最早重试时间，已到当日搜索下限时直接推进至夜班首检
          */
-        public Date firstRetry() {
-            return LhScheduleTimeUtil.buildTime(changeStart, DEFERRED_CHANGEOVER_HOUR, 0, 0);
+        public Date firstRetry(LhScheduleContext context) {
+            Date earliest = LhScheduleTimeUtil.buildTime(inspectionTime, DEFERRED_CHANGEOVER_HOUR, 0, 0);
+            return earliest.after(changeStart) ? earliest : this.nextRetry(context, changeStart, inspectionTime);
         }
 
         /**
@@ -456,13 +452,13 @@ public final class AfternoonFirstInspectionLimit {
          */
         public Date nextRetry(LhScheduleContext context, Date start, Date inspection) {
             if (start == null) {
-                return nextMorning(context, changeStart);
+                return nextMorning(context, inspectionTime);
             }
-            if (!LhScheduleTimeUtil.formatDate(changeStart).equals(LhScheduleTimeUtil.formatDate(start))) {
+            if (!start.before(nextMorning(context, inspectionTime))) {
                 return null;
             }
-            Date night = LhScheduleTimeUtil.getNightShiftStart(context, changeStart);
-            Date morning = nextMorning(context, changeStart);
+            Date night = LhScheduleTimeUtil.getNightShiftStart(context, inspectionTime);
+            Date morning = nextMorning(context, inspectionTime);
             if (inspection == null || !inspection.before(morning)) {
                 return morning;
             }

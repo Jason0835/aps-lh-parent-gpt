@@ -319,37 +319,52 @@ public final class MachineCleaningOverlapUtil {
     }
 
     /**
-     * 判断喷砂实际占用区间内是否存在需要组合处理的其他停机窗口。
+     * 选择有正式来源、保留在机且包含首检的喷砂本体。
+     *
+     * @param window 已加载的运行侧清洗窗口
+     * @return 是否可作为原模并行候选
+     */
+    public static boolean isInPlaceSandBlast(MachineCleaningWindowDTO window) {
+        return isSandBlastCleaning(window) && !window.isOffMachineCleaning()
+                && window.getHistoricalSourceChangePlanId() == null && window.getSourcePlanId() != null
+                && window.getCleanStartTime() != null && window.getCleanEndTime() != null
+                && window.getReadyTime() != null && window.getCleanEndTime().after(window.getCleanStartTime())
+                && window.getReadyTime().after(window.getCleanEndTime())
+                && window.getSandBlastFirstInspectionQty() != null && window.getSandBlastFirstInspectionQty() > 0;
+    }
+
+    /**
+     * 判断清洗实际占用区间内是否存在需要组合处理的其他停机窗口。
      * <p>判断范围按物理机台统一覆盖普通设备停机、独立故障、精度/维保及其他清洗窗口；
-     * 同一来源喷砂事件派生的单控L/R窗口视为同一次事件，不构成“其他停机”。区间采用
+     * 同一来源清洗事件派生的单控L/R窗口视为同一次事件，不构成“其他停机”。区间采用
      * {@code [start,end)} 严格相交口径，仅端点相接不算重叠。</p>
      *
      * @param context 排程上下文
      * @param machineCode 当前续作机台编码
-     * @param sandBlastWindow 待判断的喷砂窗口
-     * @return true-存在其他重叠停机；false-该时间段仅命中本次喷砂
+     * @param cleaningWindow 待判断的清洗窗口
+     * @return true-存在其他重叠停机；false-该时间段仅命中本次清洗
      */
     public static boolean hasOtherDowntimeOverlap(LhScheduleContext context,
                                                    String machineCode,
-                                                   MachineCleaningWindowDTO sandBlastWindow) {
+                                                   MachineCleaningWindowDTO cleaningWindow) {
         if (Objects.isNull(context) || StringUtils.isEmpty(machineCode)
-                || !isSandBlastCleaning(sandBlastWindow)
-                || Objects.isNull(sandBlastWindow.getCleanStartTime())) {
+                || (!isSandBlastCleaning(cleaningWindow) && !isDryIceCleaning(cleaningWindow))
+                || Objects.isNull(cleaningWindow.getCleanStartTime())) {
             return false;
         }
-        Date sandBlastEndTime = resolveEffectiveCleanEndTime(sandBlastWindow);
-        if (Objects.isNull(sandBlastEndTime)
-                || !sandBlastWindow.getCleanStartTime().before(sandBlastEndTime)) {
+        Date cleaningEndTime = resolveEffectiveCleanEndTime(cleaningWindow);
+        if (Objects.isNull(cleaningEndTime)
+                || !cleaningWindow.getCleanStartTime().before(cleaningEndTime)) {
             return false;
         }
-        Date sandBlastStartTime = sandBlastWindow.getCleanStartTime();
+        Date cleaningStartTime = cleaningWindow.getCleanStartTime();
         String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
-        if (hasDeviceStopOverlap(context, physicalMachineCode, sandBlastStartTime, sandBlastEndTime)
-                || hasFaultOverlap(context, physicalMachineCode, sandBlastStartTime, sandBlastEndTime)) {
+        if (hasDeviceStopOverlap(context, physicalMachineCode, cleaningStartTime, cleaningEndTime)
+                || hasFaultOverlap(context, physicalMachineCode, cleaningStartTime, cleaningEndTime)) {
             return true;
         }
-        return hasMachineWindowOverlap(context, physicalMachineCode, sandBlastWindow,
-                sandBlastStartTime, sandBlastEndTime);
+        return hasMachineWindowOverlap(context, physicalMachineCode, cleaningWindow,
+                cleaningStartTime, cleaningEndTime);
     }
 
     /**

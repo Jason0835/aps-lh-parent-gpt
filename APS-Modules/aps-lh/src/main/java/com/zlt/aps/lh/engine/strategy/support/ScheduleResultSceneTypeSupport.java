@@ -54,6 +54,17 @@ public final class ScheduleResultSceneTypeSupport {
      */
     public static void assignNewSpec(LhScheduleContext context, SkuScheduleDTO sku,
                                      LhScheduleResult result) {
+        assign(result, resolveNewSpecSource(context, sku));
+    }
+
+    /**
+     * 区分普通新增、续作派生和实际换块后的剩余需求。
+     *
+     * @param context 持有换块残量身份的运行上下文，可为空
+     * @param sku 新增候选，可为空
+     * @return 候选的新增来源，专项场景由其执行入口确认
+     */
+    public static LhScheduleSceneTypeEnum resolveNewSpecSource(LhScheduleContext context, SkuScheduleDTO sku) {
         LhScheduleSceneTypeEnum sceneType = LhScheduleSceneTypeEnum.OTHER;
         if (Objects.nonNull(sku)) {
             String sourceType = sku.getSourceType();
@@ -68,7 +79,7 @@ public final class ScheduleResultSceneTypeSupport {
                 sceneType = LhScheduleSceneTypeEnum.NORMAL_NEW_SPEC;
             }
         }
-        assign(result, sceneType);
+        return sceneType;
     }
 
     /**

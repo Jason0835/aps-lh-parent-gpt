@@ -185,8 +185,10 @@ public final class FirstInspectionAllocationUtil {
         MachineCleaningWindowDTO retained = SandBlastChangeoverSupport.resolveRetainedTypeBlockWindow(
                 context, sku, machineCode, scheduleType);
         if (retained != null && changeoverEndTime != null) {
-            Date switchStart = LhScheduleTimeUtil.addHours(changeoverEndTime,
-                    -LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context));
+            boolean reductionHandoff = retained == context.getCleaningPlanRuntimeState()
+                    .getReductionTypeBlockWindows().get(machineCode);
+            Date switchStart = reductionHandoff ? retained.getCleanStartTime()
+                    : LhScheduleTimeUtil.addHours(changeoverEndTime, -LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context));
             if (!switchStart.before(retained.getCleanEndTime()) || !changeoverEndTime.after(retained.getCleanStartTime())) {
                 return FirstInspectionAllocationPlan.invalid(UnscheduledReasonEnum.NO_AVAILABLE_MOULD.getDescription(),
                         null, changeoverEndTime);
@@ -195,8 +197,10 @@ public final class FirstInspectionAllocationUtil {
             long durationMillis = retained.getReadyTime().getTime() - retained.getCleanEndTime().getTime();
             Date combinedEnd = resolveLaterTime(changeoverEndTime, retained.getReadyTime());
             Date start = new Date(combinedEnd.getTime() - durationMillis);
-            // 倒推模式的切换完成时刻可能同时作为参考就绪值传入，仅独立硬门禁限制首检起点。
-            if (isForwardTimingMode(timingMode) || !Objects.equals(inspectionNotBeforeTime, changeoverEndTime)) {
+            // 降模联合交接的产能预演传裸换块终点及组合就绪值，正式排量传组合终点；两者共用同一首检尾段。
+            boolean combinedReadyReference = reductionHandoff && combinedEnd.equals(inspectionNotBeforeTime);
+            if (isForwardTimingMode(timingMode)
+                    || (!combinedReadyReference && !Objects.equals(inspectionNotBeforeTime, changeoverEndTime))) {
                 start = resolveLaterTime(start, inspectionNotBeforeTime);
             }
             return buildPlan(context, sku, shifts, start, start, shiftCapacity, remainingQty, scheduleType,

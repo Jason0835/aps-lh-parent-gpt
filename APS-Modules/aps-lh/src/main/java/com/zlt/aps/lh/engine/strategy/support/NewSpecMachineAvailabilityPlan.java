@@ -28,13 +28,48 @@ public class NewSpecMachineAvailabilityPlan {
     private final Map<String, MouldSelectionDecision> mouldSelections;
 
     /**
+     * 候选时间轴已按原机原模免切换预演，提交时按此动作复核。
+     */
+    private final boolean mountedContinuationReuse;
+
+    /**
+     * 读取预演时冻结的原机续作动作。
+     *
+     * @return 候选已按原模续作预演时为 true
+     */
+    public boolean isMountedContinuationReuse() {
+        return mountedContinuationReuse;
+    }
+
+    /**
+     * 将预演已确认的原机续作动作随模具组合一起冻结。
+     *
+     * @return 携带原模续作动作的候选副本
+     */
+    public NewSpecMachineAvailabilityPlan withMountedContinuationReuse() {
+        return new NewSpecMachineAvailabilityPlan(this, mouldSelections, true);
+    }
+
+    /**
      * 附加本次候选已确定的完整模具组合，不改变时间轴。
      *
      * @param selections 各运行侧模具决定
      * @return 携带同一时间轴的新候选计划
      */
     public NewSpecMachineAvailabilityPlan withMouldSelections(Map<String, MouldSelectionDecision> selections) {
-        return new NewSpecMachineAvailabilityPlan(this, selections);
+        return this.withMouldSelections(selections, mountedContinuationReuse);
+    }
+
+    /**
+     * 复制时间轴时同时传递精确模具组和已预演动作。
+     *
+     * @param selections 冻结的各运行侧模具组
+     * @param reuse 是否按原机原模续作预演
+     * @return 携带冻结决定的候选副本
+     */
+    private NewSpecMachineAvailabilityPlan withMouldSelections(Map<String, MouldSelectionDecision> selections,
+            boolean reuse) {
+        return new NewSpecMachineAvailabilityPlan(this, selections, reuse);
     }
 
     /**
@@ -51,9 +86,11 @@ public class NewSpecMachineAvailabilityPlan {
      *
      * @param source 原候选计划
      * @param selections 精确模具决定
+     * @param reuse 时间轴预演时的免切换续作动作
      */
     private NewSpecMachineAvailabilityPlan(NewSpecMachineAvailabilityPlan source,
-            Map<String, MouldSelectionDecision> selections) {
+            Map<String, MouldSelectionDecision> selections, boolean reuse) {
+        this.mountedContinuationReuse = reuse;
         this.mouldSelections = Collections.unmodifiableMap(new LinkedHashMap<>(selections));
         this.machine = source.machine;
         this.available = source.available;
@@ -546,6 +583,7 @@ public class NewSpecMachineAvailabilityPlan {
             LhShiftConfigVO currentDayResourceShift,
             Date skuSelectionStartTime,
             List<LhShiftDelayEvidence> delayEvidence) {
+        this.mountedContinuationReuse = false;
         this.mouldSelections = Collections.emptyMap();
         this.machine = machine;
         this.available = available;
@@ -593,7 +631,7 @@ public class NewSpecMachineAvailabilityPlan {
                 formalTargetShift, residualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -618,7 +656,7 @@ public class NewSpecMachineAvailabilityPlan {
                 reuseStartTime, reuseShift,
                 Objects.nonNull(reuseStartTime) && Objects.nonNull(reuseShift),
                 reuseStartTime, reuseShift, historicalResidualCapacityInfo, false)
-                .withSkuSelectionStartTime(skuSelectionStartTime).withMouldSelections(mouldSelections);
+                .withSkuSelectionStartTime(skuSelectionStartTime).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -638,7 +676,7 @@ public class NewSpecMachineAvailabilityPlan {
                 formalTargetShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, timelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -683,7 +721,7 @@ public class NewSpecMachineAvailabilityPlan {
                 committedProductionShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, committedTimeline,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -702,7 +740,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, true,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -725,7 +763,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationAvailable, formalAvailableProductionTime, formalTargetShift,
                 historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 resourceShift, crossDayAvailable, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -756,7 +794,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo,
                 firstInspectionDeferredByClassTotalLimit, sourceDayResourceShift,
-                sourceDayCrossDayPreparation, firstInspectionTimelinePlan, formalTargetShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                sourceDayCrossDayPreparation, firstInspectionTimelinePlan, formalTargetShift, skuSelectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -774,7 +812,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, selectionStartTime, delayEvidence).withMouldSelections(mouldSelections);
+                currentDayResourceShift, selectionStartTime, delayEvidence).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**
@@ -795,7 +833,7 @@ public class NewSpecMachineAvailabilityPlan {
                 preparationTargetShift, preparationAvailable, formalAvailableProductionTime,
                 formalTargetShift, historicalResidualCapacityInfo, firstInspectionDeferredByClassTotalLimit,
                 sourceDayResourceShift, sourceDayCrossDayPreparation, firstInspectionTimelinePlan,
-                currentDayResourceShift, skuSelectionStartTime, LhShiftRemarkRuntime.merge(delayEvidence, evidence)).withMouldSelections(mouldSelections);
+                currentDayResourceShift, skuSelectionStartTime, LhShiftRemarkRuntime.merge(delayEvidence, evidence)).withMouldSelections(mouldSelections, mountedContinuationReuse);
     }
 
     /**

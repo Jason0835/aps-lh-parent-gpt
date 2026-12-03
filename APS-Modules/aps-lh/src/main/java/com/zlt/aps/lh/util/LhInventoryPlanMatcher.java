@@ -50,7 +50,7 @@ public final class LhInventoryPlanMatcher {
     public static List<MdmDevicePlanShut> matchStopPlans(List<MdmDevicePlanShut> loadedPlans,
                                                        String machineCode) {
         return matchStopPlans(loadedPlans, machineCode,
-                sourceMachineCode -> StringUtils.equals(machineCode, sourceMachineCode));
+                plan -> StringUtils.equals(machineCode, plan.getMachineCode()));
     }
 
     /**
@@ -63,8 +63,24 @@ public final class LhInventoryPlanMatcher {
     public static List<MdmDevicePlanShut> matchPhysicalStopPlans(List<MdmDevicePlanShut> loadedPlans,
                                                                String physicalMachineCode) {
         return matchStopPlans(loadedPlans, physicalMachineCode,
-                sourceMachineCode -> StringUtils.equals(physicalMachineCode,
-                        LhSingleControlMachineUtil.resolvePhysicalMachineCode(sourceMachineCode)));
+                plan -> StringUtils.equals(physicalMachineCode,
+                        LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getMachineCode())));
+    }
+
+    /**
+     * 筛选单台机台各班产能试算需要的停机来源。05 固定量按整机识别，其余按运行侧识别。
+     *
+     * @param loadedPlans 当前完整设备视图
+     * @param machineCode 试算的运行侧编码
+     * @return 保留线级盘点优先级及原始顺序的设备计划
+     */
+    public static List<MdmDevicePlanShut> matchCapacityStopPlans(List<MdmDevicePlanShut> loadedPlans,
+            String machineCode) {
+        String physicalCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
+        return matchStopPlans(loadedPlans, machineCode, plan -> StringUtils.equals(machineCode, plan.getMachineCode())
+                || (MachineStopTypeEnum.PLANNED_REPAIR.getCode().equals(plan.getMachineStopType())
+                && StringUtils.equals(physicalCode, LhSingleControlMachineUtil.resolvePhysicalMachineCode(
+                        plan.getMachineCode()))));
     }
 
     /**
@@ -77,7 +93,7 @@ public final class LhInventoryPlanMatcher {
      */
     private static List<MdmDevicePlanShut> matchStopPlans(List<MdmDevicePlanShut> loadedPlans,
                                                         String machineCode,
-                                                        Predicate<String> machineMatcher) {
+                                                        Predicate<MdmDevicePlanShut> machineMatcher) {
         if (CollectionUtils.isEmpty(loadedPlans) || StringUtils.isEmpty(machineCode)) {
             return Collections.emptyList();
         }
@@ -87,7 +103,7 @@ public final class LhInventoryPlanMatcher {
                         && machineCode.startsWith(plan.getVulcanizingLine()));
         return loadedPlans.stream().filter(Objects::nonNull).filter(plan -> {
             if (!MachineStopTypeEnum.TAKE_STOCK.getCode().equals(plan.getMachineStopType())) {
-                return machineMatcher.test(plan.getMachineCode());
+                return machineMatcher.test(plan);
             }
             if (!isValidInventory(plan)) {
                 return false;
@@ -96,7 +112,7 @@ public final class LhInventoryPlanMatcher {
             return hasLineInventory
                     ? StringUtils.isNotBlank(plan.getVulcanizingLine())
                     && machineCode.startsWith(plan.getVulcanizingLine())
-                    : machineMatcher.test(plan.getMachineCode());
+                    : machineMatcher.test(plan);
         }).collect(Collectors.toList());
     }
 

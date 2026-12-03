@@ -130,7 +130,7 @@ final class ScheduleSubstitutionAttemptSnapshot {
     /**
      * 试排前已提交的中班首件物理事件。
      */
-    private Map<LhScheduleResult, LhScheduleResult> afternoonFirstInspectionEventMap;
+    private Map<LhScheduleResult, Date> afternoonFirstInspectionEventMap;
     /**
      * 实际整机成对提交关系与结果身份一起恢复，失败候选及预演不能残留计数合并依据。
      */
@@ -142,6 +142,10 @@ final class ScheduleSubstitutionAttemptSnapshot {
     private Map<LhScheduleResult, LhScheduleResult> scheduleResultStateMap;
     /** 置换前结果来源 SKU 映射 */
     private Map<LhScheduleResult, SkuScheduleDTO> scheduleResultSourceSkuMap;
+    /**
+     * 已兑现的收尾换活字块结果及其占用的未来增机需求日。
+     */
+    private Map<LhScheduleResult, LocalDate> endingTypeBlockDemandDates;
     /**
      * 收尾延期增机首次实际生产日，失败预演或提交必须与结果和资源一起撤销。
      */
@@ -454,6 +458,7 @@ final class ScheduleSubstitutionAttemptSnapshot {
         context.getStructureEndingContinuationStates().values().stream()
                 .flatMap(state -> state.getOriginalResults().stream()).forEach(result ->
                 snapshot.scheduleResultStateMap.putIfAbsent(result, copyBean(result, LhScheduleResult.class)));
+        snapshot.endingTypeBlockDemandDates = new IdentityHashMap<>(context.getEndingTypeBlockDemandDates());
         snapshot.scheduleResultSourceSkuMap =
                 new IdentityHashMap<LhScheduleResult, SkuScheduleDTO>(context.getScheduleResultSourceSkuMap());
         snapshot.endingDeferredFirstProductionDateMap =
@@ -764,6 +769,7 @@ final class ScheduleSubstitutionAttemptSnapshot {
                     .map(group -> copyFinishGroup(continuationFinishGroupStates.get(group))).collect(Collectors.toList()));
         }
         context.setContinuationSurplusEndingAllocatedResults(copyIdentityResultSet(continuationFinishAllocatedResults));
+        context.setEndingTypeBlockDemandDates(new IdentityHashMap<>(endingTypeBlockDemandDates));
         context.setScheduleResultSourceSkuMap(
                 new IdentityHashMap<LhScheduleResult, SkuScheduleDTO>(scheduleResultSourceSkuMap));
         context.setCommittedWholeSingleControlPairMap(new IdentityHashMap<>(committedWholeSingleControlPairMap));

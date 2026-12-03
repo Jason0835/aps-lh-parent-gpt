@@ -28,6 +28,7 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.DeleteFlagEnum;
 import com.zlt.aps.lh.api.enums.ReleaseStatusEnum;
 import com.zlt.aps.lh.api.enums.TrialStatusEnum;
+import com.zlt.aps.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.component.LhScheduleConfigResolver;
 import com.zlt.aps.lh.component.LhScheduleContextInitializer;
 import com.zlt.aps.lh.context.LhScheduleContext;
@@ -2633,10 +2634,11 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
 
     private void copyImportRowToEntity(LhScheduleResultTemplateImportVO source, LhScheduleResult target) {
         target.setLhMachineName(source.getLhMachineName());
-        // 模板按 8 个班次分别维护示方类型，导入时取第一个非空的 classXLhType 作为主业务口径。
-        // 兜底顺序：CLASSx_LH_TYPE（硫化示方书类型）→ CLASSx_IS_END（类型栏位，0/1/2/3 由
-        // fillImportChangedTrialStatus 转成产品状态 S/T/X 存入 CHANGED_TRIAL_STATUS）。
-        // 当示方类型栏位全空时，用类型栏位推导产品状态，避免 PRODUCT_STATUS 缺失。
+        // 模板按 8 个班次分别维护示方类型，导入时取第一个合法的示方类型(S/T/X)作为主业务口径。
+        // 兜底顺序：CLASSx_LH_TYPE（硫化示方书类型）→ CHANGED_TRIAL_STATUS（类型栏位，0/1/2/3 由
+        // fillImportChangedTrialStatus 转成产品状态 S/T/X）。
+        // 仅接受合法标记值（忽略大小写，统一转大写），Excel 误填的中文/脏值（如'收尾'）不作为产品状态，
+        // 避免污染 PRODUCT_STATUS（历史缺陷：脏值直写后导致下发MES示方类型传'00'）
         String scheduleType = Stream.of(
                 source.getClass1LhType(),
                 source.getClass2LhType(),
@@ -2647,7 +2649,7 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
                 source.getClass7LhType(),
                 source.getClass8LhType(),
                 source.getChangedTrialStatus()
-        ).filter(StringUtils::isNotBlank).findFirst().orElse(null);
+        ).filter(ConstructionStageEnum::isValidMarkFlag).findFirst().map(String::toUpperCase).orElse(null);
         target.setProductStatus(scheduleType);
 
         target.setLeftRightMould(this.resolveImportLeftRightMould(source));
@@ -2716,6 +2718,10 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
         if (StringUtils.isNotBlank(source.getIsEnd())) {
             target.setIsEnd(source.getIsEnd());
         }
+        // 施工阶段：由班次示方类型(S/T/X)转换为施工阶段编码(S→03、T→02、X→01)后写入，
+        // 不再将标记值原样写入 CONSTRUCTION_STAGE（历史缺陷：标记值'T'/'收尾'等直写后，
+        // 下发MES时 getInstance 兜底成 NO_CONSTRUCTION 导致示方类型传'00'）；
+        // 示方类型全空或非法时不写，交由 fillScheduleResultFields 按月计划口径回填
         String constructionStage = Stream.of(
                 source.getClass1LhType(),
                 source.getClass2LhType(),
@@ -2725,7 +2731,7 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
                 source.getClass6LhType(),
                 source.getClass7LhType(),
                 source.getClass8LhType()
-        ).filter(StringUtils::isNotBlank).findFirst().orElse(null);
+        ).filter(ConstructionStageEnum::isValidMarkFlag).findFirst().map(ConstructionStageEnum::markFlagToStage).orElse(null);
         if (constructionStage != null) {
             target.setConstructionStage(constructionStage);
         }

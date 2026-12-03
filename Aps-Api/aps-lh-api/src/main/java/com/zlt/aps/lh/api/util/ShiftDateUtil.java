@@ -1,7 +1,9 @@
 package com.zlt.aps.lh.api.util;
 
+import cn.hutool.core.date.DateTime;
 import cn.hutool.core.date.DateUtil;
 
+import java.util.Calendar;
 import java.util.Date;
 
 /**
@@ -25,7 +27,9 @@ public final class ShiftDateUtil {
         if (scheduleT == null) {
             return null;
         }
-        Date tDayStart = DateUtil.beginOfDay(scheduleT);
-        return DateUtil.offsetDay(tDayStart, dateOffset);
+        // 在同一份日历上归零并按日偏移，跨夏令时仍按日历日而非固定小时数计算。
+        Calendar workDay = DateUtil.beginOfDay(DateUtil.calendar(scheduleT));
+        workDay.add(Calendar.DAY_OF_YEAR, dateOffset);
+        return new DateTime(workDay.getTimeInMillis(), workDay.getTimeZone());
     }
 }

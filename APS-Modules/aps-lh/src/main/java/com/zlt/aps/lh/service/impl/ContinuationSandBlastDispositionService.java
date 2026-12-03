@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.SharedMouldFuturePlanPolicy;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
@@ -22,7 +23,9 @@ import com.zlt.aps.lh.engine.strategy.support.MouldResourceAllocationResult;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
 import com.zlt.aps.lh.engine.strategy.support.DeviceStopMachineSource;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationReplacementInspectionSupport;
+import com.zlt.aps.lh.util.LhInventoryPlanMatcher;
 import com.zlt.aps.lh.util.LhMouldCodeUtil;
+import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
 import com.zlt.aps.lh.util.DeviceStopMachineResolver;
 import com.zlt.aps.lh.util.FirstInspectionAllocationUtil;
 import com.zlt.aps.lh.util.CleaningDispositionResolver;
@@ -145,18 +148,11 @@ public class ContinuationSandBlastDispositionService {
                     || !online.getOnlineDate().before(windowDate)) {
                 continue;
             }
-            MachineCleaningWindowDTO source = this.resolveWindow(context, machine);
-            Set<String> originalMoulds = LhMouldCodeUtil.resolveInMachineMouldCodeSet(
-                    context, machine.getMachineCode());
-            if (Objects.isNull(source) || source.isSourceFollowsMachineOccupation()
-                    || LhCleaningRepairOverlapPolicy.hasPlannedSandBlastHandoff(context, source)
-                    || CollectionUtils.isEmpty(originalMoulds)
-                    || !this.matchesSourcePlanMoulds(context, source, originalMoulds)
-                    || !StringUtils.equals(online.getMaterialCode(), source.getSourceMaterialCode())
-                    || !StringUtils.equals(StringUtils.defaultIfBlank(online.getProductStatus(), "S"),
-                    StringUtils.defaultIfBlank(source.getSourceProductStatus(), "S"))) {
+            MachineCleaningWindowDTO source = this.resolveOldInstallationWindow(context, machine, online);
+            if (source == null) {
                 continue;
             }
+            Set<String> originalMoulds = LhMouldCodeUtil.resolveInMachineMouldCodeSet(context, machine.getMachineCode());
             MachineCleaningWindowDTO event = BeanUtil.copyProperties(source, MachineCleaningWindowDTO.class);
             event.setContinuationMaterialCode(online.getMaterialCode());
             event.setContinuationProductStatus(StringUtils.defaultIfBlank(online.getProductStatus(), "S"));
@@ -195,6 +191,137 @@ public class ContinuationSandBlastDispositionService {
                     context.getFactoryCode(), context.getBatchNo(), machine.getMachineCode(), online.getMaterialCode(),
                     event.getMouldCode(), event.getCleanStartTime(), event.getCleanEndTime(),
                     event.isIdleSandBlastRecoveryRequired(), event.getDeferredReplacementMouldCode());
+        }
+    }
+
+    /**
+     * 确认独立喷砂确实对应旧装机的原料、状态及整组原模。
+     *
+     * @param context 当前批次
+     * @param machine 待核实机台
+     * @param online 原装机快照
+     * @return 匹配的清洗窗口，无精确来源时为空
+     */
+    private MachineCleaningWindowDTO resolveOldInstallationWindow(LhScheduleContext context, MachineScheduleDTO machine,
+            LhMachineOnlineInfo online) {
+        MachineCleaningWindowDTO source = this.resolveWindow(context, machine);
+        return matchesOriginalInstallation(context, machine, online, source) ? source : null;
+    }
+
+    /**
+     * 校验喷砂来源、物料状态和原机实际装模，排除跟随占用或已有交接的清洗。
+     *
+     * @param context 已收敛模具归属的排程上下文
+     * @param machine 来源运行侧机台
+     * @param online 原机在机快照
+     * @param source 待核对的喷砂窗口
+     * @return 来源身份和实际装模一致时返回 true
+     */
+    private boolean matchesOriginalInstallation(LhScheduleContext context, MachineScheduleDTO machine,
+            LhMachineOnlineInfo online, MachineCleaningWindowDTO source) {
+        if (source == null || online == null || source.isSourceFollowsMachineOccupation()
+                || LhCleaningRepairOverlapPolicy.hasPlannedSandBlastHandoff(context, source)
+                || !StringUtils.equals(online.getMaterialCode(), source.getSourceMaterialCode())
+                || !StringUtils.equals(StringUtils.defaultIfBlank(online.getProductStatus(), "S"),
+                        StringUtils.defaultIfBlank(source.getSourceProductStatus(), "S"))) {
+            return false;
+        }
+        Set<String> originals = LhMouldCodeUtil.resolveInMachineMouldCodeSet(context, machine.getMachineCode());
+        return !originals.isEmpty() && this.matchesSourcePlanMoulds(context, source, originals);
+    }
+
+    /**
+     * 核对首日原机在机喷砂与有效盘点是否重叠，供旧 MES 在续作匹配阶段确认身份。
+     *
+     * @param context 排程首日及已经初始化的清洗和盘点计划
+     * @param machineCode 待核实的运行侧机台
+     * @return 首日存在原料原模在机喷砂与盘点重叠时返回 true
+     */
+    public boolean hasFirstDayInventorySandBlast(LhScheduleContext context, String machineCode) {
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+        if (machine == null || context.getScheduleDate() == null
+                || CollectionUtils.isEmpty(machine.getCleaningWindowList())) {
+            return false;
+        }
+        List<MdmDevicePlanShut> inventories = LhInventoryPlanMatcher.matchInventoryPlans(
+                context.getDevicePlanShutList(), machineCode);
+        for (MachineCleaningWindowDTO window : machine.getCleaningWindowList()) {
+            if (!MachineCleaningOverlapUtil.isSandBlastCleaning(window) || window.isOffMachineCleaning()
+                    || window.getHistoricalSourceChangePlanId() != null
+                    || inventories.stream().noneMatch(plan -> MachineCleaningOverlapUtil.isOverlap(
+                            window, plan.getBeginDate(), plan.getEndDate()))) {
+                continue;
+            }
+            LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(
+                    context.getScheduleWindowShifts(), window.getCleanStartTime());
+            if (shift != null && shift.getWorkDate() != null
+                    && LhScheduleTimeUtil.isSameDay(shift.getWorkDate(), context.getScheduleDate())
+                    && CleaningDispositionResolver.resolve(context, machineCode, window).getDisposition()
+                            == CleaningDispositionResolver.Disposition.INDEPENDENT
+                    && !CleaningDispositionResolver.hasPendingRegularChange(context, machineCode, window)
+                    && matchesOriginalInstallation(context, machine, context.getMachineOnlineInfoMap().get(machineCode),
+                            window)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 仅为本轮被旧快照规则排除的机台核对独立喷砂及备用组。按触发日期复用只读资源视图。
+     *
+     * @param context 本次续作匹配上下文
+     * @param machineCode 旧装机运行侧
+     * @param resourcesByDate 同一轮匹配按日期隔离的资源快照
+     * @return 来源精确且备用组不足时允许按原料状态参与续作
+     */
+    public boolean requiresInPlaceContinuation(LhScheduleContext context, String machineCode,
+            Map<Date, MouldResourceContext> resourcesByDate) {
+        return this.requiresInPlaceContinuation(context, machineCode, resourcesByDate, false);
+    }
+
+    /**
+     * 核对旧装机的独立喷砂来源、整机模数和实际可用备用组。
+     * 历史预留复核仅接受 T 日因指定预留而失去备用组的来源。
+     *
+     * @param context 已确认清洗及装机身份的上下文
+     * @param machineCode 待复核的运行侧
+     * @param resourcesByDate 本轮按喷砂日期共享的模具资源视图
+     * @param reservationOnly 是否仅识别历史预留导致的资格变化
+     * @return 原模应在原机喷砂时返回 true
+     */
+    public boolean requiresInPlaceContinuation(LhScheduleContext context, String machineCode,
+            Map<Date, MouldResourceContext> resourcesByDate, boolean reservationOnly) {
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+        MachineCleaningWindowDTO source = this.resolveOldInstallationWindow(context, machine,
+                context.getMachineOnlineInfoMap().get(machineCode));
+        if (source == null) {
+            return false;
+        }
+        Date previousDate = context.getCurrentScheduleDate();
+        Date date = LhScheduleTimeUtil.clearTime(source.getCleanStartTime());
+        if (reservationOnly && !date.equals(LhScheduleTimeUtil.clearTime(context.getScheduleDate()))) {
+            return false;
+        }
+        try {
+            context.setCurrentScheduleDate(date);
+            MouldResourceContext resources = resourcesByDate.computeIfAbsent(date, key -> MouldResourceContext.from(context));
+            Set<String> originals = LhMouldCodeUtil.resolveInMachineMouldCodeSet(context, machineCode);
+            int required = ShiftCapacityResolverUtil.resolveMachineMouldQty(machine);
+            MachineScheduleDTO pair = this.resolvePairedSandBlastMachine(context, machineCode, source);
+            LhMachineOnlineInfo pairedOnline = pair == null ? null : context.getMachineOnlineInfoMap().get(pair.getMachineCode());
+            if (pairedOnline != null && StringUtils.equals(pairedOnline.getMaterialCode(), source.getSourceMaterialCode())
+                    && StringUtils.equals(StringUtils.defaultIfBlank(pairedOnline.getProductStatus(), "S"),
+                            StringUtils.defaultIfBlank(source.getSourceProductStatus(), "S"))) {
+                originals.addAll(LhMouldCodeUtil.resolveInMachineMouldCodeSet(context, pair.getMachineCode()));
+                required += ShiftCapacityResolverUtil.resolveMachineMouldQty(pair);
+            }
+            return resources.resolveSandBlastReplacementMouldCodes(source.getSourceMaterialCode(),
+                    originals, source.getCleanStartTime()).size() < required
+                    && (!reservationOnly || resources.resolveFreeValidMouldCodes(source.getSourceMaterialCode(),
+                            originals, source.getCleanStartTime()).size() >= required);
+        } finally {
+            context.setCurrentScheduleDate(previousDate);
         }
     }
 
@@ -264,7 +391,8 @@ public class ContinuationSandBlastDispositionService {
      * @return 最早独立喷砂窗口，无匹配返回 null
      */
     MachineCleaningWindowDTO resolveWindow(LhScheduleContext context, MachineScheduleDTO machine) {
-        if (Objects.isNull(machine) || CollectionUtils.isEmpty(machine.getCleaningWindowList())) {
+        if (Objects.isNull(machine) || CollectionUtils.isEmpty(machine.getCleaningWindowList())
+                || CollectionUtils.isEmpty(context.getScheduleWindowShifts())) {
             return null;
         }
         return machine.getCleaningWindowList().stream()
@@ -292,7 +420,7 @@ public class ContinuationSandBlastDispositionService {
 
     /**
      * 整组预占替换模具及一次换模额度，并冻结新模具的准备和计件首检时间。
-     * 没有足量模具时沿原离机处置；有模具但额度不足时保留原机台清洗窗口。
+     * 没有足量模具时保留原机原模喷砂，已明确跨机交接的来源按交接处理；有模具但额度不足时保留原机台清洗窗口。
      *
      * @param context 排程上下文
      * @param resources 共享模具资源
@@ -322,6 +450,15 @@ public class ContinuationSandBlastDispositionService {
                 context, resources, materialCode, oldMoulds, startTime, sides, requiredQty);
         boolean replacement = freeMoulds.size() >= requiredQty;
         SkuScheduleDTO originalSku = sources.get(sides.get(0));
+        if (!replacement && !crossMachineTransfer) {
+            for (String side : sides) {
+                MachineCleaningWindowDTO window = candidates.get(side);
+                if (!this.retainForTypeBlock(context, side, window)) {
+                    this.retainSandBlastWindow(context, side, window, materialCode);
+                }
+            }
+            return;
+        }
         if (replacement && this.isReplacementProtected(context, materialCode,
                 originalSku.getProductStatus(), oldMoulds, sides)) {
             // 必须在延期预留、换模额度及模具领取之前退出，普通喷砂仍由原窗口驱动。
@@ -371,7 +508,7 @@ public class ContinuationSandBlastDispositionService {
             throw new IllegalStateException(I18nUtil.getMessage("ui.data.column.lhScheduleResult.errorCode.systemError"));
         }
         if (replacement && !this.reserveReplacementQuota(context, sides.get(0),
-                candidates.get(sides.get(0)), sources.get(sides.get(0)), inspectionShift)) {
+                candidates.get(sides.get(0)), sources.get(sides.get(0)), inspectionStart)) {
             // 未取得额度时不能发布离机事件，否则续作主链会误将其按无模具分支强制下机。
             return;
         }
@@ -382,9 +519,6 @@ public class ContinuationSandBlastDispositionService {
         oldMoulds.forEach(code -> originalReleaseTimes.put(code, context.getPreScheduledMouldReleaseTimeMap().get(code)));
         for (String side : sides) {
             MachineScheduleDTO machine = context.getMachineScheduleMap().get(side);
-            if (!replacement && !crossMachineTransfer && this.retainForTypeBlock(context, side, candidates.get(side))) {
-                continue;
-            }
             MachineCleaningWindowDTO event = BeanUtil.copyProperties(candidates.get(side), MachineCleaningWindowDTO.class);
             event.setLhCode(side);
             event.setContinuationMaterialCode(materialCode);
@@ -424,6 +558,49 @@ public class ContinuationSandBlastDispositionService {
                     event.getMouldCode(), event.getReplacementMouldCode(),
                     replacement ? REPLACEMENT_ANALYSIS : "SKU下机重新排产");
         }
+    }
+
+    /**
+     * 按物理喷砂事件固定十小时清洗及两小时首检，同源配对侧各计一条。
+     *
+     * @param context 当前班次及机台快照
+     * @param machineCode 原模所在运行侧
+     * @param window 继续保留在机的清洗窗口
+     * @param materialCode 续作物料
+     */
+    private void retainSandBlastWindow(LhScheduleContext context, String machineCode,
+            MachineCleaningWindowDTO window, String materialCode) {
+        Date start = window.getCleanStartTime();
+        window.setCleanEndTime(LhScheduleTimeUtil.addHours(start, LhScheduleConstant.SAND_BLAST_DURATION_HOURS));
+        window.setReadyTime(LhScheduleTimeUtil.addHours(start, LhScheduleConstant.SAND_BLAST_WITH_INSPECTION_HOURS));
+        boolean paired = this.resolvePairedSandBlastMachine(context, machineCode, window) != null;
+        window.setSandBlastFirstInspectionQty(paired ? 1 : LhScheduleConstant.SAND_BLAST_FIRST_INSPECTION_QTY);
+        LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(), window.getReadyTime());
+        window.setSandBlastInspectionShiftStartTime(shift == null ? null : shift.getShiftStartDateTime());
+        log.info("无备用模具原机喷砂, 工厂={}, 批次={}, 来源={}, 机台={}, 物料={}, 开始={}, 释放={}, 首检量={}",
+                context.getFactoryCode(), context.getBatchNo(), window.getSourcePlanId(), machineCode, materialCode,
+                start, window.getReadyTime(), window.getSandBlastFirstInspectionQty());
+    }
+
+    /**
+     * 查找同时执行同一来源喷砂的另一运行侧，按机台编码直接定位。
+     *
+     * @param context 机台及清洗窗口
+     * @param machineCode 当前运行侧
+     * @param window 本侧来源窗口
+     * @return 同源配对机台，独立运行时为空
+     */
+    private MachineScheduleDTO resolvePairedSandBlastMachine(LhScheduleContext context, String machineCode,
+            MachineCleaningWindowDTO window) {
+        String pairCode = LhSingleControlMachineUtil.resolvePairMachineCode(machineCode);
+        MachineScheduleDTO pair = pairCode == null ? null : context.getMachineScheduleMap().get(pairCode);
+        if (pair == null || CollectionUtils.isEmpty(pair.getCleaningWindowList())) {
+            return null;
+        }
+        return pair.getCleaningWindowList().stream().anyMatch(other ->
+                MachineCleaningOverlapUtil.isSandBlastCleaning(other)
+                        && Objects.equals(window.getCleanStartTime(), other.getCleanStartTime())
+                        && Objects.equals(window.getSourcePlanId(), other.getSourcePlanId())) ? pair : null;
     }
 
     /**
@@ -749,12 +926,12 @@ public class ContinuationSandBlastDispositionService {
      * @param machineCode 本次物理事件的代表运行侧
      * @param window 原喷砂清洗窗口
      * @param source 来源续作SKU
-     * @param inspectionShift 同次固定置换的首检资源班次
+     * @param inspectionStart 同次固定置换的实际首检开始时刻
      * @return 已占用额度或本次成功占用时返回 true，额度不足时返回 false
      */
     private boolean reserveReplacementQuota(LhScheduleContext context, String machineCode,
                                              MachineCleaningWindowDTO window, SkuScheduleDTO source,
-                                             LhShiftConfigVO inspectionShift) {
+                                             Date inspectionStart) {
         String eventKey = this.buildReplacementQuotaKey(machineCode, window,
                 source.getMaterialCode(), source.getProductStatus());
         Map<String, Date> reservations = context.getCleaningPlanRuntimeState().getReplacementQuotaReservationMap();
@@ -763,13 +940,12 @@ public class ContinuationSandBlastDispositionService {
         }
         Date changeTime = window.getCleanStartTime();
         if (AfternoonFirstInspectionLimit.enabled(context) && (LhScheduleTimeUtil.isNoMouldChangeTime(context, changeTime)
-                || AfternoonFirstInspectionLimit.defer(context, changeTime,
-                inspectionShift == null ? null : inspectionShift.getShiftStartDateTime()) != null)) {
+                || AfternoonFirstInspectionLimit.defer(context, changeTime, inspectionStart) != null)) {
             if (log.isInfoEnabled()) {
-                log.info("固定喷砂置换受限，保留清洗, 工厂={}, 批次={}, 机台={}, 物料={}, 原换模开始={}, 原首检班次={}, 已用={}, 上限={}",
+                log.info("固定喷砂置换受限，保留清洗, 工厂={}, 批次={}, 机台={}, 物料={}, 原换模开始={}, 实际首检开始={}, 已用={}, 上限={}",
                         context.getFactoryCode(), context.getBatchNo(), machineCode, source.getMaterialCode(),
-                        LhScheduleTimeUtil.formatDateTime(changeTime), inspectionShift == null ? null : inspectionShift.getShiftType(),
-                        AfternoonFirstInspectionLimit.used(context, changeTime), AfternoonFirstInspectionLimit.limit(context));
+                        LhScheduleTimeUtil.formatDateTime(changeTime), LhScheduleTimeUtil.formatDateTime(inspectionStart),
+                        AfternoonFirstInspectionLimit.used(context, inspectionStart), AfternoonFirstInspectionLimit.limit(context));
             }
             return false;
         }

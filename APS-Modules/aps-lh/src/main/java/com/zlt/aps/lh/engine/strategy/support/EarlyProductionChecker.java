@@ -2,8 +2,10 @@ package com.zlt.aps.lh.engine.strategy.support;
 
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
+import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuDailyPlanQuotaDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
+import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.api.enums.SkuScheduleSourceTypeEnum;
@@ -11,6 +13,8 @@ import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
+import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
+import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -21,10 +25,13 @@ import java.time.ZoneId;
 import java.time.YearMonth;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * SKU提前生产准入判断器。
@@ -561,6 +568,75 @@ public final class EarlyProductionChecker {
     }
 
     /**
+     * 核实当前原机前料已在本轮形成与释放时间一致的正量收尾结果。
+     *
+     * @param context 当前分配结果
+     * @param machine 候选原机
+     * @param sku 接续物料
+     * @return 前料已实际收尾且与后料不同
+     */
+    public static boolean hasConfirmedPredecessorEnding(LhScheduleContext context, MachineScheduleDTO machine,
+            SkuScheduleDTO sku) {
+        if (machine == null || !machine.isEnding() || machine.getEstimatedEndTime() == null
+                || StringUtils.isEmpty(machine.getCurrentMaterialCode())
+                || machine.getCurrentMaterialCode().equals(sku.getMaterialCode())) {
+            return false;
+        }
+        // 下机可晚于生产结束。以最近一条正量分配为前料，防止使用更早的同料收尾。
+        return context.getMachineAssignmentMap().getOrDefault(machine.getMachineCode(), Collections.emptyList()).stream()
+                .filter(result -> result != null && result.getSpecEndTime() != null
+                        && ShiftFieldUtil.resolveScheduledQty(result) > 0)
+                .max(Comparator.comparing(LhScheduleResult::getSpecEndTime))
+                .filter(result -> "1".equals(result.getIsEnd())
+                        && machine.getCurrentMaterialCode().equals(result.getMaterialCode()))
+                .filter(result -> !result.getSpecEndTime().after(machine.getEstimatedEndTime()))
+                .isPresent();
+    }
+
+    /**
+     * 查找当天仍生效的收尾共模反选；未指定机台时仅用于候选和数量上限预判。
+     *
+     * @param context 当前反选预留
+     * @param sku 当前续作补偿来源
+     * @param productionDate 实际生产日
+     * @param machineCode 候选运行侧，未选机时为空
+     * @return 当前候选能否使用对应机台的未来增机名额
+     */
+    public static boolean hasEndingTypeBlockDirective(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate productionDate, String machineCode) {
+        if (!isEligibleContinuationAddMachineEarlyProduction(sku, productionDate)) {
+            return false;
+        }
+        String skuKey = MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(),
+                StringUtils.defaultIfEmpty(sku.getProductStatus(), "S"));
+        return context.getDayTypeBlockReverseSelectionDirectiveList().stream().anyMatch(directive ->
+                !directive.isSatisfied() && !directive.isSuccess() && productionDate.equals(directive.getScheduleDate())
+                        && sku.getFirstAddMachineProductionDate().equals(directive.getExpansionDemandDate())
+                        && sku.getMaterialCode().equals(directive.getMaterialCode())
+                        && skuKey.equals(context.getDayTypeBlockReverseSelectedSkuKeyMap().get(directive.getMachineCode()))
+                        && (machineCode == null || machineCode.equals(directive.getMachineCode())));
+    }
+
+    /**
+     * 在候选归池和新增分量阶段为已反选的收尾机保留一次机会，具体动作在选机后复核。
+     *
+     * @param context 当日反选及需求账本
+     * @param sku 物料及产品状态
+     * @param productionDate 机会所属日
+     * @return 当天可用物理机台上限，非提前补偿返回空
+     */
+    public static Integer resolveReservedContinuationMachineCap(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate productionDate) {
+        Integer cap = resolveEarlyContinuationMachineCap(context, sku, productionDate);
+        if (cap == null || !hasEndingTypeBlockDirective(context, sku, productionDate, null)) {
+            return cap;
+        }
+        int committed = DailyMachineExpansionPlanner.countCommittedMachineDemand(context, sku, productionDate);
+        return Math.max(cap, committed + Math.min(1,
+                DailyMachineExpansionPlanner.remainingEndingTypeBlockDemand(context, sku, productionDate)));
+    }
+
+    /**
      * 在申请新机资源前按实际开产日复核已落实份数，单控双侧及有效前置绑定按物理机去重。
      *
      * @param context 当前排程上下文
@@ -756,7 +832,7 @@ public final class EarlyProductionChecker {
     /**
      * 按目标班次和候选物理机台校验提前生产是否可以使用当前机台。
      *
-     * <p>候选机台已经计入同结构、同班次时允许复用；否则只有当前实时物理机台数严格小于
+     * <p>候选机台已经计入同结构、同班次时按零增量核对实际总数；新增机台只有在实际在机数严格小于
      * 有效计划机台数时才允许新增。同胎胚同结构成型收尾后的候选不占配额，
      * 仍须取得原提前生产资格。单控L/R由结构在机索引统一按物理整机去重。</p>
      *
@@ -792,12 +868,11 @@ public final class EarlyProductionChecker {
                         sku.getStructureName(), sku.getEmbryoCode(), sku.getStructureName(), shift))) {
             return true;
         }
-        if (context.getStructureShiftInMachineIndex().containsPhysicalMachine(
-                sku.getStructureName(), shiftIndex, machineCode)) {
-            return true;
-        }
-        return context.getStructureShiftInMachineIndex().resolveInMachineCount(
-                sku.getStructureName(), shiftIndex) < planMachineCount;
+        Set<String> occupiedMachines = context.getStructureShiftInMachineIndex()
+                .resolveRawInMachinePhysicalCodes(sku.getStructureName(), shiftIndex);
+        String physicalMachine = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
+        int newMachineDelta = occupiedMachines.contains(physicalMachine) ? 0 : 1;
+        return occupiedMachines.size() + newMachineDelta <= planMachineCount;
     }
 
     /**

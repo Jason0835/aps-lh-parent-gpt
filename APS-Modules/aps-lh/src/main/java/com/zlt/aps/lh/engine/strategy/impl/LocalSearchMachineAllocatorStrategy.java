@@ -28,6 +28,7 @@ import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.MachineCleaningOverlapUtil;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.lh.util.ShiftProductionControlUtil;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
@@ -324,6 +325,7 @@ public class LocalSearchMachineAllocatorStrategy {
         Date mouldChangeStartTime = null;
         Date mouldChangeCompleteTime = null;
         Date inspectionTime = null;
+        LocalSearchCapacityEstimate capacityEstimate = LocalSearchCapacityEstimate.empty();
         Date plannedRepairReadyTime = null;
         boolean plannedRepairAffectingSwitch = false;
         // 试制SKU换模需在早班完成，不受开产模式限制；非试制SKU仍受开产模式约束
@@ -367,15 +369,22 @@ public class LocalSearchMachineAllocatorStrategy {
                 return null;
             }
             Date delayedSwitchStartTime = resolveDelayedSwitchStartTime(machine, mouldChangeStartTime, inspectionTime);
-            if (quotaRetry != null && !delayedSwitchStartTime.after(mouldChangeStartTime)) {
-                int previewUsed = this.countAfternoonInspectionReservations(
-                        context, reservationStack, mouldChangeStartTime, inspectionTime);
-                if (!quotaRetry.accepts(context, mouldChangeStartTime, inspectionTime, previewUsed)) {
-                    delayedSwitchStartTime = quotaRetry.getNextStart();
-                }
-            }
             if (!delayedSwitchStartTime.after(mouldChangeStartTime)) {
-                break;
+                Date productionStart = plannedRepairAffectingSwitch ? plannedRepairReadyTime : inspectionTime;
+                capacityEstimate = this.estimateReservation(context, sku, machine, mouldChangeStartTime,
+                        productionStart, shifts);
+                if (capacityEstimate.getTotalQty() <= 0) {
+                    inspectionBalance.rollbackInspection(context, inspectionTime);
+                    mouldChangeBalance.rollbackMouldChange(context, mouldChangeStartTime);
+                    return null;
+                }
+                Date actualInspection = capacityEstimate.getInspectionStart();
+                if (quotaRetry == null || quotaRetry.accepts(context, mouldChangeStartTime, actualInspection,
+                        this.countAfternoonInspectionReservations(context, reservationStack, mouldChangeStartTime,
+                                actualInspection))) {
+                    break;
+                }
+                delayedSwitchStartTime = quotaRetry.getNextStart();
             }
             inspectionBalance.rollbackInspection(context, inspectionTime);
             mouldChangeBalance.rollbackMouldChange(context, mouldChangeStartTime);
@@ -389,38 +398,38 @@ public class LocalSearchMachineAllocatorStrategy {
         if (mouldChangeStartTime == null || inspectionTime == null) {
             return null;
         }
-        /*
-         * 换模总时长已包含首检时长，不再额外增加首检小时；命中05时直接以维修重叠处理后的
-         * 完整预热结束时刻作为正式生产起点，不能使用维修前的换模完成时刻。
-         */
-        Date productionStartTime = plannedRepairAffectingSwitch ? plannedRepairReadyTime : inspectionTime;
+        long penaltyScore = capacityEstimate.getPenaltyScore() + machineRank;
+        return new LocalSearchReservationToken(machineCode, mouldChangeStartTime, inspectionTime,
+                capacityEstimate.getInspectionStart(), capacityEstimate.getSpecEndTime(), penaltyScore);
+    }
+
+    /**
+     * 按机台实际开产边界计算预占候选的产量和真实首检时刻。
+     *
+     * @param context 排程上下文
+     * @param sku 当前后物料
+     * @param machine 当前运行侧
+     * @param mouldChangeStartTime 本次真实换模开始
+     * @param productionStartTime 完成准备或维修预热的最早时刻
+     * @param shifts 候选生产班次
+     * @return 产能估算及实际首检占用
+     */
+    private LocalSearchCapacityEstimate estimateReservation(LhScheduleContext context, SkuScheduleDTO sku,
+            MachineScheduleDTO machine, Date mouldChangeStartTime, Date productionStartTime,
+            List<LhShiftConfigVO> shifts) {
         int machineMouldQty = ShiftCapacityResolverUtil.resolveMachineMouldQty(machine);
         int runtimeShiftCapacity = ShiftCapacityResolverUtil.resolveRuntimeShiftCapacity(
                 context, machine, sku.getShiftCapacity());
         Date firstProductionStartTime = ShiftProductionControlUtil.resolveFirstSchedulableStartIgnoringCleaning(
                 context,
-                machineCode,
+                machine.getMachineCode(),
                 productionStartTime,
                 shifts,
                 runtimeShiftCapacity,
                 sku.getLhTimeSeconds(),
                 machineMouldQty);
-        if (firstProductionStartTime == null) {
-            inspectionBalance.rollbackInspection(context, inspectionTime);
-            mouldChangeBalance.rollbackMouldChange(context, mouldChangeStartTime);
-            return null;
-        }
-        LocalSearchCapacityEstimate capacityEstimate = estimateCapacity(
-                context, sku, machine, mouldChangeStartTime, firstProductionStartTime, shifts);
-        if (capacityEstimate.getTotalQty() <= 0 || capacityEstimate.getSpecEndTime() == null) {
-            // 产能不可行时回滚已占用的首检/换模窗口
-            inspectionBalance.rollbackInspection(context, inspectionTime);
-            mouldChangeBalance.rollbackMouldChange(context, mouldChangeStartTime);
-            return null;
-        }
-        long penaltyScore = capacityEstimate.getPenaltyScore() + machineRank;
-        return new LocalSearchReservationToken(machineCode, mouldChangeStartTime, inspectionTime,
-                capacityEstimate.getSpecEndTime(), penaltyScore);
+        return firstProductionStartTime == null ? LocalSearchCapacityEstimate.empty()
+                : this.estimateCapacity(context, sku, machine, mouldChangeStartTime, firstProductionStartTime, shifts);
     }
 
     /**
@@ -437,11 +446,11 @@ public class LocalSearchMachineAllocatorStrategy {
         if (reservations.isEmpty() || !AfternoonFirstInspectionLimit.counts(context, start, inspection)) {
             return 0;
         }
-        String dateKey = LhScheduleTimeUtil.formatDate(start);
-        return (int) reservations.stream().filter(token -> dateKey.equals(
-                LhScheduleTimeUtil.formatDate(token.getMouldChangeStartTime())))
+        String dateKey = LhScheduleTimeUtil.formatDate(inspection);
+        return (int) reservations.stream().filter(token -> token.getInspectionStart() != null
+                        && dateKey.equals(LhScheduleTimeUtil.formatDate(token.getInspectionStart())))
                 .filter(token -> AfternoonFirstInspectionLimit.counts(
-                        context, token.getMouldChangeStartTime(), token.getInspectionTime())).count();
+                        context, token.getMouldChangeStartTime(), token.getInspectionStart())).count();
     }
 
     /**
@@ -761,7 +770,9 @@ public class LocalSearchMachineAllocatorStrategy {
             return LocalSearchCapacityEstimate.empty();
         }
         long penaltyScore = productionStartTime.getTime() / MILLIS_PER_MINUTE + (long) remainingQty * INFEASIBLE_PENALTY;
-        return new LocalSearchCapacityEstimate(totalQty, specEndTime, penaltyScore);
+        Date actualInspection = embryoAvailableTimeConstrained && embryoFirstInspectionLanded ? productionStartTime
+                : AfternoonFirstInspectionLimit.inspectionTime(firstInspectionAllocationPlan);
+        return new LocalSearchCapacityEstimate(totalQty, specEndTime, penaltyScore, actualInspection);
     }
 
     private int resolveFirstInspectionCapacityOutsideProductionWindow(LhScheduleContext context,
@@ -876,14 +887,30 @@ final class LocalSearchReservationToken {
     private final String machineCode;
     private final Date mouldChangeStartTime;
     private final Date inspectionTime;
+    /**
+     * 首检实际占用起点，额度判定与班次计量分别使用各自时间。
+     */
+    @Getter
+    private final Date inspectionStart;
     private final Date specEndTime;
     private final long penaltyScore;
 
+    /**
+     * 保存本次局部搜索分支领取的资源和占用边界。
+     *
+     * @param machineCode 运行机台
+     * @param mouldChangeStartTime 换模开始
+     * @param inspectionTime 首检均衡资源回滚时刻
+     * @param inspectionStart 真实首检开始
+     * @param specEndTime 预计收尾
+     * @param penaltyScore 选机评分
+     */
     LocalSearchReservationToken(String machineCode, Date mouldChangeStartTime, Date inspectionTime,
-                                Date specEndTime, long penaltyScore) {
+                                Date inspectionStart, Date specEndTime, long penaltyScore) {
         this.machineCode = machineCode;
         this.mouldChangeStartTime = mouldChangeStartTime;
         this.inspectionTime = inspectionTime;
+        this.inspectionStart = inspectionStart;
         this.specEndTime = specEndTime;
         this.penaltyScore = penaltyScore;
     }
@@ -917,17 +944,31 @@ final class LocalSearchReservationToken {
 final class LocalSearchCapacityEstimate {
 
     private final int totalQty;
+    /**
+     * 首检实际占用起点，额度判定与班次计量分别使用各自时间。
+     */
+    @Getter
+    private final Date inspectionStart;
     private final Date specEndTime;
     private final long penaltyScore;
 
-    LocalSearchCapacityEstimate(int totalQty, Date specEndTime, long penaltyScore) {
+    /**
+     * 保存局部预演的产量、时间与评分。
+     *
+     * @param totalQty 可排数量
+     * @param specEndTime 预计收尾
+     * @param penaltyScore 选机评分
+     * @param inspectionStart 真实首检开始
+     */
+    LocalSearchCapacityEstimate(int totalQty, Date specEndTime, long penaltyScore, Date inspectionStart) {
         this.totalQty = totalQty;
+        this.inspectionStart = inspectionStart;
         this.specEndTime = specEndTime;
         this.penaltyScore = penaltyScore;
     }
 
     static LocalSearchCapacityEstimate empty() {
-        return new LocalSearchCapacityEstimate(0, null, Long.MAX_VALUE);
+        return new LocalSearchCapacityEstimate(0, null, Long.MAX_VALUE, null);
     }
 
     int getTotalQty() {

@@ -59,9 +59,7 @@ public class SingleControlModeSnapshotInitializer {
             int initialTargetQty = initialTargetQtyMap.getOrDefault(entry.getKey(), 0);
             // 单控粒度只由排程开始时冻结的真实待排量决定，所有施工阶段使用同一4条边界。
             // 多个试制SKU同时待排只参与SKU竞争，不得把大余量SKU重新降为单边模式。
-            SingleControlMachineModeEnum mode = initialTargetQty <= SINGLE_SIDE_MAX_TARGET_QTY
-                    ? SingleControlMachineModeEnum.SINGLE_SIDE
-                    : SingleControlMachineModeEnum.WHOLE_PAIR;
+            SingleControlMachineModeEnum mode = modeForTargetQty(initialTargetQty);
             context.getSingleControlModeSnapshotMap().put(entry.getKey(), mode);
             log.info("单控机台模式冻结, factoryCode: {}, batchNo: {}, materialCode: {}, constructionStage: {}, "
                             + "initialTargetQty: {}, mode: {}, rule: {}",
@@ -71,6 +69,34 @@ public class SingleControlModeSnapshotInitializer {
         context.setSingleControlModeSnapshotInitialized(true);
         log.info("单控机台模式快照初始化完成, factoryCode: {}, batchNo: {}, skuCount: {}",
                 context.getFactoryCode(), context.getBatchNo(), uniqueSkuMap.size());
+    }
+
+    /**
+     * 在续作分类阶段预判运行侧是否必须整机配对，沿用正式冻结的初始数量口径。
+     *
+     * @param context 当前批次的数量账本及冻结快照
+     * @param sku 待补入首班的续作来源
+     * @return 本次排程的单控数量粒度
+     */
+    public static SingleControlMachineModeEnum previewMode(LhScheduleContext context, SkuScheduleDTO sku) {
+        SingleControlMachineModeEnum frozen = LhSingleControlMachineUtil.resolveFrozenMode(context, sku);
+        if (frozen != null) {
+            return frozen;
+        }
+        Integer initial = context.getSingleControlInitialTargetQtyMap()
+                .get(LhSingleControlMachineUtil.buildSkuModeKey(sku));
+        return modeForTargetQty(initial == null ? resolveInitialTargetQty(context, sku) : initial);
+    }
+
+    /**
+     * 将本轮初始待排量映射为单控数量粒度。
+     *
+     * @param initialTargetQty 首次分班前的实际待排量
+     * @return 单边或整机模式
+     */
+    private static SingleControlMachineModeEnum modeForTargetQty(int initialTargetQty) {
+        return initialTargetQty <= SINGLE_SIDE_MAX_TARGET_QTY
+                ? SingleControlMachineModeEnum.SINGLE_SIDE : SingleControlMachineModeEnum.WHOLE_PAIR;
     }
 
     /**
@@ -105,7 +131,7 @@ public class SingleControlModeSnapshotInitializer {
      * @param sku 待冻结SKU
      * @return 实际硫化余量、特殊场景下的严格业务目标量；账本缺失等异常场景返回 0
      */
-    private int resolveInitialTargetQty(LhScheduleContext context, SkuScheduleDTO sku) {
+    private static int resolveInitialTargetQty(LhScheduleContext context, SkuScheduleDTO sku) {
         // 优先使用实际硫化余量，避免满排模式下理论窗口产能覆盖实际待排量
         int surplusQty = Math.max(0, sku.getSurplusQty());
         if (surplusQty > 0) {

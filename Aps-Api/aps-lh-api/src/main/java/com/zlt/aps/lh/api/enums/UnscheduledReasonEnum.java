@@ -55,6 +55,10 @@ public enum UnscheduledReasonEnum {
     CONTINUATION_LOCKED_REMAINING("CONTINUATION_LOCKED_REMAINING", "S4.4", "同物料多状态续作跨窗口延续", 155, false),
     SINGLE_CONTROL_CONTINUATION_BLOCKED("SINGLE_CONTROL_CONTINUATION_BLOCKED", "S4.4", "单控整机续作条件不满足", 175, false),
     TARGET_CLEARED_BY_RULE("TARGET_CLEARED_BY_RULE", "S4.3/S4.4", "排产目标被规则清零", 170, true),
+    /**
+     * 正规物料首次完全新增时硫化余量不足。
+     */
+    FORMAL_NEW_LOW_SURPLUS("FORMAL_NEW_LOW_SURPLUS", "S4.5", "正规物料完全新增余量低于阈值", 190, true),
     SMALL_ENDING_SURPLUS("SMALL_ENDING_SURPLUS", "S4.4/S4.5", "收尾小余量不排产", 180, true),
     MOULD_QUANTITY_INSUFFICIENT("MOULD_QUANTITY_INSUFFICIENT", "S4.4/S4.5", "模具数量不足", 165, false),
     MOULD_LEDGER_UNAVAILABLE("MOULD_LEDGER_UNAVAILABLE", "S4.4/S4.5", "模具台账不可用", 170, false),

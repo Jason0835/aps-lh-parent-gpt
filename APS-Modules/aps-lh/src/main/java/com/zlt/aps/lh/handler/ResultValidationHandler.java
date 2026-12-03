@@ -72,6 +72,12 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
     @Resource
     private LhCleaningScheduleService cleaningScheduleService = new LhCleaningScheduleService();
 
+    /**
+     * 在清洗最终裁决前按实际生产结果试排次日早班。
+     */
+    @Resource
+    private FutureDryIceMorningPromotion dryIceMorningPromotion = new FutureDryIceMorningPromotion();
+
     @Resource
     private ScheduleEventPublisher scheduleEventPublisher;
 
@@ -147,6 +153,9 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             // 仅兼容旧窗口的前插排身份；公共设备计划不登记此身份，不能套用旧06:00规则。
             rollbackInvalidPrecisionPreInsertResults(context);
             logPrecisionIdleFallbacks(context);
+
+            // 先按已提交的收尾及承接事实试排早班，同日守恒的结果供胶囊核对和交替生成共同使用。
+            dryIceMorningPromotion.apply(context);
 
             // 模数规范化完成后按最终实际班次量重建胶囊次数；这里只核对，不得再次扣减计划量。
             capsuleReplacementRuleService.verifyFinalState(context);
@@ -388,7 +397,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             int shiftIndex, int quantity, Date start, Date end) {
         LhShiftConfigVO shift = LhScheduleTimeUtil.getShiftByIndex(context, context.getScheduleDate(), shiftIndex);
         if (ShiftCapacityResolverUtil.findSameShiftContinuationRepair(Collections.singletonList(repair),
-                result.getLhMachineCode(), shift, result.getScheduleType()) == null) {
+                result.getLhMachineCode(), shift, result.getScheduleType(), result.getNormalProductionStartTime()) == null) {
             return null;
         }
         MachineScheduleDTO machine = context.getMachineScheduleMap().get(result.getLhMachineCode());
@@ -802,6 +811,8 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
         }
         context.setMouldResourceContext(MouldResourceContext.from(context));
         resetPrecisionPreInsertWindow(context, machine);
+        // 同组撤销限定同一物理机，整机刷新一次，避免最终空班备注继续占用已撤销的结构名额。
+        ResultShiftTimeUtil.refreshStructureMachineIndex(context, result.getLhMachineCode());
         log.warn("精度前插排最终复核失败并撤销, 机台: {}, SKU: {}, 撤销结果数: {}, "
                         + "撤销量: {}, 原因: {}, 处理结果: 机台空等至精度开始",
                 result.getLhMachineCode(), result.getMaterialCode(),
@@ -1594,6 +1605,13 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             if (normalizedQty == planQty) {
                 continue;
             }
+            Date start = ShiftFieldUtil.getShiftStartTime(result, shiftIndex);
+            Date end = ShiftFieldUtil.getShiftEndTime(result, shiftIndex);
+            if (resultMachine != null && resultMachine.getMaintenanceWindowList().stream().anyMatch(window ->
+                    ShiftCapacityResolverUtil.resolvePrecisionFixedWindow(window, result.getLhMachineCode(), start, end) != null)) {
+                // 独立精度窗口也已按固定量扣账，奇数配置不能在落库前再次向上补模。
+                continue;
+            }
             // 保存前归整改变实际数量，必须同步时间；首检已落班的原始归属不重排。
             Date normalizedEndTime = this.resolveNormalizedShiftEndTime(context, result, shiftIndex, normalizedQty);
             ShiftFieldUtil.setShiftPlanQty(result, shiftIndex, normalizedQty,
@@ -2303,6 +2321,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
 
         List<LhMouldChangePlan> plans = context.getMouldChangePlanList();
         Map<LhMouldChangePlan, String> planProductStatusMap = new IdentityHashMap<LhMouldChangePlan, String>();
+        Map<LhMouldChangePlan, LhMouldChangePlan> committedSources = new IdentityHashMap<>();
         List<LhMouldChangePlan> replacementPlans = new ArrayList<>();
         // rollingStateMap 用于在同一机台连续换模时逐条推进前规格。
         Map<String, RollingMachineState> rollingStateMap = new HashMap<>();
@@ -2380,6 +2399,11 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             plans.add(plan);
             if (beforeSource != null) {
                 outputSources.put(result, beforeSource);
+                if (MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(changeMouldType)
+                        && (beforeSource == context.getPreviousAlternateResultPlanMap().get(result)
+                        || beforeSource == context.getPreviousAlternateBeforeMaterialSourceMap().get(result))) {
+                    committedSources.put(plan, beforeSource);
+                }
             }
             planProductStatusMap.put(plan, result.getProductStatus());
 
@@ -2392,7 +2416,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             replacementPlans.forEach(plan -> this.applyOnlySandBlastSourcePlanPresentation(context, plan));
         }
         planOrder = this.appendCleaningMouldChangePlans(
-                context, plans, planOrder, changeResults, planProductStatusMap);
+                context, plans, planOrder, changeResults, planProductStatusMap, committedSources);
         logOutOfWindowMouldChangePlans(context, plans);
         log.info("生成模具交替计划完成, 共 {} 条", plans.size());
         return planProductStatusMap;
@@ -3306,7 +3330,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
      * @param context 排程上下文
      */
     private void validateMouldChangePlanQuota(LhScheduleContext context) {
-        if (Objects.isNull(context) || CollectionUtils.isEmpty(context.getMouldChangePlanList())) {
+        if (Objects.isNull(context)) {
             return;
         }
         Map<String, List<String>> morningMachineMap = new TreeMap<>();
@@ -3317,8 +3341,10 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
          * 先用实际整机提交关系确认唯一双侧动作，避免展示前料不同把同一次动作拆开；
          * 无提交证据时仍按物理机台、时间、类型及前后物料配对，独立真实动作不合并。
          */
+        List<LhMouldChangePlan> plans = context.getMouldChangePlanList() == null
+                ? Collections.emptyList() : context.getMouldChangePlanList();
         Map<LhMouldChangePlan, LhMouldChangePlan> committedPairPrimaries =
-                CommittedWholeSingleControlPlanPairs.resolve(context, context.getMouldChangePlanList());
+                CommittedWholeSingleControlPlanPairs.resolve(context, plans);
         if (!committedPairPrimaries.isEmpty()) {
             String detail = committedPairPrimaries.entrySet().stream().map(entry ->
                     "主侧=" + entry.getValue().getLhMachineCode() + ", 配对侧=" + entry.getKey().getLhMachineCode()
@@ -3329,7 +3355,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             PriorityTraceLogHelper.appendProcessLog(context, "整机配对换模配额复核", detail);
         }
         Map<String, int[]> singleControlEventSideCountMap = new HashMap<>();
-        for (LhMouldChangePlan plan : context.getMouldChangePlanList()) {
+        for (LhMouldChangePlan plan : plans) {
             // 同SKU喷砂置换也是实际换模，与普通01/02动作共用物理事件去重及次数复核。
             if (!this.shouldCountMouldChangePlan(plan) || Objects.isNull(plan.getPlanDate())) {
                 continue;
@@ -3356,6 +3382,13 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
          * 最终问题输出沿用均衡阶段的确定性顺序：日期升序，同日早班、中班、全日。
          * 机台清单在记录前再按编码排序，避免换模计划生成顺序影响接口和过程日志内容。
          */
+        context.getCleaningPlanRuntimeState().getIndependentInspectionQuotaMap().forEach((event, shift) -> {
+            String date = LhScheduleTimeUtil.formatDate(shift.getWorkDate());
+            String machine = StringUtils.substringBefore(event, "|");
+            dailyMachineMap.computeIfAbsent(date, key -> new ArrayList<>()).add(machine);
+            Map<String, List<String>> byShift = shift.isAfternoonShift() ? afternoonMachineMap : morningMachineMap;
+            byShift.computeIfAbsent(date, key -> new ArrayList<>()).add(machine);
+        });
         Set<String> dateKeySet = new TreeSet<>(dailyMachineMap.keySet());
         for (String dateKey : dateKeySet) {
             this.validateMouldChangeShiftLimit(
@@ -3489,15 +3522,27 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
      * @param planOrder 当前计划顺序
      * @param changeResults 最终换模排程结果
      * @param planProductStatusMap 交替计划对应产品状态
+     * @param committedSources 实际交替计划与正式承接历史原指令的对应关系
      * @return 下一个计划顺序
      */
     private int appendCleaningMouldChangePlans(LhScheduleContext context,
                                                List<LhMouldChangePlan> plans,
                                                int planOrder,
                                                List<LhScheduleResult> changeResults,
-                                               Map<LhMouldChangePlan, String> planProductStatusMap) {
+                                               Map<LhMouldChangePlan, String> planProductStatusMap,
+                                               Map<LhMouldChangePlan, LhMouldChangePlan> committedSources) {
         return cleaningScheduleService.appendCleaningMouldChangePlans(context, plans, planOrder,
                 planProductStatusMap, new LhCleaningPlanFinalizer.PlanOutputSupport() {
+                    /**
+                     * 提供实际换活字块动作正式承接的历史指令。
+                     *
+                     * @return 按实际交替计划对象关联的正式历史指令
+                     */
+                    @Override
+                    public Map<LhMouldChangePlan, LhMouldChangePlan> committedTypeBlockSources() {
+                        return committedSources;
+                    }
+
                     /**
                      * 复用公共交替编号及清洗时点前料滚动信息。
                      *

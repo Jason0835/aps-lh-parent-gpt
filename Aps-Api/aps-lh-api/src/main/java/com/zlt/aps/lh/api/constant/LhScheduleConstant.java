@@ -406,6 +406,11 @@ public final class LhScheduleConstant {
     public static final int CLEANING_ONLINE_MOULD_CHECK_ENABLED = 0;
 
     /**
+     * 精度计划执行日固定计划量，按物理机台配置（条）。
+     */
+    public static final int PRECISION_PLAN_FIXED_QTY = 2;
+
+    /**
      * 计划性维修固定排产量（条），维修开始班次固定只排该数量，不按时间折算
      */
     public static final int PLANNED_REPAIR_FIXED_QTY = 2;
@@ -816,4 +821,8 @@ public final class LhScheduleConstant {
      * 硫化日计划调整4
      */
     public static final Integer ADJUST_4 = 4;
+    /**
+     * 正规物料完全新增最小硫化余量（条）。
+     */
+    public static final int FORMAL_NEW_MIN_SURPLUS_QTY = 10;
 }

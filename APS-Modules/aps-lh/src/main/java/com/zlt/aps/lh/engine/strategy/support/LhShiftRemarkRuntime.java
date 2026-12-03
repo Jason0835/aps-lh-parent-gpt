@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.engine.strategy.support;
 
+import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
@@ -46,6 +47,10 @@ public final class LhShiftRemarkRuntime {
      */
     private Map<LhMouldChangePlan, List<LhShiftDelayEvidence>> historicalEvidence = new IdentityHashMap<>();
     /**
+     * 最终独立干冰交替计划对应的实际在机窗口，按运行侧分组，每次生成交替计划时重建。
+     */
+    private final Map<String, List<MachineCleaningWindowDTO>> independentDryIceWindows = new LinkedHashMap<>();
+    /**
      * 当前局部收集域，不保存到快照或班次9副本。
      */
     private Scope activeScope;
@@ -53,6 +58,15 @@ public final class LhShiftRemarkRuntime {
      * 当前上下文内单调递增的尝试身份。
      */
     private long nextAttemptId;
+
+    /**
+     * 提供最终独立干冰窗口，供生成交替计划和班次备注共用。
+     *
+     * @return 本次排程各运行侧实际安排的独立干冰窗口
+     */
+    public Map<String, List<MachineCleaningWindowDTO>> getIndependentDryIceWindows() {
+        return independentDryIceWindows;
+    }
 
     /**
      * 开启独立局部域，关闭时恢复父域并丢弃未被采用的证据。

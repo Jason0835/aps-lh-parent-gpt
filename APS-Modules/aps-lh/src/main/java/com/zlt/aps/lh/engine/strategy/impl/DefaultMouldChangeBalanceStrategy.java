@@ -345,7 +345,8 @@ public class DefaultMouldChangeBalanceStrategy implements IMouldChangeBalanceStr
             // 停机、禁换模或跨日顺延后，限额与已用次数均按最新落点日期读取。
             String dateKey = LhScheduleTimeUtil.resolveMouldChangeQuotaDateKey(context, cursor);
             int[] counts = countMap.getOrDefault(dateKey, new int[]{0, 0});
-            if (strictLimits && this.getTotalUsed(counts) >= this.getDailyLimit(context, dateKey)) {
+            if (this.getTotalUsed(counts) >= this.getDailyLimit(context, dateKey)
+                    && (strictLimits || context.getCleaningPlanRuntimeState().hasIndependentInspectionOn(dateKey))) {
                 this.recordQuotaDelay(context, machineCode, cursor,
                         this.getNextCalendarDayMorningStart(context, cursor), "CHANGEOVER_DAILY_QUOTA",
                         this.getTotalUsed(counts), this.getDailyLimit(context, dateKey));

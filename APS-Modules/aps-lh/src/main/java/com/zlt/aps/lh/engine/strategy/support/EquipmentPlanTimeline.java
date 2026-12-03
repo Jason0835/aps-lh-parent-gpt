@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.engine.strategy.support;
 
+import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.domain.dto.MachineMaintenanceWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.PrecisionMaintenanceJudgeDTO;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
@@ -89,7 +90,19 @@ public final class EquipmentPlanTimeline {
      * @return 不共享可变日期的实际维护窗口
      */
     public MachineMaintenanceWindowDTO toMaintenanceWindow(String machineCode) {
+        return toMaintenanceWindow(machineCode, LhScheduleConstant.PRECISION_PLAN_FIXED_QTY);
+    }
+
+    /**
+     * 按批次参数发布指定运行侧的精度窗口。
+     *
+     * @param machineCode 被约束的运行侧机台
+     * @param fixedQty 精度执行日的整机固定量
+     * @return 独立的实际维护窗口
+     */
+    public MachineMaintenanceWindowDTO toMaintenanceWindow(String machineCode, int fixedQty) {
         MachineMaintenanceWindowDTO window = new MachineMaintenanceWindowDTO();
+        window.setPrecisionPlanFixedQty(fixedQty);
         window.setPrecisionPlanId(precisionPlanId);
         window.setMachineCode(machineCode);
         window.setEquipmentPlanManaged(true);

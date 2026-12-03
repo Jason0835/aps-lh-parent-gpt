@@ -291,7 +291,7 @@ public class StructureMinMachineRetentionService {
     }
 
     /**
-     * 统计提前生产资格班次内仍应计入结构的物理机台。
+     * 统计当天末班的实际在机数，供提前生产资格登记和逐机复核使用。
      *
      * <p>复用统一结构班次在机口径。正量收尾机台在其收尾班次仍完整计入，不能因班内
      * 收尾时间提前释放本班次名额；只有后续班次无计划且无清洗、精度或维修占用时才不计入。</p>
@@ -305,8 +305,10 @@ public class StructureMinMachineRetentionService {
             LhScheduleContext context,
             String structureName,
             LhShiftConfigVO shift) {
-        return this.resolveEffectiveStructureMachineStatistics(
-                context, structureName, shift);
+        StructureEarlyProductionAdmission admission =
+                this.resolveEffectiveStructureMachineStatistics(context, structureName, shift);
+        admission.setScheduledStructureCount(admission.getRawScheduledPhysicalMachineCodes().size());
+        return admission;
     }
 
     /**

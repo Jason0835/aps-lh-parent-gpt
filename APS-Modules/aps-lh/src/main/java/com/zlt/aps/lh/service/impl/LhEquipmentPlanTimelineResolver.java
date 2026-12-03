@@ -50,7 +50,7 @@ public class LhEquipmentPlanTimelineResolver {
     }
 
     /**
-     * 为普通精度冻结维修与精度并行后的准备边界，保留精度原始本体起止。
+     * 冻结精度与维修、强制精度与盘点并行后的准备边界，保留精度本体起止。
      * 资格及每日额度仍由原精度判定负责，未支持的停机由正式接受门禁拒绝。
      *
      * @param context 已归一实际维修时间的上下文
@@ -61,8 +61,8 @@ public class LhEquipmentPlanTimelineResolver {
     public EquipmentPlanTimeline resolvePrecisionWithRepair(LhScheduleContext context,
             PrecisionMaintenanceJudgeDTO decision, String inputVersion) {
         EquipmentPlanTimeline precision = this.resolvePrecision(context, decision, inputVersion);
-        RepairPlanResult repair = LhRepairOverlapResolver.resolvePrecisionPreparation(context,
-                precision.getPhysicalMachineCode(), precision.getMaintenanceStartTime(), precision.getMaintenanceReadyTime());
+        RepairPlanResult repair = LhRepairOverlapResolver.resolvePrecisionPreparation(context, precision,
+                precision.getMaintenanceReadyTime());
         return new EquipmentPlanTimeline(decision, repair.getProductionNotBefore(), inputVersion);
     }
 

@@ -9,6 +9,7 @@ import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.api.enums.ShiftEnum;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.DeviceStopMachineSource;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateActionPlan;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.service.impl.LhCleaningRepairOverlapPolicy;
@@ -189,6 +190,22 @@ public final class CleaningDispositionResolver {
      */
     public static List<MachineCleaningWindowDTO> resolvePhysicalReleaseWindows(LhScheduleContext context,
             String machineCode, List<MachineCleaningWindowDTO> windows, Date changeStart) {
+        return resolvePhysicalReleaseWindows(context, machineCode, windows, changeStart, null);
+    }
+
+    /**
+     * 在前料交机判断中放行同一运行侧、同一喷砂来源的精确起点，产能仍扣除清洗。
+     *
+     * @param context 当前排程上下文
+     * @param machineCode 被核对的运行侧
+     * @param windows 画像或设备的清洗窗口
+     * @param changeStart 候选交机时刻
+     * @param historical 当前降模请求已保留的历史原模喷砂来源
+     * @return 交机时仍须等待的清洗窗口
+     */
+    public static List<MachineCleaningWindowDTO> resolvePhysicalReleaseWindows(LhScheduleContext context,
+            String machineCode, List<MachineCleaningWindowDTO> windows, Date changeStart,
+            MachineCleaningWindowDTO historical) {
         if (Objects.isNull(windows)) {
             return Collections.emptyList();
         }
@@ -196,6 +213,14 @@ public final class CleaningDispositionResolver {
             windows = windows.stream()
                     .filter(window -> !HistoricalMouldCleaningTransferSupport.isDetached(context, window))
                     .collect(Collectors.toList());
+        }
+        MachineCleaningWindowDTO parallel = historical != null ? historical
+                : context.getCleaningPlanRuntimeState().getReductionTypeBlockWindows().get(machineCode);
+        if (parallel != null && parallel.getCleanStartTime().equals(changeStart)) {
+            // 仅放行该来源在喷砂起点的准备交接，计算生产容量时仍使用完整的清洗和首检窗口。
+            windows = windows.stream().filter(window -> window == null
+                    || !Objects.equals(parallel.getSourcePlanId(), window.getSourcePlanId())
+                    || !changeStart.equals(window.getCleanStartTime())).collect(Collectors.toList());
         }
         boolean candidate = Objects.nonNull(changeStart)
                 && changeStart.equals(context.getTimedMachineOffCleaningCandidateMap().get(machineCode));
@@ -375,9 +400,6 @@ public final class CleaningDispositionResolver {
                 .collect(Collectors.toList());
         LhScheduleResult latest = sourceResults.stream()
                 .max(Comparator.comparing(LhScheduleResult::getSpecEndTime)).orElse(null);
-        if (Objects.isNull(latest)) {
-            return null;
-        }
         if (!window.isOffMachineCleaning() && MachineCleaningOverlapUtil.isDryIceCleaning(window)
                 && Objects.nonNull(window.getCleanStartTime())) {
             LhScheduleResult occupying = resolveDryIceOccupyingResult(context, machineCode, window, latest);
@@ -385,9 +407,13 @@ public final class CleaningDispositionResolver {
                 return CleaningScheduleRuleUtil.shouldSkipCleaningByResultEnding(occupying) ? occupying : null;
             }
             // 尚无已提交后料时保留次日窗口，供候选容量计算继续扣除，不能先按前日收尾撤销。
-            if (latest.getSpecEndTime().before(LhScheduleTimeUtil.clearTime(window.getCleanStartTime()))) {
+            if (latest != null
+                    && latest.getSpecEndTime().before(LhScheduleTimeUtil.clearTime(window.getCleanStartTime()))) {
                 return null;
             }
+        }
+        if (latest == null) {
+            return null;
         }
         if (!window.isOffMachineCleaning()) {
             return CleaningScheduleRuleUtil.shouldSkipCleaningByResultEnding(latest) ? latest : null;
@@ -408,11 +434,23 @@ public final class CleaningDispositionResolver {
      * @param context 当前批次的已提交结果
      * @param machineCode 清洗运行侧
      * @param window 实际干冰窗口
-     * @param sourceResult 来源物料最终结果及原完整模具组
+     * @param sourceResult 来源物料的正量结果，前料零产量释放时为空
      * @return 清洗时刻占用原模具的结果；无可靠承接证据时为空
      */
     private static LhScheduleResult resolveDryIceOccupyingResult(LhScheduleContext context, String machineCode,
             MachineCleaningWindowDTO window, LhScheduleResult sourceResult) {
+        String sourceMouldCode;
+        if (sourceResult == null) {
+            // 前料零产量释放时，只用同一运行侧的停机计划指定模具核实已提交后料。
+            DeviceStopMachineSource source = DeviceStopMachineResolver.resolveSource(context, window.getSourcePlanId());
+            if (source == null || !machineCode.equals(source.getRuntimeMachineCode())
+                    || source.getSourceMouldCodes().isEmpty()) {
+                return null;
+            }
+            sourceMouldCode = String.join(",", source.getSourceMouldCodes());
+        } else {
+            sourceMouldCode = sourceResult.getMouldCode();
+        }
         Date cleanStartTime = window.getCleanStartTime();
         return context.getScheduleResultList().stream().filter(Objects::nonNull)
                 .filter(result -> coversMachineSide(result.getLhMachineCode(), machineCode))
@@ -420,8 +458,7 @@ public final class CleaningDispositionResolver {
                 .filter(result -> Objects.nonNull(result.getSpecEndTime())
                         && result.getSpecEndTime().after(cleanStartTime))
                 .filter(result -> result == sourceResult
-                        || (StringUtils.isNotBlank(sourceResult.getMouldCode())
-                        && LhMouldCodeUtil.isSameMouldCodeSet(sourceResult.getMouldCode(), result.getMouldCode())))
+                        || LhMouldCodeUtil.isSameMouldCodeSet(sourceMouldCode, result.getMouldCode()))
                 .filter(result -> {
                     Date occupationStart = resolveDryIceOccupationStart(result);
                     return Objects.nonNull(occupationStart) && !occupationStart.after(cleanStartTime);

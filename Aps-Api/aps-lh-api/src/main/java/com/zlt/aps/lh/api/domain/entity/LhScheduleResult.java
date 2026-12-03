@@ -1304,6 +1304,14 @@ public class LhScheduleResult extends BaseEntity implements Serializable {
     private Date changeoverFirstShiftStartTime;
 
     /**
+     * 新增物料首次分配正常生产量的起点，用于跨日续排、数量回裁及维修时间校正。
+     */
+    @JsonIgnore
+    @TableField(exist = false)
+    @EqualsAndHashCode.Exclude
+    private Date normalProductionStartTime;
+
+    /**
      * 本结果行首班含首检总量上限，只在运行期使用；单控整机预演按单侧折算，合计扣账时还原。
      */
     @JsonIgnore

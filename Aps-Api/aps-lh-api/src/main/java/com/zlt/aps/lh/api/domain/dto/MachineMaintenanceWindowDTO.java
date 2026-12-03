@@ -32,6 +32,10 @@ public class MachineMaintenanceWindowDTO {
     private Date maintenanceStartTime;
     /** 保养结束时间 */
     private Date maintenanceEndTime;
+    /**
+     * 本次精度执行日的整机固定计划量；仅实际登记的精度窗口携带。
+     */
+    private Integer precisionPlanFixedQty;
     /** 是否由设备计划公共编排发布；预热已统一适配，不得重复追加预热或套用旧06:00规则。 */
     private boolean equipmentPlanManaged;
     /** 精度保养后上胶囊及预热完成时间，不包含公共首检。 */
@@ -66,6 +70,7 @@ public class MachineMaintenanceWindowDTO {
      */
     public MachineMaintenanceWindowDTO copy() {
         MachineMaintenanceWindowDTO target = new MachineMaintenanceWindowDTO();
+        target.setPrecisionPlanFixedQty(precisionPlanFixedQty);
         target.setPrecisionPlanId(precisionPlanId);
         target.setMachineCode(machineCode);
         target.setMaintenanceType(maintenanceType);

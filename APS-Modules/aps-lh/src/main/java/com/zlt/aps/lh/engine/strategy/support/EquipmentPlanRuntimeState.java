@@ -15,7 +15,9 @@ public final class EquipmentPlanRuntimeState {
 
     /** 各运行侧最近一次判断输入；任一侧变化时整台物理机台重新评估。 */
     private final Map<String, String> inputVersionMap = new LinkedHashMap<>();
-    /** 最近一次原始判定，0仅对该次输入有效。 */
+    /**
+     * 各物理机台最近一次判定，含已结束的本窗口普通精度机会。
+     */
     private final Map<String, PrecisionMaintenanceJudgeDTO> decisionMap = new LinkedHashMap<>();
     /** 已适配、尚未必正式接受的候选时间计划。 */
     private final Map<String, EquipmentPlanTimeline> candidateTimelineMap = new LinkedHashMap<>();
@@ -44,6 +46,17 @@ public final class EquipmentPlanRuntimeState {
     /** 仅约束发布、撤销时递增，用于失效候选、容量和时间缓存。 */
     private long constraintVersion;
 
+    /**
+     * 查询物理机台本窗口已正式失去的普通精度机会。
+     *
+     * @param physicalMachine 归一化物理机台编码
+     * @return 普通机会已经结束时返回真
+     */
+    public boolean isOrdinaryOpportunityClosed(String physicalMachine) {
+        PrecisionMaintenanceJudgeDTO decision = decisionMap.get(physicalMachine);
+        return decision != null && decision.isOrdinaryOpportunityClosed();
+    }
+
     /** 登记约束变化，由公共编排调用。 */
     public void constraintsChanged() {
         constraintVersion++;
@@ -70,13 +83,19 @@ public final class EquipmentPlanRuntimeState {
         return target;
     }
 
-    /** @param source 原始判定 @return 独立判定副本 */
+    /**
+     * 复制精度判定及本轮机会状态，保持预演和回滚隔离。
+     *
+     * @param source 原始判定
+     * @return 独立判定副本
+     */
     public static PrecisionMaintenanceJudgeDTO copyDecision(PrecisionMaintenanceJudgeDTO source) {
         PrecisionMaintenanceJudgeDTO target = new PrecisionMaintenanceJudgeDTO();
         target.setMachineCode(source.getMachineCode());
         target.setPrecisionPlanId(source.getPrecisionPlanId());
         target.setDurationHours(source.getDurationHours());
         target.setForceDown(source.isForceDown());
+        target.setOrdinaryOpportunityClosed(source.isOrdinaryOpportunityClosed());
         target.setPrecisionStartTime(source.getPrecisionStartTime() == null
                 ? null : new Date(source.getPrecisionStartTime().getTime()));
         target.setPrecisionEndTime(source.getPrecisionEndTime() == null

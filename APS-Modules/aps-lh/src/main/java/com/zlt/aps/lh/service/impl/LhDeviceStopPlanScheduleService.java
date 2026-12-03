@@ -3,10 +3,12 @@ package com.zlt.aps.lh.service.impl;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
 import com.zlt.aps.lh.api.domain.dto.CleaningScheduleDateFillItem;
+import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.CleaningTypeEnum;
 import com.zlt.aps.lh.api.enums.MachineStopTypeEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.mapper.MdmDevicePlanShutMapper;
+import com.zlt.aps.lh.util.LhInventoryPlanMatcher;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
@@ -66,7 +68,8 @@ public class LhDeviceStopPlanScheduleService {
     }
 
     /**
-     * 在结果保存事务中回填实际纳入排程的05/06；窗口外计划和不存在的机台不回填。
+     * 在结果保存事务中回填实际纳入本轮窗口的维修、故障和盘点来源日期。
+     *
      * @param context 已完成排程的上下文
      * @return 实际更新条数
      */
@@ -102,13 +105,40 @@ public class LhDeviceStopPlanScheduleService {
     }
 
     /**
-     * 计算本轮设备窗口的回填日期；无SKU产出也可实际安排维修或发生故障。
+     * 收集本轮维修、故障和盘点的来源回填日期，整班停机也可回填。
      *
-     * @param context 完成排程的上下文
-     * @return 来源计划ID到回填日期；05取实际开始日，06取与本轮班次交集的开始日
+     * @param context 完成主排程或独立班次排程的上下文
+     * @return 来源计划主键到回填日期，维修取实际开始日，故障取交集开始日，盘点取原计划开始日
      */
     public Map<Long, Date> resolveScheduledStopDates(LhScheduleContext context) {
-        return repairPlanScheduleService.finalizeResults(context).getScheduleDateFillMap();
+        Map<Long, Date> dates = repairPlanScheduleService.finalizeResults(context).getScheduleDateFillMap();
+        List<MdmDevicePlanShut> plans = context.getDevicePlanShutList();
+        if (CollectionUtils.isEmpty(plans) || plans.stream().noneMatch(LhInventoryOverlapResolver::isInventory)) {
+            return dates;
+        }
+        List<LhShiftConfigVO> shifts = LhScheduleTimeUtil.getScheduleShifts(context, context.getScheduleDate());
+        int previousCount = dates.size();
+        for (String machineCode : context.getMachineScheduleMap().keySet()) {
+            // 班次9的机台快照保留全厂资源，只有释放给独立窗口的运行侧参与本轮盘点。
+            if (context.isIsolatedNextShiftPlan()
+                    && !context.getNewSpecMachineResourceScopeCodeSet().contains(machineCode)) {
+                continue;
+            }
+            // 先决定线级与机台级优先级，再判断实际班次交集，避免恢复被线级覆盖的机台计划。
+            for (MdmDevicePlanShut plan : LhInventoryPlanMatcher.matchInventoryPlans(plans, machineCode)) {
+                if (plan.getId() != null && shifts.stream().anyMatch(shift ->
+                        plan.getBeginDate().before(shift.getShiftEndDateTime())
+                                && plan.getEndDate().after(shift.getShiftStartDateTime()))) {
+                    dates.putIfAbsent(plan.getId(), LhScheduleTimeUtil.clearTime(plan.getBeginDate()));
+                }
+            }
+        }
+        if (log.isInfoEnabled()) {
+            log.info("盘点排程日期待回填, 工厂: {}, 批次: {}, 独立班次9: {}, 来源计划数: {}",
+                    context.getFactoryCode(), context.getBatchNo(), context.isIsolatedNextShiftPlan(),
+                    dates.size() - previousCount);
+        }
+        return dates;
     }
 
     /**

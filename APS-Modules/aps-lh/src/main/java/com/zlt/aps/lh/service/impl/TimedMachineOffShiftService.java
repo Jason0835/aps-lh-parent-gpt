@@ -4,6 +4,7 @@ import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 
 import cn.hutool.core.bean.BeanUtil;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
+import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
@@ -128,7 +129,7 @@ public class TimedMachineOffShiftService {
             throw new IllegalArgumentException("按时间下机缺少需求日期或排程班次");
         }
         if (request != null && request.getDesignatedHandoffShift() != null) {
-            // 已证明其他实机可清量，历史指定时刻决定前料交机，后料在承接时校验换模与首检资源。
+            // 已确认交接后仍有其他实机续排，历史指定时刻决定前料交机，后料在承接时校验换模与首检资源。
             LhShiftConfigVO shift = request.getDesignatedHandoffShift();
             Date boundary = shift.getShiftStartDateTime();
             OffMachineDecision decision = new OffMachineDecision();
@@ -137,7 +138,7 @@ public class TimedMachineOffShiftService {
             decision.setRuleOffMachineTime(boundary);
             decision.setOffMachineTime(boundary);
             decision.setOccupancyEndTime(boundary);
-            decision.setReason("非指定原机可清量，指定机按历史班次交接");
+            decision.setReason("其他原机继续生产，指定机按历史班次交接");
             List<String> codes = request.getProfile().getOriginals().stream().map(LhScheduleResult::getLhMachineCode)
                     .collect(Collectors.toList());
             decision.setTimedOffMouldChangeCount(this.captureTimedOffMouldChangeCount(context, preview, codes,
@@ -150,6 +151,12 @@ public class TimedMachineOffShiftService {
         List<String> machineCodes = Objects.isNull(request) ? Collections.emptyList()
                 : request.getProfile().getOriginals().stream().map(LhScheduleResult::getLhMachineCode)
                         .collect(Collectors.toList());
+        Date sandBlastStart = machineCodes.stream()
+                .map(code -> request.getHistoricalSandBlastWindows().getOrDefault(code,
+                        context.getCleaningPlanRuntimeState().getReductionTypeBlockWindows().get(code)))
+                .filter(Objects::nonNull).map(MachineCleaningWindowDTO::getCleanStartTime)
+                .min(Date::compareTo).orElse(null);
+        LhShiftConfigVO sandBlastShift = LhScheduleTimeUtil.resolveShiftByTime(shifts, sandBlastStart);
         String countSnapshot = null;
         for (LocalDate date = startDate; !date.isAfter(lastDate); date = date.plusDays(1)) {
             // 逐日重新读取限额及其中位阈值，不沿用顺延前日期的历史上限。
@@ -184,6 +191,12 @@ public class TimedMachineOffShiftService {
                 afternoon = false;
                 reason = "同结构合法接替优先于中位均衡，" + handoffReason;
             }
+            boolean trySandBlast = !preferStructureHandoff && sandBlastShift != null
+                    && date.equals(this.toLocalDate(sandBlastShift.getWorkDate()));
+            if (trySandBlast) {
+                afternoon = sandBlastShift.isAfternoonShift();
+                reason = "降模与原机喷砂同日，尝试原模换活字块并行交接";
+            }
             // 首选失败后只向后检查当天剩余班次；顺延日重新从早班开始，不再套中位偏好。
             int firstSlot = afternoon ? AFTERNOON_INDEX : MORNING_INDEX;
             int lastSlot = preferStructureHandoff ? MORNING_INDEX : AFTERNOON_INDEX;
@@ -191,14 +204,18 @@ public class TimedMachineOffShiftService {
                 String shiftType = slot == MORNING_INDEX
                         ? ShiftEnum.MORNING_SHIFT.getCode() : ShiftEnum.AFTERNOON_SHIFT.getCode();
                 LhShiftConfigVO candidate = this.findShift(shifts, date, shiftType);
+                Date node = candidate == null ? null : candidate.getShiftStartDateTime();
+                if (trySandBlast && slot == firstSlot) {
+                    node = sandBlastStart;
+                }
                 if ((slot == MORNING_INDEX ? morning >= morningMax : middle >= middleMax)
-                        || Objects.isNull(candidate) || !candidate.isAllowMouldChange()
-                        || LhScheduleTimeUtil.isNoMouldChangeTime(context, candidate.getShiftStartDateTime())) {
+                        || candidate == null || !candidate.isAllowMouldChange()
+                        || LhScheduleTimeUtil.isNoMouldChangeTime(context, node)) {
                     this.logDecision(context, sku, machineCode, date, morning, middle, morningMax,
                             middleMax, dailyMax, null, "候选班次=" + shiftType + "，额度或换模窗口不合法，尝试下一候选");
                     continue;
                 }
-                if (Objects.nonNull(orderBoundary) && candidate.getShiftStartDateTime().before(orderBoundary)) {
+                if (Objects.nonNull(orderBoundary) && node.before(orderBoundary)) {
                     this.logDecision(context, sku, machineCode, date, morning, middle, morningMax,
                             middleMax, dailyMax, null, "候选班次=" + shiftType + "，早于同SKU前序规则边界，尝试下一候选");
                     continue;
@@ -206,12 +223,13 @@ public class TimedMachineOffShiftService {
                 OffMachineDecision decision = new OffMachineDecision();
                 decision.setPlanDate(date);
                 decision.setShift(shiftType);
-                decision.setRuleOffMachineTime(candidate.getShiftStartDateTime());
-                decision.setOffMachineTime(candidate.getShiftStartDateTime());
-                decision.setOccupancyEndTime(candidate.getShiftStartDateTime());
+                decision.setRuleOffMachineTime(node);
+                decision.setOffMachineTime(node);
+                decision.setOccupancyEndTime(node);
                 decision.setReason(slot == firstSlot ? reason : reason + "；首选不合法，改用当天中班");
                 decision.setTimedOffMouldChangeCount(countSnapshot);
-                if (Objects.nonNull(request) && !this.isPhysicalReleaseFeasible(context, request, decision)) {
+                if (Objects.nonNull(request) && !this.checkCandidateRelease(context, request, decision,
+                        deferredDay && !preferStructureHandoff)) {
                     this.logDecision(context, sku, machineCode, date, morning, middle, morningMax,
                             middleMax, dailyMax, null, "候选班次=" + shiftType + "，早于真实物理交接时间，尝试下一候选");
                     continue;
@@ -270,20 +288,34 @@ public class TimedMachineOffShiftService {
                                 && shift.isAllowMouldChange()
                                 && !LhScheduleTimeUtil.isNoMouldChangeTime(context, shift.getShiftStartDateTime())))
                 .min(Comparator.comparing(PreviousAlternatePlanReleaseEvent::getPlannedShiftStartTime)).orElse(null);
-        if (Objects.isNull(historical)
-                || !historical.getPlannedShiftStartTime().before(decision.getOccupancyEndTime())) {
+        if (historical == null) {
             return decision;
         }
         Date boundary = historical.getPlannedShiftStartTime();
+        if (request != null) {
+            for (MachineCleaningWindowDTO window : request.getHistoricalSandBlastWindows().values()) {
+                Date start = window.getCleanStartTime();
+                if (start.before(boundary) && !this.toLocalDate(start).isBefore(startDate)) {
+                    boundary = start;
+                }
+            }
+        }
+        if (!boundary.before(decision.getOccupancyEndTime())) {
+            return decision;
+        }
+        LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(), boundary);
+        if (shift == null || !shift.isAllowMouldChange() || LhScheduleTimeUtil.isNoMouldChangeTime(context, boundary)) {
+            return decision;
+        }
         OffMachineDecision constrained = BeanUtil.copyProperties(decision, OffMachineDecision.class);
-        constrained.setPlanDate(this.toLocalDate(historical.getPlan().getPlanDate()));
-        constrained.setShift(historical.getPlan().getClassIndex());
+        constrained.setPlanDate(this.toLocalDate(shift.getWorkDate()));
+        constrained.setShift(shift.getShiftType());
         constrained.setRuleOffMachineTime(boundary);
         constrained.setOffMachineTime(boundary);
         constrained.setOccupancyEndTime(boundary);
         constrained.setReason("历史交替班次优先，计划ID=" + historical.getPlan().getId()
                 + "；原时间规则=" + decision.getReason());
-        boolean feasible = Objects.isNull(request) || this.isPhysicalReleaseFeasible(context, request, constrained);
+        boolean feasible = Objects.isNull(request) || this.isPhysicalReleaseFeasible(context, request, constrained, false);
         String detail = String.format("工厂=%s, 批次=%s, 计划ID=%s, 机台=%s, 前料=%s, 状态=%s, "
                         + "原规则节点=%s, 历史最晚节点=%s, 物理可释放=%s, 处理=%s",
                 context.getFactoryCode(), context.getBatchNo(), historical.getPlan().getId(),
@@ -369,6 +401,9 @@ public class TimedMachineOffShiftService {
                                 + ", 原因=已有强制交替、故障、喷砂、精度或后续占用，不搬动既定边界");
                 continue;
             }
+            if (request.getProductionDeadline() != null && request.isReductionProductionAllocated()) {
+                request.getProfile().limitAllocatedProduction(request.getProductionDeadline());
+            }
             OffMachineDecision decision = this.resolveOffMachineTime(context, request.getStartDate(),
                     request.getProfile().getOriginals().get(0).getLhMachineCode(), request.getSourceSku(), request, ledger);
             decision = this.applyProductionBoundary(context, request, decision);
@@ -384,7 +419,7 @@ public class TimedMachineOffShiftService {
         for (TimedMachineOffRequest request : orderedRequests) {
             LhScheduleResult original = request.getProfile().getOriginals().get(0);
             OffMachineDecision current = context.getTimedMachineOffDecisionMap().get(original);
-            if (Objects.isNull(current) || request.getDesignatedHandoffShift() != null
+            if (Objects.isNull(current) || current.getEarlyReleaseStart() != null || request.getDesignatedHandoffShift() != null
                     || this.hasFixedRelease(context, request)) {
                 continue;
             }
@@ -421,7 +456,7 @@ public class TimedMachineOffShiftService {
             LhScheduleResult first = request.getProfile().getOriginals().get(0);
             OffMachineDecision decision = context.getTimedMachineOffDecisionMap().get(first);
             if (!request.isReductionProductionAllocated() || request.getDesignatedHandoffShift() != null
-                    || request.isReleasedOnCompletion() || decision == null
+                    || request.isReleasedOnCompletion() || decision == null || decision.getEarlyReleaseStart() != null
                     || decision.getOffMachineTime() == null || decision.getRuleOffMachineTime() == null
                     || !decision.getRuleOffMachineTime().equals(decision.getOccupancyEndTime())
                     || (decision.getProductionEndTime() != null
@@ -474,7 +509,10 @@ public class TimedMachineOffShiftService {
             List<LhShiftConfigVO> shifts, int budget) {
         List<LhScheduleResult> sides = request.getProfile().getOriginals();
         OffMachineDecision decision = context.getTimedMachineOffDecisionMap().get(sides.get(0));
-        Date node = decision.getRuleOffMachineTime();
+        Date node = request.limitProductionTime(decision.getRuleOffMachineTime());
+        // 喷砂先于后料可用节点时，末模只需在喷砂前完成，后料仍等待已确认的物理释放。
+        Map<String, MachineCleaningWindowDTO> handoffWindows = node.equals(decision.getRuleOffMachineTime())
+                ? request.getHistoricalSandBlastWindows() : null;
         Date firstStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 shifts, request.getStartDate()).getShiftStartDateTime();
         Date earliest = decision.getProductionEndTime() != null && decision.getProductionEndTime().after(firstStart)
@@ -488,7 +526,7 @@ public class TimedMachineOffShiftService {
             if (shift.getShiftStartDateTime().before(earliest)) {
                 continue;
             }
-            int quantity = request.getProfile().waitingShiftQuantity(position, remaining, node);
+            int quantity = request.getProfile().waitingShiftQuantity(position, remaining, node, handoffWindows);
             if (quantity > 0) {
                 request.getProfile().writeShiftPlan(sides, position, quantity);
                 remaining -= quantity;
@@ -673,27 +711,60 @@ public class TimedMachineOffShiftService {
     }
 
     /**
+     * 先按正常班次和额度选到精确节点，再为顺延机台尝试原模喷砂并行。
+     *
+     * @param context 本批清洗与物理释放状态
+     * @param request 已冻结运行侧和次日喷砂来源的降模请求
+     * @param decision 已通过额度及前序校验的节点
+     * @param deferred 是否正在普通顺延选班
+     * @return 该节点满足全部物理交接条件时为真
+     */
+    private boolean checkCandidateRelease(LhScheduleContext context, TimedMachineOffRequest request,
+            OffMachineDecision decision, boolean deferred) {
+        Map<String, MachineCleaningWindowDTO> candidates = deferred
+                ? request.getDeferredSandBlastWindows().get(decision.getRuleOffMachineTime()) : null;
+        if (candidates == null) {
+            return this.isPhysicalReleaseFeasible(context, request, decision, false);
+        }
+        Map<String, MachineCleaningWindowDTO> active = context.getCleaningPlanRuntimeState().getReductionTypeBlockWindows();
+        Map<String, MachineCleaningWindowDTO> previous = new LinkedHashMap<>();
+        candidates.forEach((side, window) -> previous.put(side, active.put(side, window)));
+        if (this.isPhysicalReleaseFeasible(context, request, decision, true)) {
+            decision.setReason("降模顺延至次日原机喷砂起点，尝试原模换活字块并行交接");
+            return true;
+        }
+        // 同一物理机可能包含多个运行侧；其他占用阻断时一并恢复各侧原来的联合候选。
+        previous.forEach((side, window) -> active.compute(side, (key, current) -> window));
+        return false;
+    }
+
+    /**
      * 检查候选节点能否完成物理交接；复用画像内的胶囊、停机、单控释放约束。
      *
      * @param context 上下文
      * @param request 清零前画像
      * @param decision 待检查的下机节点
+     * @param requireProductionEnd 次日喷砂交接是否必须有前料完工依据
      * @return 实际物理可释放时间不晚于候选节点
      */
     private boolean isPhysicalReleaseFeasible(LhScheduleContext context, TimedMachineOffRequest request,
-            OffMachineDecision decision) {
+            OffMachineDecision decision, boolean requireProductionEnd) {
         LhShiftConfigVO productionStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 context.getScheduleWindowShifts(), request.getStartDate());
         if (request.isReductionProductionAllocated()) {
             OffMachineDecision stopped = this.releaseResolver.resolve(request, decision,
                     context.getScheduleWindowShifts(), productionStart.getShiftStartDateTime());
-            return !stopped.getOccupancyEndTime().after(decision.getOffMachineTime());
+            return (!requireProductionEnd || stopped.getProductionEndTime() != null)
+                    && !stopped.getOccupancyEndTime().after(decision.getOffMachineTime());
         }
         int quantity = this.resolveProfileQuantity(context, request, productionStart, decision);
         Date completed = request.getProfile().completionTime(quantity);
+        if (requireProductionEnd && completed == null) {
+            return false;
+        }
         Date physicalReady = request.getProfile().physicalReadyTime(
                 Objects.nonNull(completed) ? completed : productionStart.getShiftStartDateTime(),
-                decision.getRuleOffMachineTime());
+                decision.getRuleOffMachineTime(), request.getHistoricalSandBlastWindows());
         return Objects.nonNull(physicalReady) && !physicalReady.after(decision.getOffMachineTime());
     }
 
@@ -710,14 +781,58 @@ public class TimedMachineOffShiftService {
         List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
         LhShiftConfigVO productionStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 shifts, request.getStartDate());
+        if (request.getEarlyProductionDate() != null) {
+            this.applyEarlyProduction(context, request, decision);
+            if (request.getProductionDeadline() != null) {
+                request.getProfile().limitAllocatedProduction(request.getProductionDeadline());
+            }
+        }
         // 日末降模保留既定前缀与末台尾量，等联合决策完成再按最终节点补空班。
-        if (!request.isReductionProductionAllocated()) {
+        if (decision.getEarlyReleaseStart() == null && !request.isReductionProductionAllocated()) {
             this.allocateWaitingProduction(context, request, decision, shifts, productionStart);
         }
         OffMachineDecision actual = this.releaseResolver.resolve(request, decision, shifts,
                 productionStart.getShiftStartDateTime());
         this.registerReleaseDecision(context, request, actual);
         return actual;
+    }
+
+    /**
+     * 按冻结的逐班分配提交实排量，夜间补满后在班末或更早的硬截止交机。
+     *
+     * @param context 本批排程窗口
+     * @param request 已确定的原机和逐班额度
+     * @param decision 原下机决定
+     */
+    private void applyEarlyProduction(LhScheduleContext context, TimedMachineOffRequest request,
+            OffMachineDecision decision) {
+        int offset = 0;
+        List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
+        int[] quantities = request.getEarlyShiftQuantities();
+        for (int position = 0; position < shifts.size(); position++) {
+            LhShiftConfigVO shift = shifts.get(position);
+            LocalDate date = this.toLocalDate(shift.getWorkDate());
+            if (date.isBefore(request.getEarlyProductionDate())) {
+                continue;
+            }
+            if (offset == 0) {
+                decision.setEarlyReleaseStart(request.resolveEarlyHandoffStart(
+                        shift.getShiftStartDateTime(), decision.getRuleOffMachineTime()));
+            }
+            int quantity = offset < quantities.length ? quantities[offset] : 0;
+            if (request.limitsEarlyProductionAtRuleTime() && decision.getRuleOffMachineTime() != null && quantity > 0
+                    && decision.getRuleOffMachineTime().before(shift.getShiftEndDateTime())) {
+                quantity = request.getProfile().waitingShiftQuantity(position, quantity, decision.getRuleOffMachineTime(),
+                        request.getHistoricalSandBlastWindows());
+            }
+            request.getProfile().writeShiftPlan(request.getProfile().getOriginals(), position, quantity);
+            offset++;
+        }
+        decision.setReason("续作按月计划正常班产分配后提前下机");
+        log.info("续作按月计划提前下机, 批次={}, 物料={}, 状态={}, 机台={}, 业务日={}, 正常额度={}, 冻结班量={}, 最早交接={}",
+                context.getBatchNo(), request.getSourceSku().getMaterialCode(), request.getSourceSku().getProductStatus(),
+                request.getProfile().getOriginals().get(0).getLhMachineCode(), request.getEarlyProductionDate(),
+                request.getEarlyProductionQty(), java.util.Arrays.toString(quantities), decision.getEarlyReleaseStart());
     }
 
     /**
@@ -810,7 +925,7 @@ public class TimedMachineOffShiftService {
                 - otherQty - prefixQty);
         long profileLimit = request.getProfile().quantityUntil(productionStart.getShiftStartDateTime()) + tailBudget;
         return request.getProfile().floorQuantity((int) Math.min(profileLimit,
-                request.getProfile().quantityUntil(decision.getOccupancyEndTime())));
+                request.getProfile().quantityUntil(request.limitProductionTime(decision.getOccupancyEndTime()))));
     }
 
     /**

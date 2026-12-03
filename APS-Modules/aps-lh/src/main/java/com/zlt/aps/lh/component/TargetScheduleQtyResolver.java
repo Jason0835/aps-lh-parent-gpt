@@ -44,6 +44,7 @@ import com.zlt.aps.lh.engine.strategy.support.ChangeoverFirstShiftQuantityPolicy
 import com.zlt.aps.lh.util.CleaningScheduleRuleUtil;
 import com.zlt.aps.lh.util.FirstInspectionAllocationUtil;
 import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
+import com.zlt.aps.lh.util.LhInventoryPlanMatcher;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.MachineStatusUtil;
@@ -53,6 +54,7 @@ import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.lh.util.ShiftProductionControlUtil;
 import com.zlt.aps.lh.util.SkuDailyPlanQuotaUtil;
+import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
 import com.zlt.aps.mdm.api.domain.entity.MdmSkuLhCapacity;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -1716,7 +1718,8 @@ public class TargetScheduleQtyResolver {
         if (!CollectionUtils.isEmpty(maintenanceWindowList) || hasActualSwitch
                 || ShiftCapacityResolverUtil.findSameShiftContinuationRepair(
                         LhPlannedRepairResolver.resolveCapacityWindows(context, context.getDevicePlanShutList(),
-                                result.getLhMachineCode()), result.getLhMachineCode(), shift, result.getScheduleType()) != null) {
+                                result.getLhMachineCode()), result.getLhMachineCode(), shift, result.getScheduleType(),
+                        result.getNormalProductionStartTime()) != null) {
             // 同班续作和真实切换即使没有精度窗口，回裁仍需加载实际维修预热。
             maintenanceWindowList = ShiftCapacityResolverUtil.resolveCapacityMaintenanceWindowList(
                     context, context.getDevicePlanShutList(), result.getLhMachineCode(), maintenanceWindowList);
@@ -2539,6 +2542,7 @@ public class TargetScheduleQtyResolver {
         boolean crossShiftInspection = firstInspectionAllocationPlan.hasQuantityTimeline();
         cursorStartTime = FirstInspectionQtyUtil.resolveProductionStartAfterFirstInspection(
                 sku, scheduleType, cursorStartTime, firstInspectionAllocationPlan);
+        Date normalProductionStart = cursorStartTime;
         int firstInspectionQty = crossShiftInspection
                 ? firstInspectionAllocationPlan.getInspectionQty()
                 : FirstInspectionQtyUtil.resolvePreviewFirstInspectionQty(
@@ -2576,7 +2580,7 @@ public class TargetScheduleQtyResolver {
                     shift,
                     configPlusShiftType,
                     scheduleType,
-                    plannedRepairFixedQty);
+                    plannedRepairFixedQty, normalProductionStart);
             shiftMaxQty = ShiftProductionControlUtil.deductCapacityByControl(control, shiftMaxQty, mouldQty);
             int currentShiftInspectionQty = crossShiftInspection
                     ? Math.max(0, firstInspectionQtyMap.getOrDefault(shift.getShiftIndex(), 0)) : 0;
@@ -3205,8 +3209,8 @@ public class TargetScheduleQtyResolver {
                 int actualCapacity = ShiftCapacityResolverUtil.resolveActualShiftPlanQty(shiftCapacity, shift,
                         plusShiftType, ScheduleTypeEnum.CONTINUOUS.getCode());
                 long duration = ShiftCapacityResolverUtil.resolveShiftDurationSeconds(shift);
-                MachineMaintenanceWindowDTO repair = ShiftCapacityResolverUtil.findSameShiftContinuationRepair(
-                        maintenanceWindows, machine.getMachineCode(), shift, ScheduleTypeEnum.CONTINUOUS.getCode());
+                MachineMaintenanceWindowDTO repair = ShiftCapacityResolverUtil.findContinuationRecoveryWindow(
+                        maintenanceWindows, cleaningWindowList, machine.getMachineCode(), shift, ScheduleTypeEnum.CONTINUOUS.getCode());
                 Date predictedEndingTime = repair == null ? ShiftCapacityResolverUtil.resolveShiftPlanEndTime(
                         context.getDevicePlanShutList(), cleaningWindowList, maintenanceWindows, machine.getMachineCode(),
                         effectiveStartTime, effectiveEndTime, remainingQty, shiftMaxQty, actualCapacity, lhTimeSeconds,
@@ -3390,6 +3394,12 @@ public class TargetScheduleQtyResolver {
                 : machine.getCleaningWindowList().stream()
                 .map(window -> LhCleaningRepairOverlapPolicy.projectContinuationWindow(context, window))
                 .collect(Collectors.toList());
+        // 本机八班共用同一设备视图，逐班只计算真实生产时段与约束的交集。
+        List<MdmDevicePlanShut> allStops = context.getDevicePlanShutList();
+        List<MdmDevicePlanShut> machineStops = LhInventoryPlanMatcher.matchCapacityStopPlans(
+                allStops, machine.getMachineCode());
+        List<MachineMaintenanceWindowDTO> windows = ShiftCapacityResolverUtil.resolveCapacityMaintenanceWindowList(
+                context, allStops, machine.getMachineCode(), machine.getMaintenanceWindowList());
         boolean started = false;
         for (LhShiftConfigVO shift : shifts) {
             if (shift == null || shift.getShiftIndex() == null) {
@@ -3424,19 +3434,18 @@ public class TargetScheduleQtyResolver {
                 shiftDurationSeconds = NewSpecEmbryoAvailableTimeResolver.resolveProductionWindowSeconds(
                         effectiveStartTime, effectiveEndTime);
             }
-            List<MachineMaintenanceWindowDTO> windows = ShiftCapacityResolverUtil.resolveCapacityMaintenanceWindowList(
-                    context, context.getDevicePlanShutList(), machine.getMachineCode(), machine.getMaintenanceWindowList());
+
             MachineMaintenanceWindowDTO repair = sameMaterial && StringUtils.isNotEmpty(sku.getMaterialCode())
-                    ? ShiftCapacityResolverUtil.findSameShiftContinuationRepair(windows, machine.getMachineCode(),
+                    ? ShiftCapacityResolverUtil.findContinuationRecoveryWindow(windows, cleaningWindows, machine.getMachineCode(),
                             shift, ScheduleTypeEnum.CONTINUOUS.getCode()) : null;
             int shiftMaxQty;
             if (repair != null) {
-                shiftMaxQty = ShiftCapacityResolverUtil.resolveRepairProduction(context.getDevicePlanShutList(),
+                shiftMaxQty = ShiftCapacityResolverUtil.resolveRepairProduction(machineStops,
                         cleaningWindows, windows, repair, machine.getMachineCode(), effectiveStartTime, effectiveEndTime,
                         shiftCapacity, lhTimeSeconds, mouldQty, ShiftCapacityResolverUtil.resolveShiftDurationSeconds(shift),
                         plannedRepairFixedQty, Integer.MAX_VALUE).getQuantity();
             } else {
-                shiftMaxQty = ShiftCapacityResolverUtil.resolveShiftCapacityWithDowntime(context.getDevicePlanShutList(),
+                shiftMaxQty = ShiftCapacityResolverUtil.resolveShiftCapacityWithDowntime(machineStops,
                         cleaningWindows, windows, machine.getMachineCode(), effectiveStartTime, effectiveEndTime,
                         shiftCapacity, lhTimeSeconds, mouldQty, shiftDurationSeconds, dryIceLossQty,
                         dryIceDurationHours, plannedRepairFixedQty);

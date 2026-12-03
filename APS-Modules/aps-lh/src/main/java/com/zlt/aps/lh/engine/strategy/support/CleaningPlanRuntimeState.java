@@ -1,7 +1,10 @@
 package com.zlt.aps.lh.engine.strategy.support;
 import cn.hutool.core.bean.BeanUtil;
 import com.zlt.aps.lh.api.domain.dto.CleaningScheduleDateFillItem;
+import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
+import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import lombok.Getter;
 import lombok.Setter;
 import java.util.ArrayList;
@@ -62,6 +65,10 @@ public final class CleaningPlanRuntimeState {
      */
     private Map<String, Date> replacementQuotaReservationMap = new LinkedHashMap<>();
     /**
+     * 已有正量结果承接的独立喷砂首检，按物理来源归并双侧，保存实际首检开始班次。
+     */
+    private final Map<String, LhShiftConfigVO> independentInspectionQuotaMap = new LinkedHashMap<>();
+    /**
      * 纯喷砂置换已登记的首检班次起点，物理事件身份与换模额度一致。
      * 取消时只回退本事件一次首检计数，候选快照与公共计数器共同恢复。
      */
@@ -102,6 +109,11 @@ public final class CleaningPlanRuntimeState {
     private final Map<String, MachineCleaningWindowDTO> retainedTypeBlockSandBlasts = new LinkedHashMap<>();
 
     /**
+     * 普通降模联合尝试及已兑现的同侧在机喷砂来源，供物理交接重算，仍参与生产容量计算。
+     */
+    private final Map<String, MachineCleaningWindowDTO> reductionTypeBlockWindows = new LinkedHashMap<>();
+
+    /**
      * 原模跨机转移按来源运行侧索引，无候选时为空。
      */
     private final Map<String, SprayMouldCrossMachineTransfer> crossMachineTransferSources = new LinkedHashMap<>();
@@ -122,6 +134,31 @@ public final class CleaningPlanRuntimeState {
      * 正式约束变更版本，供候选、容量及时间缓存识别。
      */
     private long constraintVersion;
+    /**
+     * 只在机台刚释放到喷砂节点时提供该次联合换块的首检来源。
+     *
+     * @param machine 选机与正式提交共用的运行侧
+     * @return 本次动作可使用的喷砂来源，机台已推进或未登记时为空
+     */
+    public MachineCleaningWindowDTO reductionTypeBlockWindow(MachineScheduleDTO machine) {
+        if (machine == null) {
+            return null;
+        }
+        MachineCleaningWindowDTO window = reductionTypeBlockWindows.get(machine.getMachineCode());
+        return window != null && window.getCleanStartTime().equals(machine.getEstimatedEndTime()) ? window : null;
+    }
+
+    /**
+     * 判断指定业务日是否需要保护独立喷砂已经占用的全日换模额度。
+     *
+     * @param dateKey 换模统计日期
+     * @return 当天存在实际独立喷砂首检时返回 true
+     */
+    public boolean hasIndependentInspectionOn(String dateKey) {
+        return independentInspectionQuotaMap.values().stream()
+                .anyMatch(shift -> dateKey.equals(LhScheduleTimeUtil.formatDate(shift.getWorkDate())));
+    }
+
     /**
      * 发布实际事件结论；相同事实重复复核不递增版本。
      *
@@ -166,6 +203,7 @@ public final class CleaningPlanRuntimeState {
                 target.replacementQuotaReservationMap.put(key, copyDate(time)));
         replacementInspectionReservationMap.forEach((key, time) ->
                 target.replacementInspectionReservationMap.put(key, copyDate(time)));
+        target.independentInspectionQuotaMap.putAll(independentInspectionQuotaMap);
         target.remainingQtyMap.putAll(remainingQtyMap);
         target.pendingRecoveryMachineCodes.addAll(pendingRecoveryMachineCodes);
         target.activeRecoverySourceMachineCode = activeRecoverySourceMachineCode;
@@ -174,6 +212,8 @@ public final class CleaningPlanRuntimeState {
         target.typeBlockSandBlastSourceIds.putAll(typeBlockSandBlastSourceIds);
         retainedTypeBlockSandBlasts.forEach((side, window) ->
                 target.retainedTypeBlockSandBlasts.put(side, copies.computeIfAbsent(window, CleaningPlanRuntimeState::copyWindow)));
+        reductionTypeBlockWindows.forEach((side, window) -> target.reductionTypeBlockWindows.put(side,
+                copies.computeIfAbsent(window, CleaningPlanRuntimeState::copyWindow)));
         target.historicalReservationBlockedMachines.addAll(historicalReservationBlockedMachines);
         target.appliedEventMap.putAll(appliedEventMap);
         target.constraintVersion = constraintVersion;

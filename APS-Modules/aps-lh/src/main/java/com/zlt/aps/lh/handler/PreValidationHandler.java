@@ -1,6 +1,8 @@
 package com.zlt.aps.lh.handler;
 
 import com.zlt.aps.lh.api.enums.ScheduleStepEnum;
+import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
+import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.exception.ScheduleErrorCode;
 import com.zlt.aps.lh.exception.ScheduleException;
@@ -83,6 +85,10 @@ public class PreValidationHandler extends AbsScheduleStepHandler {
         String batchNo = scheduleResultService.generateNextBatchNo(context.getScheduleTargetDate(), context.getFactoryCode());
         context.setBatchNo(batchNo);
         log.info("生成排程批次号: {}", batchNo);
+        String key = LhScheduleParamConstant.T_DAY_CHANGEOVER_PLAN_FIXED;
+        log.info("T日交替计划固定不变, 工厂={}, 批次={}, 参数={}, 已配置={}, 原值={}, 开启={}",
+                context.getFactoryCode(), batchNo, key, context.getLhParamsMap().containsKey(key),
+                context.getLhParamsMap().get(key), NewProductionDateAdmissionPolicy.isHistoricalPlanFixed(context));
     }
 
     @Override

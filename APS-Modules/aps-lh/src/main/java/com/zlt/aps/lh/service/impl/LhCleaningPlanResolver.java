@@ -175,7 +175,7 @@ public class LhCleaningPlanResolver {
             }
             for (MachineCleaningWindowDTO window : sides) {
                 runtime.getIndependentQuotaStartMap().remove(LhCleaningRepairOverlapPolicy.sourceKey(window));
-                this.updateDryIceMachineWindow(context, window, false);
+                updateDryIceMachineWindow(context, window, false);
                 this.recordInitialization(context, window, CleaningPlanStatus.SKIPPED, "正式余量三天内收尾，释放干冰名额");
             }
             releasedIds.add(entry.getKey());
@@ -237,7 +237,7 @@ public class LhCleaningPlanResolver {
                     Collections.emptyMap(), window.getCleanType(), start);
             this.rememberIndependentQuota(context, window);
             for (MachineCleaningWindowDTO side : sides) {
-                this.updateDryIceMachineWindow(context, side, true);
+                updateDryIceMachineWindow(context, side, true);
                 this.recordInitialization(context, side, CleaningPlanStatus.SCHEDULED, "收尾释放名额后干冰补位");
             }
             CleaningScheduleDateFillItem fill = new CleaningScheduleDateFillItem();
@@ -282,11 +282,11 @@ public class LhCleaningPlanResolver {
     /**
      * 同步运行机台及初始机台快照的清洗窗口和摘要，使后续容量及恢复路径读取同一约束。
      *
-     * @param context 尚未分配产量的上下文
+     * @param context 当前批次运行机台及初始快照
      * @param window 本次取消或补位的运行侧清洗窗口
      * @param scheduled 是否安排本窗口；否则移除该来源窗口
      */
-    private void updateDryIceMachineWindow(LhScheduleContext context, MachineCleaningWindowDTO window,
+    static void updateDryIceMachineWindow(LhScheduleContext context, MachineCleaningWindowDTO window,
                                            boolean scheduled) {
         List<MachineScheduleDTO> machines = new ArrayList<>();
         machines.add(context.getMachineScheduleMap().get(window.getLhCode()));

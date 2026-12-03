@@ -12,6 +12,7 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.component.CapsuleReplacementRuleService;
 import com.zlt.aps.lh.component.StructureMinMachineRetentionService;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.strategy.support.FirstInspectionShiftAllocation;
 import com.zlt.aps.lh.service.impl.LhRepairPlanScheduleService;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -117,8 +118,19 @@ public final class ResultShiftTimeUtil {
                 context.getParamIntValue(LhScheduleParamConstant.DRY_ICE_LOSS_QTY, LhScheduleConstant.DRY_ICE_LOSS_QTY),
                 context.getParamIntValue(LhScheduleParamConstant.DRY_ICE_DURATION_HOURS, LhScheduleConstant.DRY_ICE_DURATION_HOURS),
                 shift, ShiftCapacityResolverUtil.resolveOddShiftCapacityPlusShiftType(context), result.getScheduleType(),
-                context.getParamIntValue(LhScheduleParamConstant.PLANNED_REPAIR_FIXED_QTY, LhScheduleConstant.PLANNED_REPAIR_FIXED_QTY));
+                context.getParamIntValue(LhScheduleParamConstant.PLANNED_REPAIR_FIXED_QTY, LhScheduleConstant.PLANNED_REPAIR_FIXED_QTY),
+                result.getNormalProductionStartTime());
         capacity = ShiftProductionControlUtil.deductCapacityByControl(control, capacity, mouldQty);
+        // 维修分段容量只含正常生产，回裁校验使用的班次合计还包含独立计量的首检。
+        if (result.getNormalProductionStartTime() != null && ShiftCapacityResolverUtil.findSameShiftContinuationRepair(
+                maintenanceWindows, result.getLhMachineCode(), shift, result.getScheduleType(),
+                result.getNormalProductionStartTime()) != null) {
+            FirstInspectionShiftAllocation inspection = FirstInspectionQtyUtil.findQuantityAllocation(
+                    context.getFirstInspectionResultPlanMap().get(result), shift.getShiftIndex());
+            if (inspection != null) {
+                capacity += inspection.getQuantity();
+            }
+        }
         return CAPSULE_RULE.resolveReplacementShiftCapacityUpperLimit(context, result, shift, capacity);
     }
 
@@ -173,8 +185,18 @@ public final class ResultShiftTimeUtil {
         if (!context.isContinuousStopHoldMachine(result.getLhMachineCode())) {
             machine.setEstimatedEndTime(endTime);
         }
+        refreshStructureMachineIndex(context, result.getLhMachineCode());
+    }
+
+    /**
+     * 按当前结果和机台运行态刷新指定物理机的结构班次占用。
+     *
+     * @param context 排程上下文
+     * @param machineCode 发生结果变化的机台或运行侧
+     */
+    public static void refreshStructureMachineIndex(LhScheduleContext context, String machineCode) {
         if (Objects.nonNull(context.getStructureShiftInMachineIndex())) {
-            context.getStructureShiftInMachineIndex().refreshMachine(context, RETENTION_RULE, result.getLhMachineCode());
+            context.getStructureShiftInMachineIndex().refreshMachine(context, RETENTION_RULE, machineCode);
         }
     }
 

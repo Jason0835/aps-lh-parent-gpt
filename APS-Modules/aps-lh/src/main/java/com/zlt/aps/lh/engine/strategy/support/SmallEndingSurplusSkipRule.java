@@ -136,7 +136,15 @@ public final class SmallEndingSurplusSkipRule {
      * @param keepRatioPercent 继续排产比例阈值
      * @return true-不忽略小余量并继续排产；false-继续执行现有小余量跳过逻辑
      */
-    static boolean isKeepScheduleBySurplusRatio(int surplusQty,
+    /**
+     * 判断小余量是否达到继续排产 / 不跳过收尾比例（供胎胚收尾、成型舍弃等复用）。
+     *
+     * @param surplusQty 当前有效余量
+     * @param originalMonthPlanTotalQty 本轮目标月原始 TOTAL_QTY
+     * @param keepRatioPercent SYS0304033 百分比阈值
+     * @return true-达比例，不忽略小余量
+     */
+    public static boolean isKeepScheduleBySurplusRatio(int surplusQty,
                                                 int originalMonthPlanTotalQty,
                                                 int keepRatioPercent) {
         if (originalMonthPlanTotalQty <= 0 || keepRatioPercent < 0) {

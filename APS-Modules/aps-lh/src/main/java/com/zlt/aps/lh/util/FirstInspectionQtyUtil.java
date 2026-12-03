@@ -860,6 +860,25 @@ public final class FirstInspectionQtyUtil {
     }
 
     /**
+     * 查找计入指定班次的冻结首检数量及其时间区间。
+     *
+     * @param plan 已提交的首检计划
+     * @param shiftIndex 实际计量班次
+     * @return 对应班次的首检分摊，未计量时为空
+     */
+    static FirstInspectionShiftAllocation findQuantityAllocation(FirstInspectionAllocationPlan plan, int shiftIndex) {
+        if (plan != null && plan.isValid() && plan.getInspectionQty() > 0) {
+            for (FirstInspectionShiftAllocation allocation : plan.getQuantityAllocations()) {
+                if (allocation != null && allocation.getShift() != null
+                        && Objects.equals(allocation.getShift().getShiftIndex(), shiftIndex)) {
+                    return allocation;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * 按日计划账本回裁单班数量，同时保护已经真实发生的首检数量与时间区间。
      *
      * <p>账本只能减少首检之后的正式生产量。当回裁后仅余首检时，结果开始/结束
@@ -882,16 +901,7 @@ public final class FirstInspectionQtyUtil {
         if (Objects.isNull(result)) {
             return 0;
         }
-        FirstInspectionShiftAllocation protectedAllocation = null;
-        if (Objects.nonNull(plan) && plan.isValid() && plan.getInspectionQty() > 0) {
-            for (FirstInspectionShiftAllocation allocation : plan.getQuantityAllocations()) {
-                if (Objects.nonNull(allocation) && Objects.nonNull(allocation.getShift())
-                        && Objects.equals(allocation.getShift().getShiftIndex(), shiftIndex)) {
-                    protectedAllocation = allocation;
-                    break;
-                }
-            }
-        }
+        FirstInspectionShiftAllocation protectedAllocation = findQuantityAllocation(plan, shiftIndex);
         int resolvedMultiplier = Math.max(1, quantityMultiplier);
         int protectedInspectionQty = Objects.isNull(protectedAllocation)
                 ? 0 : protectedAllocation.getQuantity() * resolvedMultiplier;

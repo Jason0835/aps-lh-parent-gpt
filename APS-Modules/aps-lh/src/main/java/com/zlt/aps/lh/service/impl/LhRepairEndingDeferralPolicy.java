@@ -127,17 +127,20 @@ public final class LhRepairEndingDeferralPolicy {
      * @return 来源、整机存在性及相关结果的结构化事实键
      */
     private static List<Object> committedKey(LhScheduleContext context, List<MdmDevicePlanShut> plans) {
-        List<Object> sources = new ArrayList<>(plans.size());
+        List<Object> previousKey = context.getRepairPlanRuntimeState().getCommittedStopKey();
+        StopPlanSources sources = previousKey == null ? null : (StopPlanSources) previousKey.get(0);
+        if (sources == null || !sources.matches(plans)) {
+            sources = new StopPlanSources(plans);
+        }
+        // 收尾证明只消费有效05，保留本轮实际实体及顺序，避免每条结果都重新扫描盘点等无关计划。
+        List<MdmDevicePlanShut> repairs = plans.stream().filter(LhRepairEndingDeferralPolicy::isRepair)
+                .collect(Collectors.toList());
         Set<String> machines = new LinkedHashSet<>();
-        for (MdmDevicePlanShut plan : plans) {
-            sources.add(plan == null ? null : Arrays.asList(plan.getId(), plan.getMachineCode(),
-                    plan.getMachineStopType(), millis(plan.getBeginDate()), millis(plan.getEndDate())));
-            if (isRepair(plan)) {
-                String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getMachineCode());
-                machines.add(physical);
-                machines.add(physical + "L");
-                machines.add(physical + "R");
-            }
+        for (MdmDevicePlanShut repair : repairs) {
+            String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(repair.getMachineCode());
+            machines.add(physical);
+            machines.add(physical + "L");
+            machines.add(physical + "R");
         }
         List<Object> sides = machines.stream().map(machineCode -> {
             MachineScheduleDTO initial = context.getInitialMachineScheduleMap().get(machineCode);
@@ -156,8 +159,8 @@ public final class LhRepairEndingDeferralPolicy {
                     result.getMouldSurplusQty(), ShiftFieldUtil.resolveScheduledQty(result), millis(start),
                     millis(result.getSpecEndTime()), result.getIsEmbryoEnding(),
                     result.getIsChangeMould(), result.getIsTypeBlock()));
-            if (start != null && result.getSpecEndTime() != null && plans.stream().anyMatch(plan ->
-                    isRepair(plan) && samePhysical(plan.getMachineCode(), result.getLhMachineCode())
+            if (start != null && result.getSpecEndTime() != null && repairs.stream().anyMatch(plan ->
+                    samePhysical(plan.getMachineCode(), result.getLhMachineCode())
                             && ((start.before(plan.getBeginDate()) && result.getSpecEndTime().after(plan.getBeginDate()))
                             || LhPlannedRepairAdmissionPolicy.shouldSkip(plan,
                                     LhPlannedRepairAdmissionPolicy.isInMachine(context, result, start,
@@ -168,7 +171,8 @@ public final class LhRepairEndingDeferralPolicy {
             }
         }
         // 整组完成依赖同SKU其他机台的数量；无关SKU不参与指纹，避免每次读维修视图都反射全厂八班。
-        List<Object> peers = context.getScheduleResultList().stream().filter(Objects::nonNull)
+        List<Object> peers = occupyingSkus.isEmpty() ? Collections.emptyList()
+                : context.getScheduleResultList().stream().filter(Objects::nonNull)
                 .filter(result -> !machines.contains(result.getLhMachineCode()))
                 .filter(result -> occupyingSkus.contains(MonthPlanDateResolver.buildMaterialStatusKey(
                         result.getMaterialCode(), result.getProductStatus())))
@@ -183,6 +187,69 @@ public final class LhRepairEndingDeferralPolicy {
         return Arrays.asList(sources, sides, results, peers, targets,
                 new java.util.HashMap<>(context.getSharedEmbryoStockEndingInitialQuotaMap()),
                 new LinkedHashMap<>(context.getRepairPlanRuntimeState().getAdmissionProofMap()));
+    }
+
+    /**
+     * 保存停机来源的有序值，用于识别同一实体或日期对象上的就地变更。
+     *
+     * @author APS
+     * @date 2026/12/02
+     */
+    private static final class StopPlanSources {
+        /**
+         * 按原顺序保存的五项来源事实，仅由当前键持有，日期使用独立副本。
+         */
+        private final List<MdmDevicePlanShut> facts;
+
+        /**
+         * 冻结来源身份、设备、类型和起止时间，保留空行的位置。
+         *
+         * @param plans 当前完整停机视图
+         */
+        private StopPlanSources(List<MdmDevicePlanShut> plans) {
+            facts = new ArrayList<>(plans.size());
+            for (MdmDevicePlanShut plan : plans) {
+                if (plan == null) {
+                    facts.add(null);
+                    continue;
+                }
+                MdmDevicePlanShut saved = new MdmDevicePlanShut();
+                saved.setId(plan.getId());
+                saved.setMachineCode(plan.getMachineCode());
+                saved.setMachineStopType(plan.getMachineStopType());
+                saved.setBeginDate(RepairPlanRuntimeState.copyDate(plan.getBeginDate()));
+                saved.setEndDate(RepairPlanRuntimeState.copyDate(plan.getEndDate()));
+                facts.add(saved);
+            }
+        }
+
+        /**
+         * 对照实时值逐行核对，无变更时复用快照，省去逐次装箱日期和分配嵌套列表。
+         *
+         * @param plans 当前停机计划
+         * @return 来源顺序及每行事实均相同时返回 true
+         */
+        private boolean matches(List<MdmDevicePlanShut> plans) {
+            if (facts.size() != plans.size()) {
+                return false;
+            }
+            int index = 0;
+            for (MdmDevicePlanShut plan : plans) {
+                MdmDevicePlanShut saved = facts.get(index++);
+                if (saved == null || plan == null) {
+                    if (saved != plan) {
+                        return false;
+                    }
+                } else if (!Objects.equals(saved.getId(), plan.getId())
+                        || !Objects.equals(saved.getMachineCode(), plan.getMachineCode())
+                        || !Objects.equals(saved.getMachineStopType(), plan.getMachineStopType())
+                        || !Objects.equals(saved.getBeginDate(), plan.getBeginDate())
+                        || !Objects.equals(saved.getEndDate(), plan.getEndDate())) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     /**

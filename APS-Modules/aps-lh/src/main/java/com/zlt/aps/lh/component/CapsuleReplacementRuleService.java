@@ -372,10 +372,8 @@ public class CapsuleReplacementRuleService {
 
         String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(
                 result.getLhMachineCode());
-        String shiftKey = buildShiftKey(physicalMachineCode, shift);
-        if (StringUtils.isEmpty(shiftKey)
-                || !containsReplacementAnalysisForPhysicalShift(
-                        context, result, physicalMachineCode, shift.getShiftIndex())) {
+        String shiftKey = this.resolveReplacementShiftKey(context, result, physicalMachineCode, shift);
+        if (shiftKey == null) {
             return normalizedCapacity;
         }
         if (containsReplacementTimeWindow(context, shiftKey)) {
@@ -423,10 +421,8 @@ public class CapsuleReplacementRuleService {
         }
         String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(
                 result.getLhMachineCode());
-        String shiftKey = buildShiftKey(physicalMachineCode, shift);
-        if (StringUtils.isEmpty(shiftKey)
-                || !containsReplacementAnalysisForPhysicalShift(
-                        context, result, physicalMachineCode, shift.getShiftIndex())) {
+        String shiftKey = this.resolveReplacementShiftKey(context, result, physicalMachineCode, shift);
+        if (shiftKey == null) {
             return normalizedPlanQty;
         }
         if (containsReplacementTimeWindow(context, shiftKey)) {
@@ -440,6 +436,28 @@ public class CapsuleReplacementRuleService {
                 buildCapacityLimitKey(shiftKey, result));
         return Objects.isNull(recordedCapacityLimit)
                 ? normalizedPlanQty : Math.min(normalizedPlanQty, Math.max(0, recordedCapacityLimit));
+    }
+
+    /**
+     * 区分正式结果班次与窗口外后看班次，按各自的日期核实换胶囊事实。
+     *
+     * @param context 当前批次的结果窗口和胶囊事件
+     * @param result 当前排程结果
+     * @param physicalMachineCode 物理机台编码
+     * @param shift 待核对的实际班次
+     * @return 已发生换胶囊的物理机台、业务日与班次键，无对应事实时返回空
+     */
+    private String resolveReplacementShiftKey(LhScheduleContext context, LhScheduleResult result,
+            String physicalMachineCode, LhShiftConfigVO shift) {
+        Date workDate = shift.getWorkDate();
+        if (workDate != null && context.getWindowEndDate() != null && workDate.after(context.getWindowEndDate())) {
+            // 后看日没有对应的 CLASS 结果槽位，直接查询按日登记的物理事件。
+            String shiftKey = this.buildShiftKey(physicalMachineCode, shift);
+            return context.getCapsuleReplacementShiftKeySet().contains(shiftKey) ? shiftKey : null;
+        }
+        // 正式窗口仍按最终结果备注认定；无更换时省去事件键的日期格式化。
+        return this.containsReplacementAnalysisForPhysicalShift(context, result, physicalMachineCode, shift.getShiftIndex())
+                ? this.buildShiftKey(physicalMachineCode, shift) : null;
     }
 
     /**

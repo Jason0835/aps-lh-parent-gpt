@@ -1,18 +1,31 @@
 package com.zlt.aps.lh.engine.strategy.support;
 
+import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMachineOnlineInfo;
+import com.zlt.aps.lh.api.enums.SingleControlMachineModeEnum;
 import com.zlt.aps.lh.api.enums.TrialStatusEnum;
-import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
+import com.zlt.aps.lh.component.SingleControlModeSnapshotInitializer;
+import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.engine.chain.validators.ContinuationOnlineMouldValidator;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService.DailyMouldResult;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService.DailyMouldSummary;
+import com.zlt.aps.lh.service.impl.ContinuationSandBlastDispositionService;
+import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
+import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
+import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -43,6 +56,19 @@ public final class ContinuationSkuMatcher {
      */
     public static Map<String, SkuScheduleDTO> resolve(LhScheduleContext context,
             Function<String, LhMachineOnlineInfo> sourceResolver) {
+        return resolve(context, sourceResolver, resolveSupersededMachines(context));
+    }
+
+    /**
+     * 使用已收集的旧机台集合匹配续作来源，正式登记时可共享这次 MES 扫描。
+     *
+     * @param context 本批待排来源及机台快照
+     * @param sourceResolver 当前环节使用的在机身份
+     * @param staleMachines 同料同状态已有 T 日证据的较早快照机台
+     * @return 已匹配的机台与来源料
+     */
+    public static Map<String, SkuScheduleDTO> resolve(LhScheduleContext context,
+            Function<String, LhMachineOnlineInfo> sourceResolver, Set<String> staleMachines) {
         Map<String, List<SkuScheduleDTO>> pending = new LinkedHashMap<>();
         context.getStructureSkuMap().values().stream().flatMap(List::stream)
                 .filter(Objects::nonNull)
@@ -51,22 +77,30 @@ public final class ContinuationSkuMatcher {
                         key -> new ArrayList<>()).add(sku));
         Map<String, SkuScheduleDTO> templates = new LinkedHashMap<>();
         Map<String, SkuScheduleDTO> matches = new LinkedHashMap<>();
-        Set<String> staleMachines = resolveSupersededMachines(context);
         resolvePass(context, sourceResolver, pending, templates, matches, staleMachines, false);
         resolvePass(context, sourceResolver, pending, templates, matches, staleMachines, true);
+        if (!staleMachines.isEmpty() && !context.getDailyMouldResultMap().isEmpty()) {
+            // 当日证据及历史派生身份先占用目标份数，其余精确状态模板可用于补足首班原机。
+            staleMachines.stream().map(context.getMachineOnlineInfoMap()::get)
+                    .map(online -> online.getMaterialCode().trim()).distinct().map(pending::get)
+                    .filter(Objects::nonNull).flatMap(List::stream)
+                    .forEach(sku -> templates.putIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(
+                            sku.getMaterialCode().trim(), sku.getProductStatus()), sku));
+            supplementMountedMachines(context, sourceResolver, staleMachines, templates, matches);
+        }
         return matches;
     }
 
     /**
-     * 同物料状态已有T日在机证据时，较早快照不能再扩成普通续作机台。
-     * 仅返回准入排除集合，原MES及装机模具仍保留；没有T日证据时沿用既有回溯。
+     * 收集同物料状态已有T日证据时的较早快照，供喷砂及首班原机缺口单独核实。
+     * 仅返回旧机台集合，原MES及装机模具仍保留；没有T日证据时沿用既有回溯。
      *
      * @param context 原始MES快照及窗口T日
      * @return 被同SKU当日在机证据替代的机台集合
      */
-    private static Set<String> resolveSupersededMachines(LhScheduleContext context) {
+    public static Set<String> resolveSupersededMachines(LhScheduleContext context) {
         Set<String> currentSkuKeys = new HashSet<>();
-        Set<String> staleMachines = new HashSet<>();
+        Set<String> staleMachines = new LinkedHashSet<>();
         if (Objects.isNull(context.getScheduleDate())) {
             return staleMachines;
         }
@@ -97,30 +131,22 @@ public final class ContinuationSkuMatcher {
      * @param pending 尚未匹配的独立候选集合
      * @param templates 已命中SKU的源对象
      * @param matches 本次只读匹配结果
-     * @param staleMachines 不能由旧MES快照取得普通续作身份的机台
+     * @param staleMachines 需要独立核实的旧MES机台
      * @param allowFallback 是否允许按物料降级
      */
     private static void resolvePass(LhScheduleContext context,
             Function<String, LhMachineOnlineInfo> sourceResolver,
             Map<String, List<SkuScheduleDTO>> pending, Map<String, SkuScheduleDTO> templates,
             Map<String, SkuScheduleDTO> matches, Set<String> staleMachines, boolean allowFallback) {
+        Map<Date, MouldResourceContext> resourcesByDate = new LinkedHashMap<>();
+        ContinuationSandBlastDispositionService sandBlast = new ContinuationSandBlastDispositionService();
+        ContinuationOnlineMouldValidator validator = new ContinuationOnlineMouldValidator();
         for (String machineCode : context.getMachineOnlineInfoMap().keySet()) {
             if (StringUtils.isEmpty(machineCode) || !context.getMachineScheduleMap().containsKey(machineCode)
                     || matches.containsKey(machineCode)) {
                 continue;
             }
             LhMachineOnlineInfo source = sourceResolver.apply(machineCode);
-            if (staleMachines.contains(machineCode)
-                    && source == context.getMachineOnlineInfoMap().get(machineCode)) {
-                // 历史派生前料已有独立资格，不把它与仅回溯得到的MES身份混为一谈。
-                if (!allowFallback) {
-                    log.info("旧MES续作身份排除, 工厂={}, 批次={}, T日={}, 机台={}, 物料={}, 状态={}, MES日期={}, "
-                                    + "原因=同物料状态已有T日在机记录，旧记录只保留装机事实",
-                            context.getFactoryCode(), context.getBatchNo(), context.getScheduleDate(),
-                            machineCode, source.getMaterialCode(), source.getProductStatus(), source.getOnlineDate());
-                }
-                continue;
-            }
             if (Objects.isNull(source) || StringUtils.isBlank(source.getMaterialCode())) {
                 continue;
             }
@@ -128,27 +154,186 @@ public final class ContinuationSkuMatcher {
             String status = normalizeStatus(source.getProductStatus());
             String exactKey = MonthPlanDateResolver.buildMaterialStatusKey(materialCode, status);
             SkuScheduleDTO template = templates.get(exactKey);
-            if (Objects.nonNull(template)) {
-                matches.put(machineCode, template);
-                continue;
-            }
             List<SkuScheduleDTO> candidates = pending.get(materialCode);
-            if (Objects.isNull(candidates) || candidates.isEmpty()) {
-                continue;
+            SkuScheduleDTO matched = template;
+            if (matched == null && candidates != null && !candidates.isEmpty()) {
+                matched = candidates.stream()
+                        .filter(sku -> StringUtils.equals(status, StringUtils.trim(sku.getProductStatus())))
+                        .findFirst().orElse(allowFallback ? candidates.get(0) : null);
             }
-            SkuScheduleDTO matched = candidates.stream()
-                    .filter(sku -> StringUtils.equals(status, StringUtils.trim(sku.getProductStatus())))
-                    .findFirst().orElse(null);
-            if (Objects.isNull(matched) && allowFallback) {
-                matched = candidates.get(0);
+            if (staleMachines.contains(machineCode) && source == context.getMachineOnlineInfoMap().get(machineCode)) {
+                // 旧装机仅以精确身份核实在机清洗；历史派生前料仍由原来源规则匹配。
+                if (allowFallback) {
+                    continue;
+                }
+                if (!matchInventorySandBlastGroup(context, machineCode, matched, sourceResolver, validator, matches,
+                        sandBlast) && !sandBlast.requiresInPlaceContinuation(context, machineCode, resourcesByDate)) {
+                    log.info("旧MES暂缓普通续作匹配, 工厂={}, 批次={}, T日={}, 机台={}, 物料={}, 状态={}, MES日期={}, "
+                                    + "原因=同物料状态已有T日在机记录，待当日身份匹配后核实首班原机缺口",
+                            context.getFactoryCode(), context.getBatchNo(), context.getScheduleDate(),
+                            machineCode, source.getMaterialCode(), source.getProductStatus(), source.getOnlineDate());
+                    continue;
+                }
             }
-            if (Objects.nonNull(matched)) {
-                candidates.remove(matched);
+            if (matched != null) {
                 matches.put(machineCode, matched);
-                templates.putIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(
-                        matched.getMaterialCode(), matched.getProductStatus()), matched);
+                if (template == null) {
+                    candidates.remove(matched);
+                    templates.putIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(
+                            matched.getMaterialCode(), matched.getProductStatus()), matched);
+                }
             }
         }
+    }
+
+    /**
+     * 首日喷砂盘点原机按完整装模进入续作，整机模式同时确认配对侧。
+     *
+     * @param context 本批实际装机、设备计划及单控模式
+     * @param machineCode 待匹配的旧装机运行侧
+     * @param sku 按原料原状态精确匹配的需求来源
+     * @param sourceResolver 当前预览或正式分配使用的生产身份
+     * @param validator 装机模具与物料关系校验器
+     * @param matches 已匹配的运行侧及需求来源，整机匹配成功时同步登记配对侧
+     * @param sandBlast 在机喷砂来源与窗口核验服务
+     * @return 原机具有首日续作候选资格时返回 true
+     */
+    private static boolean matchInventorySandBlastGroup(LhScheduleContext context, String machineCode,
+            SkuScheduleDTO sku, Function<String, LhMachineOnlineInfo> sourceResolver,
+            ContinuationOnlineMouldValidator validator, Map<String, SkuScheduleDTO> matches,
+            ContinuationSandBlastDispositionService sandBlast) {
+        if (sku == null || !sandBlast.hasFirstDayInventorySandBlast(context, machineCode)) {
+            return false;
+        }
+        String material = sku.getMaterialCode().trim();
+        String status = normalizeStatus(sku.getProductStatus());
+        if (!hasMountedGroup(context, sourceResolver, validator, machineCode, material, status)) {
+            return false;
+        }
+        if (requiresPair(context, machineCode, sku)) {
+            String pair = LhSingleControlMachineUtil.resolvePairMachineCode(machineCode);
+            if (!hasMountedGroup(context, sourceResolver, validator, pair, material, status)) {
+                return false;
+            }
+            // 两侧合用同一需求，另一侧随后遍历时不能再占一份名额。
+            matches.put(pair, sku);
+        }
+        log.info("首日喷砂盘点原机进入续作候选, 工厂={}, 批次={}, T日={}, 机台={}, 物料={}, 状态={}, 原模={}",
+                context.getFactoryCode(), context.getBatchNo(), context.getScheduleDate(), machineCode,
+                material, status, context.getMachineOnlineInfoMap().get(machineCode).getInMachineMouldCode());
+        return true;
+    }
+
+    /**
+     * 当日机台匹配后按物料状态及物理机核对缺口，在正式分班前登记原机原模续作。
+     *
+     * @param context 本批目标机台数及已收敛模具归属的在机快照
+     * @param sourceResolver 本次预览或正式分配使用的生产身份
+     * @param staleMachines 可核实的旧在机记录
+     * @param templates 按物料状态精确索引的待排来源
+     * @param matches 已匹配的运行侧及其共享数量账本来源
+     */
+    private static void supplementMountedMachines(LhScheduleContext context,
+            Function<String, LhMachineOnlineInfo> sourceResolver, Set<String> staleMachines,
+            Map<String, SkuScheduleDTO> templates, Map<String, SkuScheduleDTO> matches) {
+        LocalDate firstDate = context.getScheduleDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        Map<String, Set<String>> assigned = new LinkedHashMap<>();
+        matches.forEach((code, sku) -> {
+            if (!requiresPair(context, code, sku)
+                    || matches.get(LhSingleControlMachineUtil.resolvePairMachineCode(code)) == sku) {
+                assigned.computeIfAbsent(MonthPlanDateResolver.buildMaterialStatusKey(
+                        sku.getMaterialCode().trim(), sku.getProductStatus()), key -> new HashSet<>())
+                        .add(LhSingleControlMachineUtil.resolvePhysicalMachineCode(code));
+            }
+        });
+
+        // 同一物理机的两侧一起核验，整机 SKU 不能用半组占掉最后一个缺口。
+        Map<String, List<String>> sidesByPhysical = new LinkedHashMap<>();
+        for (String code : staleMachines) {
+            if (!matches.containsKey(code) && context.getMachineScheduleMap().containsKey(code)) {
+                sidesByPhysical.computeIfAbsent(LhSingleControlMachineUtil.resolvePhysicalMachineCode(code),
+                        key -> new ArrayList<>()).add(code);
+            }
+        }
+        ContinuationOnlineMouldValidator validator = new ContinuationOnlineMouldValidator();
+        sidesByPhysical.forEach((physical, sides) -> {
+            Set<String> addedKeys = new HashSet<>();
+            for (String code : sides) {
+                LhMachineOnlineInfo online = context.getMachineOnlineInfoMap().get(code);
+                String material = online.getMaterialCode().trim();
+                String status = normalizeStatus(online.getProductStatus());
+                String key = MonthPlanDateResolver.buildMaterialStatusKey(material, status);
+                SkuScheduleDTO sku = templates.get(key);
+                DailyMouldSummary summary = context.getDailyMouldResultMap()
+                        .get(DailyMouldResult.buildCacheKey(material, status));
+                int target = summary == null ? 0 : summary.getDayMachineQty(firstDate);
+                if (sku == null || target <= 0) {
+                    continue;
+                }
+                Set<String> machines = assigned.computeIfAbsent(key, unused -> new HashSet<>());
+                if (!addedKeys.contains(key) && (machines.contains(physical) || machines.size() >= target)) {
+                    continue;
+                }
+                if (!hasMountedGroup(context, sourceResolver, validator, code, material, status)) {
+                    continue;
+                }
+                if (requiresPair(context, code, sku)) {
+                    String pair = LhSingleControlMachineUtil.resolvePairMachineCode(code);
+                    if (matches.get(pair) != sku && (!sides.contains(pair)
+                            || !hasMountedGroup(context, sourceResolver, validator, pair, material, status))) {
+                        continue;
+                    }
+                }
+                matches.put(code, sku);
+                machines.add(physical);
+                addedKeys.add(key);
+                log.info("首班原机原模补足续作, 工厂={}, 批次={}, T日={}, 机台={}, 物料={}, 状态={}, "
+                                + "MES日期={}, 整组模具={}, 目标机台数={}, 已匹配物理机台数={}",
+                        context.getFactoryCode(), context.getBatchNo(), firstDate, code, material, status,
+                        online.getOnlineDate(), online.getInMachineMouldCode(), target, machines.size());
+            }
+        });
+    }
+
+    /**
+     * 核对本运行侧与物料在首班登记时的配对要求。
+     *
+     * @param context 单控机台配置及数量账本
+     * @param code 运行侧编码
+     * @param sku 原机续作来源
+     * @return 必须同时具有左右两侧时返回 true
+     */
+    private static boolean requiresPair(LhScheduleContext context, String code, SkuScheduleDTO sku) {
+        return LhSingleControlMachineUtil.isConfiguredSingleControlMachine(context, code)
+                && SingleControlModeSnapshotInitializer.previewMode(context, sku)
+                == SingleControlMachineModeEnum.WHOLE_PAIR;
+    }
+
+    /**
+     * 按本轮已归一的最新装机证据校验同料、同状态、完整模组和实际生产身份。
+     *
+     * @param context 已加载设备、模具关系及运行侧装机事实的上下文
+     * @param sourceResolver 当前匹配入口的生产身份解析器
+     * @param validator 正式续作使用的模具关系校验器
+     * @param machineCode 待核实的运行侧
+     * @param material 续作物料
+     * @param status 续作产品状态
+     * @return 本运行侧仍能使用原料与整组在机模具时返回 true
+     */
+    private static boolean hasMountedGroup(LhScheduleContext context,
+            Function<String, LhMachineOnlineInfo> sourceResolver, ContinuationOnlineMouldValidator validator,
+            String machineCode, String material, String status) {
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+        LhMachineOnlineInfo online = context.getMachineOnlineInfoMap().get(machineCode);
+        if (machine == null || online == null || sourceResolver.apply(machineCode) != online
+                || !StringUtils.equals(StringUtils.trim(machine.getCurrentMaterialCode()), material)
+                || !StringUtils.equals(StringUtils.trim(online.getMaterialCode()), material)
+                || !status.equals(normalizeStatus(online.getProductStatus()))) {
+            return false;
+        }
+        Set<String> moulds = LhMouldCodeUtil.splitMouldCode(online.getInMachineMouldCode());
+        return moulds.size() == ShiftCapacityResolverUtil.resolveMachineMouldQty(machine)
+                && validator.isMouldGroupAllowed(context, material, moulds);
     }
 
     /**

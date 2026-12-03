@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.handler;
 
+import com.zlt.aps.lh.engine.strategy.support.FormalNewSurplusRule;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
@@ -110,7 +111,7 @@ public class ShortageEndingExpansionHandler extends AbsScheduleStepHandler {
         try {
             for (SkuScheduleDTO sku : sources) {
                 String key = MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(), sku.getProductStatus());
-                if (processed.contains(key)) {
+                if (processed.contains(key) || FormalNewSurplusRule.blockedSurplus(context, sku) != null) {
                     continue;
                 }
                 int shortage = ShortageMachineDemandCalculator.resolveNetShortage(context, sku.getMaterialCode(), sku.getProductStatus());
@@ -177,12 +178,15 @@ public class ShortageEndingExpansionHandler extends AbsScheduleStepHandler {
                         reason = Objects.toString(candidate.getLastFailure(), "当前业务日无普通实机准入资格");
                         break;
                     }
+                    // 同一班次和余量下逐机预演，共用候选的窗口收尾判断。
+                    NewSpecProposalRoundCache roundCache = new NewSpecProposalRoundCache(1);
                     for (MachineScheduleDTO machine : strategies.getMachineMatchStrategy().matchMachines(context, sku)) {
                         String code = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machine.getMachineCode());
                         if (committedSides.contains(machine.getMachineCode())) {
                             continue;
                         }
-                        NewSpecMachineAssignmentPlan plan = this.tryAssignment(context, day, shift, candidate, machine);
+                        NewSpecMachineAssignmentPlan plan = this.tryAssignment(context, day, shift, candidate,
+                                machine, roundCache);
                         if (plan == null) {
                             reason = Objects.toString(candidate.getLastFailure(), "实机组合未形成可提交产能");
                             continue;
@@ -234,10 +238,12 @@ public class ShortageEndingExpansionHandler extends AbsScheduleStepHandler {
      * @param shift 待考察的首检或生产班次
      * @param candidate 已通过当日资格的候选
      * @param machine 硬匹配筛选后的机台
+     * @param roundCache 当前候选本轮选机的只读缓存
      * @return 成功提交的组合，不能排产时为空
      */
     private NewSpecMachineAssignmentPlan tryAssignment(LhScheduleContext context, DayScheduleContext day,
-            LhShiftConfigVO shift, DailyNewSpecCandidate candidate, MachineScheduleDTO machine) {
+            LhShiftConfigVO shift, DailyNewSpecCandidate candidate, MachineScheduleDTO machine,
+            NewSpecProposalRoundCache roundCache) {
         SkuScheduleDTO sku = candidate.getSku();
         if (context.getStructureShiftInMachineIndex() == null) {
             candidate.setLastFailure("缺少结构班次在机索引");
@@ -256,7 +262,7 @@ public class ShortageEndingExpansionHandler extends AbsScheduleStepHandler {
         NewSpecMachineAssignmentPlan plan = production.previewMachineAssignment(context, day, candidate, machine,
                 strategies.getMachineMatchStrategy(), strategies.getMouldChangeBalanceStrategy(),
                 strategies.getFirstInspectionBalanceStrategy(), strategies.getCapacityCalculateStrategy(),
-                shift.getShiftStartDateTime(), false, new NewSpecProposalRoundCache(1));
+                shift.getShiftStartDateTime(), false, roundCache);
         if (plan == null) {
             return null;
         }
@@ -264,6 +270,8 @@ public class ShortageEndingExpansionHandler extends AbsScheduleStepHandler {
             candidate.setLastFailure("候选时段已有实机排产占用");
             return null;
         }
+        // 正式提交可能回滚并继续试下一台，此后须按恢复后的资源重新判断收尾。
+        roundCache.clearAfterStateChanged();
         boolean committed = production.executeIsolatedMachineAssignment(context, day, plan.forPostProcessing(),
                 strategies.getMachineMatchStrategy(), strategies.getMouldChangeBalanceStrategy(),
                 strategies.getFirstInspectionBalanceStrategy(), strategies.getCapacityCalculateStrategy());

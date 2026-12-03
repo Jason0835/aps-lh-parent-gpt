@@ -1,17 +1,22 @@
 package com.zlt.aps.lh.service.impl;
 
 import com.zlt.aps.cx.entity.config.CxEmbryoLhTime;
+import com.zlt.aps.enums.YesOrNoEnum;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.domain.dto.MachineFaultWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
+import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
+import com.zlt.aps.lh.api.enums.CleaningTypeEnum;
+import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftDelayEvidence;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftDelayReason;
 import com.zlt.aps.lh.engine.strategy.support.LhShiftRemarkRuntime;
+import com.zlt.aps.lh.engine.strategy.support.StructureMachineLimitAdmissionService;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchPlan;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchRuntimeState;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchSchedulingPolicy;
@@ -27,6 +32,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
@@ -40,7 +46,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * 最终班次备注投影，只读取已确认的延后证据、历史来源、结构切换限制、故障、盘点事实及最终正量。
+ * 最终班次备注投影，读取已确认的延后证据、历史来源、结构名额及最终生产和设备占用事实。
  * 一次建立机台班次占用索引，不重新调用约束、模具分配或数据库查询。
  *
  * @author APS
@@ -66,7 +72,7 @@ public class LhShiftAnalysisRemarkService {
      */
     private static final String TAKE_STOCK_ANALYSIS = "盘点";
     /**
-     * 来源生产行被清理后仍需展示的独立喷砂占用，不代表后料在该班已经生产。
+     * 恢复后生产行承载的独立喷砂占用，不代表后料在该班已经生产。
      */
     private static final String SAND_BLAST_CLEANING_ANALYSIS = "喷砂清洗";
     /**
@@ -91,16 +97,23 @@ public class LhShiftAnalysisRemarkService {
                 .sorted(Comparator.comparing(LhShiftConfigVO::getShiftStartDateTime))
                 .collect(Collectors.toList());
         Map<String, BitSet> occupied = new HashMap<>();
+        Map<String, BitSet> endingShifts = new HashMap<>();
         Map<LhScheduleResult, LhShiftConfigVO> firstPositiveShifts = new IdentityHashMap<>();
         for (LhScheduleResult result : context.getScheduleResultList()) {
+            String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode());
+            int lastPositive = 0;
             for (LhShiftConfigVO shift : shifts) {
-                if (this.quantity(result, shift.getShiftIndex()) > 0) {
+                int shiftIndex = shift.getShiftIndex();
+                if (this.quantity(result, shiftIndex) > 0) {
                     occupied.computeIfAbsent(result.getLhMachineCode(), key -> new BitSet())
-                            .set(shift.getShiftIndex());
-                    occupied.computeIfAbsent(LhSingleControlMachineUtil.resolvePhysicalMachineCode(
-                            result.getLhMachineCode()), key -> new BitSet()).set(shift.getShiftIndex());
+                            .set(shiftIndex);
+                    occupied.computeIfAbsent(physicalMachineCode, key -> new BitSet()).set(shiftIndex);
                     firstPositiveShifts.putIfAbsent(result, shift);
+                    lastPositive = shiftIndex;
                 }
+            }
+            if (lastPositive > 0 && YesOrNoEnum.YES.getCode().equals(result.getIsEnd())) {
+                endingShifts.computeIfAbsent(physicalMachineCode, key -> new BitSet()).set(lastPositive);
             }
         }
         firstPositiveShifts.forEach((result, shift) -> {
@@ -126,6 +139,7 @@ public class LhShiftAnalysisRemarkService {
                     continue;
                 }
                 String occupiedMachine = evidence.getReason() == LhShiftDelayReason.STRUCTURE_SWITCH_SUPPLY_TIME
+                        || evidence.getReason() == LhShiftDelayReason.STRUCTURE_MACHINE_QUOTA
                         ? LhSingleControlMachineUtil.resolvePhysicalMachineCode(evidence.getMachineCode())
                         : evidence.getMachineCode();
                 BitSet machineOccupied = occupied.get(occupiedMachine);
@@ -139,21 +153,87 @@ public class LhShiftAnalysisRemarkService {
                             || (machineOccupied != null && machineOccupied.get(shiftIndex))) {
                         continue;
                     }
-                    String key = result.getLhMachineCode() + "|" + shiftIndex + "|" + evidence.getReason();
-                    if (written.add(key)) {
-                        this.appendItem(result, shiftIndex, evidence.getReason().getAnalysis());
-                    }
+                    this.appendDelayItem(result, shiftIndex, evidence.getReason(), written);
                 }
             }
         }
+        this.appendFinalStructureQuotaRemarks(context, shifts, firstPositiveShifts, occupied, endingShifts, written);
         this.appendSpecifiedMachine(context, firstPositiveShifts, shifts, occupied);
         this.appendTemporaryFaultRemarks(context, shifts, firstPositiveShifts);
         this.appendTakeStockRemarks(context, shifts, firstPositiveShifts);
-        this.appendOrphanSandBlastRemarks(context, shifts, firstPositiveShifts);
+        this.appendIndependentSandBlastRemarks(context, shifts, firstPositiveShifts);
     }
 
     /**
-     * 将已加载的有效盘点窗口投影到相交班次，仅追加原因，不重新计算停机或产能。
+     * 在前料收尾与普通新增后料之间补充整机全空班的结构配额说明。
+     *
+     * @param context 本轮最终结果及结构名额
+     * @param shifts 按时间排序的窗口班次
+     * @param firstPositiveShifts 后料结果的首个有量班次索引
+     * @param occupied 运行侧和物理机台的最终正量索引
+     * @param endingShifts 物理机台在前料结果上的最后有量收尾班次
+     * @param written 已展示的同机台侧、班次和原因
+     */
+    private void appendFinalStructureQuotaRemarks(LhScheduleContext context, List<LhShiftConfigVO> shifts,
+            Map<LhScheduleResult, LhShiftConfigVO> firstPositiveShifts, Map<String, BitSet> occupied,
+            Map<String, BitSet> endingShifts, Set<String> written) {
+        if (endingShifts.isEmpty() || context.getStructureShiftInMachineIndex() == null) {
+            return;
+        }
+        for (LhScheduleResult result : context.getScheduleResultList()) {
+            LhShiftConfigVO firstPositive = firstPositiveShifts.get(result);
+            if (firstPositive == null || !ScheduleTypeEnum.NEW_SPEC.getCode().equals(result.getScheduleType())
+                    || !FORMAL_PRODUCT_STATUS.equals(
+                            StringUtils.defaultIfBlank(result.getProductStatus(), FORMAL_PRODUCT_STATUS))
+                    || YesOrNoEnum.YES.getCode().equals(result.getIsEarlyProduction())
+                    || context.getPreviousAlternateResultPlanMap().containsKey(result)
+                    || context.getStructureSwitchResultPlanMap().containsKey(result)
+                    || context.getDedicatedSupplyTransferResults().contains(result)) {
+                continue;
+            }
+            String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode());
+            BitSet machineEndingShifts = endingShifts.get(physicalMachineCode);
+            if (machineEndingShifts == null) {
+                continue;
+            }
+            int firstPositiveIndex = firstPositive.getShiftIndex();
+            int previousEndingIndex = machineEndingShifts.previousSetBit(firstPositiveIndex - 1);
+            if (previousEndingIndex < 0) {
+                continue;
+            }
+            SkuScheduleDTO sku = context.getScheduleResultSourceSkuMap().get(result);
+            BitSet machineOccupied = occupied.get(physicalMachineCode);
+            // 左右模和其他物料的正量只排除实际有量的班次，换模本身不计为排产量。
+            for (LhShiftConfigVO shift : shifts) {
+                int shiftIndex = shift.getShiftIndex();
+                if (shiftIndex > previousEndingIndex && shiftIndex < firstPositiveIndex
+                        && !machineOccupied.get(shiftIndex)
+                        && StructureMachineLimitAdmissionService.exceedsFinalEmptyShiftLimit(
+                                context, sku, shift, physicalMachineCode)) {
+                    this.appendDelayItem(result, shiftIndex, LhShiftDelayReason.STRUCTURE_MACHINE_QUOTA, written);
+                }
+            }
+        }
+    }
+
+    /**
+     * 在同一运行侧与同一班次复用已有延后备注，多个来源只写入一次。
+     *
+     * @param result 承载备注的最终结果
+     * @param shiftIndex 实际班次字段槽位
+     * @param reason 已确认或补充的展示原因
+     * @param written 已展示的同机台侧、班次和原因
+     */
+    private void appendDelayItem(LhScheduleResult result, int shiftIndex,
+            LhShiftDelayReason reason, Set<String> written) {
+        String key = result.getLhMachineCode() + "|" + shiftIndex + "|" + reason;
+        if (written.add(key)) {
+            this.appendItem(result, shiftIndex, reason.getAnalysis());
+        }
+    }
+
+    /**
+     * 将有效盘点投影到相交班次，在同一承载行补记与该段盘点实际重叠的独立干冰。
      *
      * @param context 含盘点来源计划的最终上下文
      * @param shifts 本轮实际班次
@@ -172,33 +252,40 @@ public class LhShiftAnalysisRemarkService {
             if (stops.isEmpty()) {
                 continue;
             }
-            for (LhShiftConfigVO shift : shifts) {
-                boolean affected = stops.stream().anyMatch(plan ->
-                        plan.getBeginDate().before(shift.getShiftEndDateTime())
-                                && plan.getEndDate().after(shift.getShiftStartDateTime()));
-                if (affected) {
-                    // 整班停机仍可由已有的后续或前序结果承载空班原因，不新增零量结果。
+            List<MachineCleaningWindowDTO> dryIceWindows = context.getShiftRemarkRuntime()
+                    .getIndependentDryIceWindows().getOrDefault(entry.getKey(), Collections.emptyList());
+            for (MdmDevicePlanShut stop : stops) {
+                for (LhShiftConfigVO shift : shifts) {
+                    long start = Math.max(stop.getBeginDate().getTime(), shift.getShiftStartDateTime().getTime());
+                    long end = Math.min(stop.getEndDate().getTime(), shift.getShiftEndDateTime().getTime());
+                    if (start >= end) {
+                        continue;
+                    }
                     LhScheduleResult carrier = this.resolveStopRemarkCarrier(
                             entry.getValue(), firstPositiveShifts, shift.getShiftIndex());
                     this.appendItem(carrier, shift.getShiftIndex(), TAKE_STOCK_ANALYSIS);
+                    // 只比较清洗本体与本班盘点的交集，释放等待时间不计入清洗。
+                    if (dryIceWindows.stream().anyMatch(window -> window.getCleanStartTime().getTime() < end
+                            && window.getCleanEndTime().getTime() > start)) {
+                        this.appendItem(carrier, shift.getShiftIndex(), CleaningTypeEnum.DRY_ICE.getDescription());
+                    }
                 }
             }
         }
     }
 
     /**
-     * 将来源生产行已移除的独立喷砂占用投影到同侧后续结果，避免零量清理丢失空班原因。
+     * 将缺少来源行备注的独立喷砂占用补到同侧恢复后生产行，兼容同料重新开产。
      * 只补备注，不生成喷砂首检产量，也不把已取消或离机清洗展示为原机占用。
      *
      * @param context 最终清洗处置及结果
      * @param shifts 本次固定班次窗口
      * @param firstPositiveShifts 最终有效结果的首个有量班次
      */
-    private void appendOrphanSandBlastRemarks(LhScheduleContext context, List<LhShiftConfigVO> shifts,
+    private void appendIndependentSandBlastRemarks(LhScheduleContext context, List<LhShiftConfigVO> shifts,
             Map<LhScheduleResult, LhShiftConfigVO> firstPositiveShifts) {
         Map<String, List<LhScheduleResult>> resultsBySide = context.getScheduleResultList().stream()
                 .filter(firstPositiveShifts::containsKey)
-                .sorted(Comparator.comparing(result -> firstPositiveShifts.get(result).getShiftIndex()))
                 .collect(Collectors.groupingBy(LhScheduleResult::getLhMachineCode));
         for (MachineScheduleDTO machine : context.getMachineScheduleMap().values()) {
             List<LhScheduleResult> results = resultsBySide.get(machine.getMachineCode());
@@ -210,29 +297,101 @@ public class LhShiftAnalysisRemarkService {
                         || StringUtils.isBlank(window.getSourceMaterialCode())
                         || Objects.isNull(window.getCleanStartTime()) || Objects.isNull(window.getReadyTime())
                         || CleaningDispositionResolver.resolve(context, machine.getMachineCode(), window).getDisposition()
-                        != CleaningDispositionResolver.Disposition.INDEPENDENT
-                        || results.stream().anyMatch(result -> StringUtils.equals(
-                        window.getSourceMaterialCode(), result.getMaterialCode())
-                        && StringUtils.equals(StringUtils.defaultIfBlank(window.getSourceProductStatus(), FORMAL_PRODUCT_STATUS),
-                        StringUtils.defaultIfBlank(result.getProductStatus(), FORMAL_PRODUCT_STATUS)))) {
+                        != CleaningDispositionResolver.Disposition.INDEPENDENT) {
                     continue;
                 }
-                // 后续首行在喷砂恢复后才开始生产，才能承载已失去来源行的机台等待事实。
-                LhScheduleResult carrier = results.stream().filter(result -> {
-                    Date start = ShiftFieldUtil.getShiftStartTime(result,
-                            firstPositiveShifts.get(result).getShiftIndex());
-                    return Objects.nonNull(start) && !start.before(window.getReadyTime());
-                }).findFirst().orElse(null);
-                if (Objects.isNull(carrier)) {
+                LhScheduleResult carrier = this.resolveSandBlastRemarkCarrier(results, firstPositiveShifts, window);
+                if (carrier == null) {
                     continue;
                 }
-                // 清洗跨班仍沿用最后一个重叠班次展示一次的规则，不为补备注改变原归属口径。
-                shifts.stream().filter(shift -> shift.getShiftStartDateTime().before(window.getReadyTime())
-                        && shift.getShiftEndDateTime().after(window.getCleanStartTime()))
-                        .max(Comparator.comparing(LhShiftConfigVO::getShiftEndDateTime))
-                        .ifPresent(shift -> this.appendItem(carrier, shift.getShiftIndex(), SAND_BLAST_CLEANING_ANALYSIS));
+                int lastShift = MachineCleaningOverlapUtil.resolveLastOverlapShiftIndex(
+                        shifts, window.getCleanStartTime(), window.getReadyTime());
+                if (lastShift > 0 && !this.hasReportedSandBlast(machine, window, results, shifts, lastShift)) {
+                    this.appendItem(carrier, lastShift, SAND_BLAST_CLEANING_ANALYSIS);
+                }
             }
         }
+    }
+
+    /**
+     * 查找同料同状态在喷砂释放后的首条生产行；来源行全部消失时，沿用同侧后料承载。
+     *
+     * @param results 当前运行侧的正量结果
+     * @param firstPositiveShifts 每条结果的首个正量班次
+     * @param window 当前独立喷砂窗口
+     * @return 已释放后的首条生产结果，无法确定承载行时返回 null
+     */
+    private LhScheduleResult resolveSandBlastRemarkCarrier(List<LhScheduleResult> results,
+            Map<LhScheduleResult, LhShiftConfigVO> firstPositiveShifts, MachineCleaningWindowDTO window) {
+        LhScheduleResult carrier = null;
+        Date earliestStart = null;
+        String sourceStatus = StringUtils.defaultIfBlank(window.getSourceProductStatus(), FORMAL_PRODUCT_STATUS);
+        List<LhScheduleResult> sourceRows = results.stream()
+                .filter(result -> StringUtils.equals(window.getSourceMaterialCode(), result.getMaterialCode())
+                        && sourceStatus.equals(StringUtils.defaultIfBlank(result.getProductStatus(), FORMAL_PRODUCT_STATUS)))
+                .collect(Collectors.toList());
+        List<LhScheduleResult> candidates = sourceRows.isEmpty() ? results : sourceRows;
+        for (LhScheduleResult result : candidates) {
+            Date start = ShiftFieldUtil.getShiftStartTime(result, firstPositiveShifts.get(result).getShiftIndex());
+            if (start == null || start.before(window.getReadyTime())) {
+                if (!sourceRows.isEmpty()) {
+                    // 时间缺失时保留原归属；已在本次喷砂之前结束的更早生产段不阻断后续承载。
+                    int lastShift = ShiftFieldUtil.resolveLastPlannedShiftIndex(result);
+                    Date end = ShiftFieldUtil.getShiftEndTime(result, lastShift);
+                    if (start == null || end == null || !end.before(window.getCleanStartTime())) {
+                        return null;
+                    }
+                }
+                continue;
+            }
+            if (earliestStart == null || start.before(earliestStart)) {
+                carrier = result;
+                earliestStart = start;
+            }
+        }
+        return carrier;
+    }
+
+    /**
+     * 核对同侧已有清洗原因；较早班次同时涉及其他喷砂时，其通用文字不能单独证明本次已展示。
+     *
+     * @param machine 当前运行侧及清洗窗口
+     * @param window 待投影的独立喷砂
+     * @param results 同侧最终正量结果
+     * @param shifts 本轮班次
+     * @param lastShift 当前窗口的最后重叠班次
+     * @return 已有可归属的喷砂清洗说明时为 true
+     */
+    private boolean hasReportedSandBlast(MachineScheduleDTO machine, MachineCleaningWindowDTO window,
+            List<LhScheduleResult> results, List<LhShiftConfigVO> shifts, int lastShift) {
+        for (LhShiftConfigVO shift : shifts) {
+            Date start = shift.getShiftStartDateTime();
+            Date end = shift.getShiftEndDateTime();
+            if (!MachineCleaningOverlapUtil.isOverlap(window, start, end)
+                    || results.stream().noneMatch(result -> this.hasSandBlastRemark(result, shift.getShiftIndex()))) {
+                continue;
+            }
+            if (shift.getShiftIndex() == lastShift || machine.getCleaningWindowList().stream()
+                    .noneMatch(other -> other != window && MachineCleaningOverlapUtil.isSandBlastCleaning(other)
+                            && !other.isOffMachineCleaning() && MachineCleaningOverlapUtil.isOverlap(other, start, end))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 识别独立喷砂或含喷砂清洗动作的既有组合原因，首检条数备注独立处理。
+     *
+     * @param result 当前运行侧的结果
+     * @param shiftIndex 与喷砂占用相交的班次
+     * @return 该班已有喷砂清洗动作说明时为 true
+     */
+    private boolean hasSandBlastRemark(LhScheduleResult result, int shiftIndex) {
+        String analysis = ShiftFieldUtil.getShiftAnalysis(result, shiftIndex);
+        return StringUtils.isNotBlank(analysis) && Arrays.stream(ANALYSIS_DELIMITERS.split(analysis))
+                .map(String::trim).anyMatch(item -> item.equals(SAND_BLAST_CLEANING_ANALYSIS)
+                        || item.startsWith(SAND_BLAST_CLEANING_ANALYSIS + "+"));
     }
 
     /**
@@ -310,7 +469,7 @@ public class LhShiftAnalysisRemarkService {
     }
 
     /**
-     * 按正式历史任务与实际侧位标记首次正量，并补充结构切换等待期间的实际空班说明。
+     * 按正式历史指令或同次提交冻结的配对侧本侧指令标记首次正量，正式来源另核对结构切换等待。
      *
      * @param context 正式历史来源映射
      * @param firstPositiveShifts 最终有效结果的首个正量班次索引
@@ -323,8 +482,15 @@ public class LhShiftAnalysisRemarkService {
         Map<LhMouldChangePlan, Map<String, LhScheduleResult>> earliestByPlan = new IdentityHashMap<>();
         for (LhScheduleResult result : context.getScheduleResultList()) {
             LhMouldChangePlan plan = context.getPreviousAlternateResultPlanMap().get(result);
+            if (plan == null) {
+                // 此映射在成对提交成功时按结果身份冻结，仅消费精确本侧的指令用于备注。
+                plan = context.getPreviousAlternateBeforeMaterialSourceMap().get(result);
+                if (plan == null || LhSingleControlMachineUtil.resolveSplitSide(plan.getLhMachineCode()) == null) {
+                    continue;
+                }
+            }
             LhShiftConfigVO shift = firstPositiveShifts.get(result);
-            if (plan == null || shift == null || !context.matchesPreviousAlternateAfterMaterial(
+            if (shift == null || !context.matchesPreviousAlternateAfterMaterial(
                     plan, result.getMaterialCode(), result.getProductStatus())) {
                 continue;
             }
@@ -346,7 +512,9 @@ public class LhShiftAnalysisRemarkService {
         earliestByPlan.values().forEach(bySide -> bySide.values().forEach(result -> {
             LhShiftConfigVO firstPositive = firstPositiveShifts.get(result);
             this.appendItem(result, firstPositive.getShiftIndex(), SPECIFIED_MACHINE_ANALYSIS);
-            this.appendStructureSwitchEmptyShift(context, result, firstPositive, shifts, occupied);
+            if (context.getPreviousAlternateResultPlanMap().containsKey(result)) {
+                this.appendStructureSwitchEmptyShift(context, result, firstPositive, shifts, occupied);
+            }
         }));
     }
 

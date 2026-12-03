@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.engine.strategy.support.FormalNewSurplusRule;
 import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
@@ -250,6 +251,7 @@ public class DedicatedSupplyTransferService {
                 .filter(Objects::nonNull)
                 .forEach(sku -> candidates.put(StructureSwitchCandidateScope.skuKey(sku), sku));
         return candidates.values().stream()
+                .filter(sku -> FormalNewSurplusRule.blockedSurplus(context, sku) == null)
                 .filter(sku -> quantityResolver.previewUnfulfilledProductionRemainingQty(context, sku) > 0)
                 .collect(Collectors.toList());
     }

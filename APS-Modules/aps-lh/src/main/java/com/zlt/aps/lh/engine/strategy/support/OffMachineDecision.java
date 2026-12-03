@@ -50,6 +50,11 @@ public class OffMachineDecision implements Serializable {
     private String reason;
 
     /**
+     * 提前下机允许交接的最早时刻，普通分配取业务日起点，夜间补满取受硬截止限制的班末。
+     */
+    private Date earlyReleaseStart;
+
+    /**
      * 本次错班判断时冻结的 T 至 T+2 早班、中班及全天次数，后续额度复核和释放复算不得覆盖。
      */
     private String timedOffMouldChangeCount;

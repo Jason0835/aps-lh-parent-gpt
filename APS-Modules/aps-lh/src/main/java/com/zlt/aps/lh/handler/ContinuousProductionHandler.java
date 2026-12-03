@@ -14,6 +14,7 @@ import com.zlt.aps.lh.engine.strategy.impl.NewSpecProductionStrategy;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
 import com.zlt.aps.lh.service.impl.LhEquipmentPlanScheduleService;
 import com.zlt.aps.lh.service.impl.PreviousAlternatePlanReuseService;
+import com.zlt.aps.lh.service.impl.ReductionSandBlastHandoffService;
 import com.zlt.aps.lh.service.impl.SprayMouldCrossMachineTransferService;
 import com.zlt.aps.lh.service.impl.TimedMachineOffShiftService;
 import com.zlt.aps.lh.service.impl.TimedMachineOffLoadPreviewService;
@@ -24,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
+import java.util.Set;
 
 /**
  * S4.4 续作规格排产处理器。
@@ -45,8 +47,20 @@ import javax.annotation.Resource;
 @Component
 public class ContinuousProductionHandler extends AbsScheduleStepHandler {
 
+    /**
+     * 按原续作准入来源恢复受历史模具预留影响的旧装机。
+     */
+    @Resource
+    private ScheduleAdjustHandler scheduleAdjustHandler;
+
     @Resource
     private ScheduleStrategyFactory strategyFactory;
+
+    /**
+     * 确认普通降模与在机喷砂的异料正量交接。
+     */
+    @Resource
+    private ReductionSandBlastHandoffService reductionSandBlastHandoffService;
 
     /**
      * 在备用模具准备前建立原模转移的联合回滚边界。
@@ -106,15 +120,7 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
                 context.getContinuousSkuList().size(), context.getNewSpecSkuList().size(),
                 context.getScheduleResultList().size());
         this.prepareInputs(context);
-        sprayMouldCrossMachineTransferService.execute(context, () -> this.scheduleContinuousAndReuse(context));
-
-        // 历史联合承接确认或回滚结束后再恢复，避免换活字块和结构切换先占用原机。
-        newSpecProductionStrategy.schedulePrioritySandBlastRecoveries(context,
-                strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
-                strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy());
-
-        // S4.4.5 先按最终释放时间尝试共模换活字块（含结构候选），再将真实剩余需求交给结构切换。
-        typeBlockProductionStrategy.scheduleTypeBlockChange(context);
+        reductionSandBlastHandoffService.execute(context, allowed -> this.scheduleThroughTypeBlock(context, allowed));
 
         // 换活字块可能移出或回写待新增SKU，需重新构建结构视图供 S4.5 新增排序使用。
         context.rebuildStructureSkuMapFromPending(context.getNewSpecSkuList());
@@ -123,6 +129,24 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
 
         // S4.4.6 续作后全量启用机台排序日志：排序逻辑不变，只展示均衡和换活字块后的真实机台状态。
         strategyFactory.getMachineMatchStrategy().traceEnabledMachineSort(context);
+    }
+
+    /**
+     * 按原优先级执行跨机转移、指定历史承接、原模恢复和普通换活字块。
+     *
+     * @param context 本批续作上下文
+     * @param allowed 可尝试喷砂降模交接的物理机台
+     */
+    private void scheduleThroughTypeBlock(LhScheduleContext context, Set<String> allowed) {
+        sprayMouldCrossMachineTransferService.execute(context, () -> this.scheduleContinuousAndReuse(context, allowed));
+
+        // 历史联合承接确认或回滚结束后再恢复，避免换活字块和结构切换先占用原机。
+        newSpecProductionStrategy.schedulePrioritySandBlastRecoveries(context,
+                strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
+                strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy());
+
+        // S4.4.5 先按最终释放时间尝试共模换活字块（含结构候选），再将真实剩余需求交给结构切换。
+        typeBlockProductionStrategy.scheduleTypeBlockChange(context);
     }
 
     /**
@@ -149,10 +173,15 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
      * 完成备用模具准备、续作计算和历史承接，供跨机转移整体提交或恢复。
      *
      * @param context 本批共享排程状态
+     * @param allowed 可尝试喷砂降模交接的物理机台
      */
-    private void scheduleContinuousAndReuse(LhScheduleContext context) {
+    private void scheduleContinuousAndReuse(LhScheduleContext context, Set<String> allowed) {
         // 指定后料先保护空闲模具，后续喷砂置换只能使用未预留的完整组。
         previousAlternatePlanReuseService.prepareSandBlastMouldReservations(context);
+        if (!context.getCleaningPlanRuntimeState().getHistoricalMouldReservationMap().isEmpty()
+                && scheduleAdjustHandler.restoreReservedSandBlastContinuations(context)) {
+            continuationOnlineMouldValidator.validate(context);
+        }
         ISkuPriorityStrategy priorityStrategy = strategyFactory.getSkuPriorityStrategy();
         /*
          * S4.4排序调用：排序策略从S4.2独立的结构排序日期快照读取最大END_DAY，按结构只计算一次
@@ -188,6 +217,7 @@ public class ContinuousProductionHandler extends AbsScheduleStepHandler {
         // 两类收尾按各自预算共用原单机、多机及跨日节点算法。
         strategy.calculateContinuationRemainderFinish(context);
 
+        reductionSandBlastHandoffService.prepare(context, allowed);
         timedMachineOffCleaningHandoffService.execute(context,
                 () -> this.finalizeAndReuseContinuousProduction(context, strategy));
 

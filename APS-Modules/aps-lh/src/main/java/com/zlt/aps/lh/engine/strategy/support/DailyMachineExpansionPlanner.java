@@ -25,6 +25,7 @@ import org.springframework.util.CollectionUtils;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -150,7 +151,8 @@ public final class DailyMachineExpansionPlanner {
                                 StringUtils.defaultIfEmpty(result.getProductStatus(), FORMAL_PRODUCT_STATUS)));
         // 有前置记录时由统一有效性规则重新计算；失效或尚未生效的绑定不能被旧全窗口统计重新带回。
         // 历史释放也必须刷新需求，不能将旧全窗口正量带回新增或换活字块的上限判断。
-        return hasPreScheduledDemand || !CollectionUtils.isEmpty(
+        return hasPreScheduledDemand || !resolveEndingTypeBlockDemandMachines(context, sku, productionDate).isEmpty()
+                || !CollectionUtils.isEmpty(
                 resolveReleasedDemandMachines(context, sku, productionDate))
                 ? countCommittedMachineDemand(context, sku, productionDate) : existingMachineCount;
     }
@@ -181,8 +183,9 @@ public final class DailyMachineExpansionPlanner {
         if (CollectionUtils.isEmpty(committedMachines)) {
             return false;
         }
-        LocalDate requiredDate = EarlyProductionQuantityCalculator.resolveRequiredMachineCountDate(
-                context, sku, null, productionDate);
+        LocalDate requiredDate = EarlyProductionChecker.hasEndingTypeBlockDirective(context, sku, productionDate, null)
+                ? sku.getFirstAddMachineProductionDate()
+                : EarlyProductionQuantityCalculator.resolveRequiredMachineCountDate(context, sku, null, productionDate);
         int ordinaryTargetCount = service.getRequiredMachineCount(
                 context, sku.getMaterialCode(), sku.getProductStatus(), requiredDate);
         int targetCount = ordinaryTargetCount;
@@ -217,11 +220,12 @@ public final class DailyMachineExpansionPlanner {
     private static Set<String> resolvePreScheduledDemandMachines(LhScheduleContext context,
                                                                 SkuScheduleDTO sku,
                                                                 LocalDate productionDate) {
-        Set<String> machines = new LinkedHashSet<String>(4);
+        Set<String> machines = resolveEndingTypeBlockDemandMachines(context, sku, productionDate);
         if (Objects.isNull(productionDate)) {
             return machines;
         }
         Set<String> releasedMachines = resolveReleasedDemandMachines(context, sku, productionDate);
+        machines.removeAll(releasedMachines);
         for (ActiveMachineBinding binding : context.getPreScheduledMachineBindingList()) {
             if (Objects.isNull(binding) || Objects.isNull(binding.getMachineDemandStartDate())
                     || productionDate.isBefore(binding.getMachineDemandStartDate())
@@ -242,6 +246,112 @@ public final class DailyMachineExpansionPlanner {
     }
 
     /**
+     * 读取占用指定需求日的有效收尾换块结果，只将已提交正量且仍承接后料的物理机计入。
+     *
+     * @param context 当前批次结果与机台状态
+     * @param sku 目标物料及产品状态
+     * @param demandDate 未来增机需求日
+     * @return 兑现该日需求的物理机台
+     */
+    private static Set<String> resolveEndingTypeBlockDemandMachines(LhScheduleContext context,
+            SkuScheduleDTO sku, LocalDate demandDate) {
+        Set<String> machines = new LinkedHashSet<>();
+        if (context.isIsolatedNextShiftPlan() && context.getWindowEndDate() != null
+                && SkuMonthPlanCalculator.getDate(context.getWindowEndDate()).equals(demandDate)) {
+            String key = MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(),
+                    StringUtils.defaultIfEmpty(sku.getProductStatus(), FORMAL_PRODUCT_STATUS));
+            machines.addAll(context.getNextShiftEndingTypeBlockBaseline().getOrDefault(key, Collections.emptySet()));
+        }
+        context.getEndingTypeBlockDemandDates().forEach((result, date) -> {
+            if (date.equals(demandDate) && isCurrentDemandResult(context, sku, result)
+                    && ShiftFieldUtil.resolveScheduledQty(result) > 0) {
+                machines.add(LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode()));
+            }
+        });
+        return machines;
+    }
+
+    /**
+     * 合并实际日与未来首次增机日已落实的物理机台，判断原机收尾交接还可兑现几份需求。
+     *
+     * @param context 当轮统一目标、实际生产与前置绑定
+     * @param sku 续作增机候选
+     * @param actualDate 实际开产业务日
+     * @return 未来基础目标尚缺的物理机台数
+     */
+    public static int remainingEndingTypeBlockDemand(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate actualDate) {
+        LocalDate demandDate = sku.getFirstAddMachineProductionDate();
+        int target = ShortageMachineDemandCalculator.resolveBaseMachineCount(context, sku.getMaterialCode(),
+                sku.getProductStatus(), demandDate);
+        Set<String> committed = committedPhysicalMachines(context, sku, actualDate, demandDate);
+        return Math.max(0, target - committed.size());
+    }
+
+    /**
+     * 冻结独立班次开始前已兑现该需求的原机及收尾接替机，只复制物理机编码。
+     *
+     * @param context 原八班最终结果
+     * @param sku 独立班次候选
+     * @param lastDate 八班末日
+     * @param demandDate 独立班次目标日
+     * @return 存在有效提前承接时需要带入的已落实机台
+     */
+    public static Set<String> endingTypeBlockBaseline(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate lastDate, LocalDate demandDate) {
+        if (resolveEndingTypeBlockDemandMachines(context, sku, demandDate).isEmpty()) {
+            return Collections.emptySet();
+        }
+        return committedPhysicalMachines(context, sku, lastDate, demandDate);
+    }
+
+    /**
+     * 合并两个业务日的正量结果、有效绑定和已兑现的收尾换块，整机只计一次。
+     *
+     * @param context 当前排程上下文
+     * @param sku 后物料及状态
+     * @param actualDate 原机实际生产日
+     * @param demandDate 未来增机需求日
+     * @return 已落实物理机台编码
+     */
+    private static Set<String> committedPhysicalMachines(LhScheduleContext context, SkuScheduleDTO sku,
+            LocalDate actualDate, LocalDate demandDate) {
+        String skuKey = MonthPlanDateResolver.buildMaterialStatusKey(sku.getMaterialCode(),
+                StringUtils.defaultIfEmpty(sku.getProductStatus(), FORMAL_PRODUCT_STATUS));
+        Set<String> committed = new LinkedHashSet<>();
+        for (LocalDate date : Arrays.asList(actualDate, demandDate)) {
+            Set<String> machines = resolvePreScheduledDemandMachines(context, sku, date);
+            context.getSkuScheduledMachineCodeMap().getOrDefault(date, Collections.emptyMap())
+                    .getOrDefault(skuKey, Collections.emptySet()).stream().filter(StringUtils::isNotEmpty)
+                    .map(LhSingleControlMachineUtil::resolvePhysicalMachineCode).forEach(machines::add);
+            machines.removeAll(resolveReleasedDemandMachines(context, sku, date));
+            committed.addAll(machines);
+        }
+        committed.removeAll(resolveReleasedDemandMachines(context, sku, demandDate));
+        return committed;
+    }
+
+    /**
+     * 校验需求记录仍关联本批正式结果及当前运行侧的同一后料。
+     *
+     * @param context 正式排程结果及机台状态
+     * @param sku 待复核物料及状态
+     * @param result 已登记的结果对象
+     * @return 结果是否仍承载此需求
+     */
+    private static boolean isCurrentDemandResult(LhScheduleContext context, SkuScheduleDTO sku, LhScheduleResult result) {
+        if (Objects.isNull(result) || StringUtils.isEmpty(result.getLhMachineCode())
+                || !StringUtils.equals(sku.getMaterialCode(), result.getMaterialCode())
+                || !StringUtils.equals(StringUtils.defaultIfEmpty(sku.getProductStatus(), FORMAL_PRODUCT_STATUS),
+                        StringUtils.defaultIfEmpty(result.getProductStatus(), FORMAL_PRODUCT_STATUS))
+                || context.getScheduleResultList().stream().noneMatch(current -> current == result)) {
+            return false;
+        }
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(result.getLhMachineCode());
+        return machine != null && StringUtils.equals(machine.getCurrentMaterialCode(), sku.getMaterialCode());
+    }
+
+    /**
      * 核实绑定结果仍在本批、物料状态一致、机台未切走且当前日或后续仍有正量生产。
      * @param context 排程上下文
      * @param sku 当前候选
@@ -251,15 +361,7 @@ public final class DailyMachineExpansionPlanner {
      */
     private static boolean isDemandBindingResultValid(LhScheduleContext context, SkuScheduleDTO sku,
                                                        LhScheduleResult result, LocalDate productionDate) {
-        if (Objects.isNull(result) || StringUtils.isEmpty(result.getLhMachineCode())
-                || !StringUtils.equals(sku.getMaterialCode(), result.getMaterialCode())
-                || !StringUtils.equals(StringUtils.defaultIfEmpty(sku.getProductStatus(), FORMAL_PRODUCT_STATUS),
-                        StringUtils.defaultIfEmpty(result.getProductStatus(), FORMAL_PRODUCT_STATUS))
-                || context.getScheduleResultList().stream().noneMatch(current -> current == result)) {
-            return false;
-        }
-        MachineScheduleDTO machine = context.getMachineScheduleMap().get(result.getLhMachineCode());
-        if (Objects.isNull(machine) || !StringUtils.equals(machine.getCurrentMaterialCode(), sku.getMaterialCode())) {
+        if (!isCurrentDemandResult(context, sku, result)) {
             return false;
         }
         return context.getScheduleWindowShifts().stream()

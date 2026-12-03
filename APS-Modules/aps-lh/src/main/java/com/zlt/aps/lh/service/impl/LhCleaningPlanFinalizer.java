@@ -55,9 +55,13 @@ public class LhCleaningPlanFinalizer {
      */
     private static final String ONLY_SAND_BLAST_CHANGE_ANALYSIS = "仅喷砂走换模";
     /**
-     * 现有清洗规则常量：干冰清洗+收尾。
+     * 干冰按收尾取消或与实际收尾同班时的班次说明。
      */
     private static final String DRY_ICE_ENDING_ANALYSIS = "干冰清洗+收尾";
+    /**
+     * 旧版班次说明，在刷新最终结果时一并清理。
+     */
+    private static final String LEGACY_DRY_ICE_ENDING_ANALYSIS = "收尾+干冰清洗";
     /**
      * 现有清洗规则常量：喷砂清洗+收尾。
      */
@@ -78,6 +82,87 @@ public class LhCleaningPlanFinalizer {
      * 现有清洗规则常量：喷砂清洗+换活字块。
      */
     private static final String TYPE_BLOCK_SAND_BLAST_CLEANING_ANALYSIS = "喷砂清洗+换活字块";
+    /**
+     * 从最终输出共用的来源、处置及实排班量中，收集独立喷砂首检的物理占用。
+     *
+     * @param context 当前批次已提交结果
+     * @param items 已投影的清洗事件
+     * @return 物理来源对应的实际首检开始班次
+     */
+    public Map<String, LhShiftConfigVO> independentInspectionQuotas(LhScheduleContext context,
+            List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> items) {
+        Map<String, LhShiftConfigVO> quotas = new LinkedHashMap<>();
+        Set<String> combinedEvents = new HashSet<>();
+        for (Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO> item : items) {
+            MachineCleaningWindowDTO window = item.getValue();
+            if (window.isOffMachineCleaning() || !MachineCleaningOverlapUtil.isSandBlastCleaning(window)
+                    || window.getSandBlastFirstInspectionQty() == null || window.getSandBlastFirstInspectionQty() <= 0
+                    || window.getReadyTime() == null || StringUtils.isNotEmpty(window.getReplacementMouldCode())) {
+                continue;
+            }
+            String machine = this.resolveCleaningMachineCode(item.getKey(), window);
+            if (CleaningDispositionResolver.resolve(context, machine, window).getDisposition()
+                    != CleaningDispositionResolver.Disposition.INDEPENDENT) {
+                continue;
+            }
+            LhShiftConfigVO quantityShift = this.inspectionQuantityShift(context, window);
+            LhShiftConfigVO actualShift = LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(),
+                    MachineCleaningOverlapUtil.resolveSandBlastInspectionStartTime(window));
+            if (quantityShift == null || actualShift == null || actualShift.getWorkDate() == null) {
+                continue;
+            }
+            String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machine);
+            String event = physical + "|" + window.getSourcePlanId() + "|" + window.getCleanStartTime().getTime();
+            boolean allocated = false;
+            for (LhScheduleResult result : context.getScheduleResultList()) {
+                if (!StringUtils.equals(machine, result.getLhMachineCode())) {
+                    continue;
+                }
+                if (this.overlapsTypeBlock(context, window, result)) {
+                    combinedEvents.add(event);
+                    break;
+                }
+                allocated |= this.isSandBlastInspectionAllocated(result, quantityShift, window);
+            }
+            if (allocated) {
+                quotas.put(event, actualShift);
+            }
+        }
+        // 配对侧即使先找到正量承接，同一来源已并入切换时也只占一次。
+        quotas.keySet().removeAll(combinedEvents);
+        return quotas;
+    }
+
+    /**
+     * 按主链首检计量时刻定位承接结果，供额度和展示共同使用。
+     *
+     * @param context 当前排程窗口
+     * @param window 喷砂事件
+     * @return 承接首检数量的班次
+     */
+    private LhShiftConfigVO inspectionQuantityShift(LhScheduleContext context, MachineCleaningWindowDTO window) {
+        Date countingTime = window.getSandBlastRepairPrecisionPlanId() == null
+                ? window.getReadyTime() : window.getSandBlastInspectionShiftStartTime();
+        return LhScheduleTimeUtil.resolveShiftByTime(context.getScheduleWindowShifts(), countingTime);
+    }
+
+    /**
+     * 判断同侧已兑现的换活字块是否与喷砂合并为一次物理动作。
+     *
+     * @param context 本轮排程上下文
+     * @param window 机台喷砂窗口
+     * @param result 同侧生产结果
+     * @return 正量换活字块与清洗重叠时返回 true
+     */
+    private boolean overlapsTypeBlock(LhScheduleContext context, MachineCleaningWindowDTO window,
+            LhScheduleResult result) {
+        Date start = result.getMouldChangeStartTime();
+        return "1".equals(result.getIsChangeMould()) && "1".equals(result.getIsTypeBlock())
+                && result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0 && start != null
+                && MachineCleaningOverlapUtil.isOverlap(window, start,
+                        LhScheduleTimeUtil.addHours(start, LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context)));
+    }
+
     /**
      * 核验主链已经分配的喷砂首检并绑定摘要，不新增数量、不从其他班次挪量。
      * <p>清洗、首检和正常生产的真实结束时间已由共享时间内核计算；这里只将首个
@@ -107,10 +192,7 @@ public class LhCleaningPlanFinalizer {
                 continue;
             }
             boolean combinedWithTypeBlock = this.applySandBlastTypeBlockAnalysis(context, machineCode, window);
-            Date countingTime = window.getSandBlastRepairPrecisionPlanId() == null
-                    ? window.getReadyTime() : window.getSandBlastInspectionShiftStartTime();
-            LhShiftConfigVO shift = LhScheduleTimeUtil.resolveShiftByTime(
-                    context.getScheduleWindowShifts(), countingTime);
+            LhShiftConfigVO shift = this.inspectionQuantityShift(context, window);
             if (Objects.isNull(shift)) {
                 continue;
             }
@@ -147,18 +229,13 @@ public class LhCleaningPlanFinalizer {
         List<LhScheduleResult> candidates = context.getScheduleResultList().stream()
                 .filter(Objects::nonNull)
                 .filter(result -> StringUtils.equals(machineCode, result.getLhMachineCode()))
-                .filter(result -> "1".equals(result.getIsChangeMould()) && "1".equals(result.getIsTypeBlock()))
-                .filter(result -> Objects.nonNull(result.getDailyPlanQty()) && result.getDailyPlanQty() > 0)
-                .filter(result -> Objects.nonNull(result.getMouldChangeStartTime()))
+                .filter(result -> this.overlapsTypeBlock(context, window, result))
                 .sorted(Comparator.comparing(LhScheduleResult::getMouldChangeStartTime))
                 .collect(Collectors.toList());
         for (LhScheduleResult result : candidates) {
             Date switchStart = result.getMouldChangeStartTime();
             Date switchEnd = LhScheduleTimeUtil.addHours(switchStart,
                     LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context));
-            if (!MachineCleaningOverlapUtil.isOverlap(window, switchStart, switchEnd)) {
-                continue;
-            }
             int analysisShift = MachineCleaningOverlapUtil.resolveLastOverlapShiftIndex(
                     context.getScheduleWindowShifts(), switchStart, switchEnd);
             if (analysisShift <= 0) {
@@ -696,7 +773,8 @@ public class LhCleaningPlanFinalizer {
                 .orElse(null);
     }
     /**
-     * 基于清洗窗口追加交替计划，重叠干冰或喷砂并入换活字块，同SKU模具置换仅输出换模动作。
+     * 基于清洗窗口追加交替计划，实际重叠或同一原组合指令的在机清洗可以并入换活字块。
+     * 同步保留最终独立在机干冰的实际窗口，供盘点班次追加原因。
      *
      * @param context 排程上下文
      * @param plans 模具交替计划列表
@@ -710,6 +788,9 @@ public class LhCleaningPlanFinalizer {
                                                int planOrder,
                                                PlanOutputSupport outputSupport,
                                                Map<LhMouldChangePlan, String> planProductStatusMap) {
+        Map<String, List<MachineCleaningWindowDTO>> dryIceWindows = context.getShiftRemarkRuntime()
+                .getIndependentDryIceWindows();
+        dryIceWindows.clear();
         List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> cleaningPlanItems =
                 collectCleaningPlanItems(context);
         for (Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO> item : cleaningPlanItems) {
@@ -742,8 +823,9 @@ public class LhCleaningPlanFinalizer {
                         context, plans, planProductStatusMap, machineCode, cleaningWindow);
                 continue;
             }
-            // 实际重叠清洗复用换活字块动作，跨班仍不重复生成工单或消耗计划顺位。
-            if (this.mergeCleaningWithTypeBlockPlan(context, plans, machineCode, cleaningWindow)) {
+            // 组合交替复用已生成动作，生产、首检和清洗日期回填均已独立决定。
+            if (this.mergeCleaningWithTypeBlockPlan(context, plans, machineCode, cleaningWindow,
+                    outputSupport, cleaningPlanItems)) {
                 continue;
             }
             LhMouldChangePlan plan = outputSupport.createSeed(machineCode, cleaningWindow);
@@ -800,6 +882,12 @@ public class LhCleaningPlanFinalizer {
             // 清洗计划同样按清洗发生时点的前物料判断，不能读取排程结束后的机台 ending 状态。
             outputSupport.bindEndType(plan, planProductStatus);
             plans.add(plan);
+            // 只登记已形成独立计划的清洗本体，取消、并入换活字块及离机窗口不参与盘点备注。
+            if (!cleaningWindow.isOffMachineCleaning() && MachineCleaningOverlapUtil.isDryIceCleaning(cleaningWindow)
+                    && cleaningWindow.getCleanEndTime() != null
+                    && cleaningWindow.getCleanStartTime().before(cleaningWindow.getCleanEndTime())) {
+                dryIceWindows.computeIfAbsent(machineCode, key -> new ArrayList<>()).add(cleaningWindow);
+            }
             log.info("续作清洗交替计划生成, 机台: {}, 前物料: {}, 后物料: {}, 原模具: {}, 替换模具: {}, 备注: {}, 已生成交替计划: true, 类型: {}, 保存模具: {}",
                     machineCode, plan.getBeforeMaterialCode(), plan.getAfterMaterialCode(),
                             cleaningWindow.getMouldCode(),
@@ -814,18 +902,20 @@ public class LhCleaningPlanFinalizer {
     }
 
     /**
-     * 将仍需执行的在机干冰或喷砂绑定到严格重叠的最早换活字块动作，允许跨班。
-     * <p>只修改清洗类型，保留原计划对象及其物料、模具、时间和产品状态关联；不同运行侧、
-     * 仅端点相接及离机清洗不能借此合并。</p>
+     * 将在机清洗并入实际重叠动作，或并入正式承接同一原组合指令的换活字块计划。
      *
      * @param context 本批排程上下文及窗口班次
      * @param plans 已由最终正量结果生成的交替计划
      * @param machineCode 清洗运行机台编码
      * @param cleaningWindow 已通过最终清洗处置的窗口
+     * @param outputSupport 当前交替计划的历史来源适配
+     * @param cleaningItems 本次交替输出使用的清洗窗口，用于排除歧义
      * @return 已并入实际换活字块计划时返回true，否则继续生成独立清洗计划
      */
     private boolean mergeCleaningWithTypeBlockPlan(LhScheduleContext context, List<LhMouldChangePlan> plans,
-                                                 String machineCode, MachineCleaningWindowDTO cleaningWindow) {
+                                                 String machineCode, MachineCleaningWindowDTO cleaningWindow,
+                                                 PlanOutputSupport outputSupport,
+                                                 List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> cleaningItems) {
         if (cleaningWindow.isOffMachineCleaning()
                 || !(MachineCleaningOverlapUtil.isDryIceCleaning(cleaningWindow)
                 || MachineCleaningOverlapUtil.isSandBlastCleaning(cleaningWindow))
@@ -835,24 +925,18 @@ public class LhCleaningPlanFinalizer {
         }
         String cleaningType = this.resolveCleaningMouldChangeType(cleaningWindow);
         String cleaningSide = LeftRightMouldUtil.resolveCleaningLeftRightMould(machineCode);
+        int typeBlockHours = LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context);
         LhMouldChangePlan targetPlan = plans.stream()
-                .filter(plan -> StringUtils.equals(context.getFactoryCode(), plan.getFactoryCode())
-                        && StringUtils.equals(context.getBatchNo(), plan.getLhResultBatchNo())
-                        && StringUtils.equals(machineCode, plan.getLhMachineCode())
-                        && StringUtils.equals(cleaningSide, plan.getLeftRightMould())
-                        && MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(plan.getChangeMouldType()))
+                .filter(plan -> this.isTypeBlockCleaningTarget(context, plan, machineCode, cleaningSide))
                 // 清洗字段为单选；已绑定另一种清洗的动作保留原事实，不能覆盖或拼接多选值。
                 .filter(plan -> StringUtils.isBlank(plan.getCleanType())
                         || cleaningType.equals(plan.getCleanType()))
-                .filter(plan -> plan.getPlanDate() != null
-                        && plan.getPlanDate().before(cleaningWindow.getCleanEndTime())
-                        && LhScheduleTimeUtil.addHours(plan.getPlanDate(),
-                                LhScheduleTimeUtil.getTypeBlockChangeTotalHours(context))
-                        .after(cleaningWindow.getCleanStartTime()))
+                .filter(plan -> this.overlapsTypeBlock(plan, cleaningWindow, typeBlockHours))
                 .min(Comparator.comparing(LhMouldChangePlan::getPlanDate))
                 .orElse(null);
         if (targetPlan == null) {
-            return false;
+            return this.mergeHistoricalCombination(context, machineCode, cleaningSide, cleaningWindow,
+                    cleaningType, typeBlockHours, outputSupport.committedTypeBlockSources(), cleaningItems);
         }
         // 只比较清洗本体，喷砂首检或维修延后的readyTime不能冒充清洗重叠。
         targetPlan.setCleanType(cleaningType);
@@ -865,6 +949,119 @@ public class LhCleaningPlanFinalizer {
                 LhScheduleTimeUtil.formatDateTime(cleaningWindow.getCleanEndTime()),
                 targetPlan.getBeforeMaterialCode(), targetPlan.getAfterMaterialCode());
         return true;
+    }
+
+    /**
+     * 校验清洗与换活字块输出属于同工厂、批次和动作侧别。
+     *
+     * @param context 当前排程批次
+     * @param plan 当前交替计划
+     * @param machineCode 清洗运行机台
+     * @param side 清洗动作侧别
+     * @return 是否为同侧有效换活字块动作
+     */
+    private boolean isTypeBlockCleaningTarget(LhScheduleContext context, LhMouldChangePlan plan,
+            String machineCode, String side) {
+        return plan.getPlanDate() != null
+                && StringUtils.equals(context.getFactoryCode(), plan.getFactoryCode())
+                && StringUtils.equals(context.getBatchNo(), plan.getLhResultBatchNo())
+                && StringUtils.equals(machineCode, plan.getLhMachineCode())
+                && StringUtils.equals(side, plan.getLeftRightMould())
+                && MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(plan.getChangeMouldType());
+    }
+
+    /**
+     * 判断清洗本体与换活字块实际区间是否严格相交。
+     *
+     * @param plan 换活字块实际动作
+     * @param window 清洗窗口
+     * @param typeBlockHours 换活字块配置总时长
+     * @return 实际动作严格相交时为 true
+     */
+    private boolean overlapsTypeBlock(LhMouldChangePlan plan, MachineCleaningWindowDTO window, int typeBlockHours) {
+        return window.getCleanEndTime() != null && plan.getPlanDate().before(window.getCleanEndTime())
+                && LhScheduleTimeUtil.addHours(plan.getPlanDate(), typeBlockHours).after(window.getCleanStartTime());
+    }
+
+    /**
+     * 仅在原组合指令、正量承接和唯一清洗来源互相印证时归并分时执行的交替计划。
+     *
+     * @param context 当前排程批次
+     * @param machineCode 清洗运行机台
+     * @param side 清洗动作侧别
+     * @param window 当前实际清洗窗口
+     * @param cleaningType 交替计划清洗编码
+     * @param typeBlockHours 换活字块配置总时长
+     * @param committedSources 实际换活字块与正式历史指令的对应关系
+     * @param cleaningItems 本批清洗交替的实际窗口
+     * @return 已归并到唯一原组合计划时为 true
+     */
+    private boolean mergeHistoricalCombination(LhScheduleContext context, String machineCode, String side,
+            MachineCleaningWindowDTO window, String cleaningType, int typeBlockHours,
+            Map<LhMouldChangePlan, LhMouldChangePlan> committedSources,
+            List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> cleaningItems) {
+        if (CollectionUtils.isEmpty(committedSources) || window.getSourcePlanId() == null || window.getSourcePlanStartTime() == null
+                || StringUtils.isBlank(window.getSourceMaterialCode())) {
+            return false;
+        }
+        List<Map.Entry<LhMouldChangePlan, LhMouldChangePlan>> matching = committedSources.entrySet().stream()
+                .filter(entry -> this.isTypeBlockCleaningTarget(context, entry.getKey(), machineCode, side))
+                .filter(entry -> StringUtils.isBlank(entry.getKey().getCleanType())
+                        || cleaningType.equals(entry.getKey().getCleanType()))
+                .filter(entry -> this.matchesHistoricalCombination(entry.getKey(), entry.getValue(),
+                        window, cleaningType))
+                .limit(2).collect(Collectors.toList());
+        if (matching.size() != 1) {
+            return false;
+        }
+        LhMouldChangePlan plan = matching.get(0).getKey();
+        LhMouldChangePlan source = matching.get(0).getValue();
+        // 另一清洗来源与该动作实际重叠时，优先保留现行的实际重叠绑定。
+        boolean ambiguous = cleaningItems.stream().filter(item -> item.getValue() != window)
+                .filter(item -> StringUtils.equals(machineCode, this.resolveCleaningMachineCode(item.getKey(), item.getValue())))
+                .map(Map.Entry::getValue).filter(other -> !other.isOffMachineCleaning())
+                .anyMatch(other -> this.matchesHistoricalCombination(plan, source, other,
+                        this.resolveCleaningMouldChangeType(other))
+                        || this.overlapsTypeBlock(plan, other, typeBlockHours));
+        if (ambiguous) {
+            return false;
+        }
+        if (cleaningType.equals(plan.getCleanType())) {
+            return true;
+        }
+        plan.setCleanType(cleaningType);
+        log.info("同一历史组合指令归并清洗交替计划, 工厂: {}, 批次: {}, 机台: {}, 历史计划ID: {}, 来源停机计划ID: {}, "
+                        + "换活字块开始: {}, 清洗开始: {}, 清洗结束: {}",
+                context.getFactoryCode(), context.getBatchNo(), machineCode, source.getId(), window.getSourcePlanId(),
+                LhScheduleTimeUtil.formatDateTime(plan.getPlanDate()), LhScheduleTimeUtil.formatDateTime(window.getCleanStartTime()),
+                LhScheduleTimeUtil.formatDateTime(window.getCleanEndTime()));
+        return true;
+    }
+
+    /**
+     * 按正式承接关系、原组合类型、运行侧和原预约日确认清洗来源。
+     *
+     * @param plan 本轮实际换活字块
+     * @param source 本轮正式承接的原指令
+     * @param window 实际清洗窗口
+     * @param cleaningType 清洗交替编码
+     * @return 该清洗可以对应原组合指令时为 true
+     */
+    private boolean matchesHistoricalCombination(LhMouldChangePlan plan, LhMouldChangePlan source,
+            MachineCleaningWindowDTO window, String cleaningType) {
+        return source != null && source.getId() != null && source.getPlanDate() != null
+                && window.getSourcePlanId() != null && window.getSourcePlanStartTime() != null
+                && MouldChangeTypeEnum.containsCode(source.getChangeMouldType(), MouldChangeTypeEnum.TYPE_BLOCK.getCode())
+                && cleaningType.equals(this.resolvePlanCleaningTypes(
+                        StringUtils.defaultString(source.getCleanType()) + "," + source.getChangeMouldType()))
+                && StringUtils.equals(plan.getLhMachineCode(), source.getLhMachineCode())
+                && StringUtils.equals(plan.getLeftRightMould(), source.getLeftRightMould())
+                && StringUtils.equals(plan.getBeforeMaterialCode(), source.getBeforeMaterialCode())
+                && StringUtils.equals(plan.getAfterMaterialCode(), source.getAfterMaterialCode())
+                && StringUtils.equals(plan.getProductStatus(), source.getProductStatus())
+                && StringUtils.equals(source.getBeforeMaterialCode(), window.getSourceMaterialCode())
+                && StringUtils.equals(LhScheduleTimeUtil.formatDate(source.getPlanDate()),
+                        LhScheduleTimeUtil.formatDate(window.getSourcePlanStartTime()));
     }
 
     /**
@@ -1018,7 +1215,7 @@ public class LhCleaningPlanFinalizer {
     }
 
     /**
-     * 在最终收尾标记确认后按真实末班重建干冰收尾说明。
+     * 在最终收尾标记确认后按清洗处置与最后一个有计划量的班次重建干冰收尾说明。
      * 仅修改备注，保留已确认取消来源及配对侧，不重复处理清洗资源、数量、摘要或日期。
      *
      * @param context 已完成数量回裁及真实结束时间回写的上下文
@@ -1030,8 +1227,10 @@ public class LhCleaningPlanFinalizer {
         context.getScheduleResultList().stream().filter(Objects::nonNull)
                 .filter(result -> !LhSingleControlMachineUtil.isVirtualMachineCode(result.getLhMachineCode()))
                 .forEach(result -> IntStream.rangeClosed(1, LhScheduleConstant.MAX_SHIFT_SLOT_COUNT)
-                        .forEach(shiftIndex -> ShiftFieldUtil.removeShiftAnalysis(
-                                result, shiftIndex, DRY_ICE_ENDING_ANALYSIS)));
+                        .forEach(shiftIndex -> {
+                            ShiftFieldUtil.removeShiftAnalysis(result, shiftIndex, LEGACY_DRY_ICE_ENDING_ANALYSIS);
+                            ShiftFieldUtil.removeShiftAnalysis(result, shiftIndex, DRY_ICE_ENDING_ANALYSIS);
+                        }));
         Set<Long> handledSourceIds = context.getCleaningScheduleDateFillList().stream().filter(Objects::nonNull)
                 .map(CleaningScheduleDateFillItem::getPlanId).filter(Objects::nonNull).collect(Collectors.toSet());
         // 实际窗口优先于计划归一快照；初始化收尾跳过来源仍须保留，额度未纳入的来源不能补造说明。
@@ -1046,7 +1245,8 @@ public class LhCleaningPlanFinalizer {
     }
 
     /**
-     * 只为最终真实收尾结果追加说明，独立清洗须与真实收尾同班，取消清洗沿原处置绑定末班。
+     * 按三天内收尾取消的干冰写入已确认结果的最后一个正量班次。
+     * 独立干冰仍须与最终实际收尾同班。
      *
      * @param context 已确认最终状态的上下文
      * @param window 已纳入处置的干冰来源
@@ -1057,19 +1257,22 @@ public class LhCleaningPlanFinalizer {
         if (decision.getDisposition() == CleaningDispositionResolver.Disposition.MOULD_CHANGE_CANCELLED) {
             return;
         }
+        LhScheduleResult cancelledOnResult = decision.getEndingResult();
         context.getScheduleResultList().stream().filter(Objects::nonNull)
-                .filter(result -> "1".equals(result.getIsEnd()))
                 .filter(result -> CleaningDispositionResolver.coversMachineSide(
                         window.getLhCode(), result.getLhMachineCode()))
-                .filter(result -> decision.getEndingResult() == null || decision.getEndingResult() == result)
+                // 三天规则取消的备注解释清洗处置，部分排产也要在确认的结果行保留。
+                .filter(result -> cancelledOnResult != null ? result == cancelledOnResult : "1".equals(result.getIsEnd()))
                 .forEach(result -> {
-                    int endingShiftIndex = ShiftFieldUtil.resolveLastPlannedShiftIndex(result);
-                    boolean cleaningInEndingShift = context.getScheduleWindowShifts().stream()
-                            .filter(shift -> shift.getShiftIndex() == endingShiftIndex)
+                    int lastPlannedShiftIndex = ShiftFieldUtil.resolveLastPlannedShiftIndex(result);
+                    if (lastPlannedShiftIndex <= 0) {
+                        return;
+                    }
+                    if (result == cancelledOnResult || context.getScheduleWindowShifts().stream()
+                            .filter(shift -> shift.getShiftIndex() == lastPlannedShiftIndex)
                             .anyMatch(shift -> MachineCleaningOverlapUtil.isOverlap(window,
-                                    shift.getShiftStartDateTime(), shift.getShiftEndDateTime()));
-                    if (endingShiftIndex > 0 && (decision.getEndingResult() == result || cleaningInEndingShift)) {
-                        ShiftFieldUtil.appendShiftAnalysis(result, endingShiftIndex, DRY_ICE_ENDING_ANALYSIS);
+                                    shift.getShiftStartDateTime(), shift.getShiftEndDateTime()))) {
+                        ShiftFieldUtil.appendShiftAnalysis(result, lastPlannedShiftIndex, DRY_ICE_ENDING_ANALYSIS);
                     }
                 });
     }
@@ -1668,6 +1871,15 @@ public class LhCleaningPlanFinalizer {
      * 交替计划公共能力适配，清洗层复用主流程编号、前料滚动和下机口径。
      */
     public interface PlanOutputSupport {
+        /**
+         * 提供本批实际换活字块正式承接的历史指令。
+         *
+         * @return 按实际交替计划对象关联的正式历史指令
+         */
+        default Map<LhMouldChangePlan, LhMouldChangePlan> committedTypeBlockSources() {
+            return Collections.emptyMap();
+        }
+
         /**
          * 取得当前机台和时间对应的公共计划基础字段。
          *

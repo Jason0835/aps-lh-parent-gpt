@@ -1,25 +1,33 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
+import com.zlt.aps.lh.api.enums.MouldChangeTypeEnum;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.StructureEarlyProductionAdmission;
 import com.zlt.aps.lh.component.StructureMinMachineRetentionService;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.DailySchedulePhase;
 import com.zlt.aps.lh.engine.strategy.support.DayScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.EquipmentPlanArrangement;
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
+import com.zlt.aps.lh.util.CleaningDispositionResolver;
+import com.zlt.aps.lh.util.HistoricalMouldCleaningTransferSupport;
+import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
+import com.zlt.aps.lh.util.MachineCleaningOverlapUtil;
 import com.zlt.aps.lh.util.PriorityTraceLogHelper;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.util.CollectionUtils;
 
 import javax.annotation.Resource;
 import java.time.ZoneId;
@@ -60,18 +68,23 @@ public class PreviousAlternateZeroProductionAdvanceService {
      * @param preparationDay 当前准备业务日
      * @param event 本机精确历史交替事件
      * @param attempt 原指定机台跨生产日承接内核，不修改外层已完成集合
-     * @return 较早早班或同日精度并行恢复班形成精确正量，并通过原资源约束及结构上限时为真
+     * @return 较早早班或同日并行恢复班形成精确正量，并通过原资源约束及结构上限时为真
      */
     public boolean tryAdvance(LhScheduleContext context, DayScheduleContext preparationDay,
             PreviousAlternatePlanReleaseEvent event,
             BiPredicate<PreviousAlternatePlanReleaseEvent, DayScheduleContext> attempt) {
         if (!context.isContinuousDailyQuotaSynced() || !event.isBeforeMaterialNotScheduled()
-                || Objects.isNull(event.getOfflineTime())) {
+                || Objects.isNull(event.getOfflineTime())
+                || !NewProductionDateAdmissionPolicy.isHistoricalDateAllowed(
+                        context, event.getPlan(), preparationDay.getScheduleDate())) {
             return false;
         }
         LhShiftConfigVO shift = this.resolveEarlierMorning(context, preparationDay, event);
-        if (Objects.isNull(shift) || handoffExtensionService.isQuotaFull(context, shift)
-                || !this.isEligible(context, event)) {
+        if (Objects.isNull(shift) || handoffExtensionService.isQuotaFull(context, shift)) {
+            return false;
+        }
+        MachineCleaningWindowDTO sandBlast = this.resolveParallelSandBlast(context, event, shift);
+        if (!this.isEligible(context, event, sandBlast)) {
             return false;
         }
         if (Stream.concat(context.getPreviousAlternateNewSpecCandidates().stream(),
@@ -82,7 +95,8 @@ public class PreviousAlternateZeroProductionAdvanceService {
         }
         Date readyTime = ShiftCapacityResolverUtil.resolveCapsuleReplacementReadyTime(
                 context, event.getMachineCode(), shift.getShiftStartDateTime());
-        if (!readyTime.before(shift.getShiftEndDateTime())) {
+        if (!readyTime.before(shift.getShiftEndDateTime())
+                || (sandBlast != null && !readyTime.equals(sandBlast.getCleanStartTime()))) {
             return false;
         }
         List<SkuScheduleDTO> sources = new ArrayList<>(context.getContinuousSkuList());
@@ -95,26 +109,76 @@ public class PreviousAlternateZeroProductionAdvanceService {
         Date originalBusinessDate = context.getCurrentScheduleDate();
         DailySchedulePhase originalPhase = preparationDay.getCurrentPhase();
         int firstAttemptLog = context.getScheduleLogList().size();
+        boolean temporarySource = sandBlast != null && !context.getCleaningPlanRuntimeState()
+                .getRetainedTypeBlockSandBlasts().containsKey(event.getMachineCode());
         boolean accepted = false;
         String reason = "提前承接异常，已恢复原历史安排";
         try {
+            if (temporarySource) {
+                // 原机原模只在这次完整试排中保留，失败时清洗、模具及所有计数量一起恢复。
+                context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts()
+                        .put(event.getMachineCode(), sandBlast);
+            }
             this.publishRelease(context, event, readyTime);
             if (!attempt.test(event, preparationDay)) {
                 reason = this.resolveRejection(context, firstAttemptLog);
                 return false;
             }
-            accepted = this.hasEarlierPositiveResult(context, event, shift, readyTime, originalRelease);
-            reason = accepted ? "较早承接正量及完整资源校验通过" : "较早早班或同日精度恢复班无精确正量或结构机台上限复核未通过";
+            accepted = this.hasEarlierPositiveResult(context, event, shift, readyTime, originalRelease, sandBlast);
+            reason = accepted ? "较早承接正量及完整资源校验通过" : "提前承接的动作、首检、正量或结构机台上限复核未通过";
             return accepted;
         } finally {
             if (!accepted) {
                 snapshot.restore(context);
+            } else if (temporarySource) {
+                // 成功结果已冻结首检与模具；后续候选不能继续借用本次局部清洗来源。
+                context.getCleaningPlanRuntimeState().getRetainedTypeBlockSandBlasts().remove(event.getMachineCode());
             }
             context.setCurrentScheduleDate(originalBusinessDate);
             preparationDay.setCurrentPhase(originalPhase);
+            if (sandBlast != null) {
+                reason += "，并行喷砂来源=" + sandBlast.getSourcePlanId()
+                        + "，喷砂释放=" + LhScheduleTimeUtil.formatDateTime(sandBlast.getReadyTime());
+            }
             this.trace(context, event, readyTime, originalRelease, accepted, reason,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStartNanos));
         }
+    }
+
+    /**
+     * 匹配历史原定当日早班起点可并行的在机喷砂。其他来源、离机清洗和额外停机仍占用资源。
+     *
+     * @param context 已准入的清洗窗口及原始历史日期
+     * @param event 已冻结实际动作和原模具组的指定事件
+     * @param shift 本次尝试提前的早班
+     * @return 可由同侧原模换块共用的喷砂窗口，无匹配时为空
+     */
+    private MachineCleaningWindowDTO resolveParallelSandBlast(LhScheduleContext context,
+            PreviousAlternatePlanReleaseEvent event, LhShiftConfigVO shift) {
+        String side = event.getMachineCode();
+        MachineScheduleDTO machine = context.getMachineScheduleMap().get(side);
+        if (machine == null || CollectionUtils.isEmpty(machine.getCleaningWindowList()) || event.getActualActionPlan() == null
+                || !MouldChangeTypeEnum.TYPE_BLOCK.getCode().equals(event.getActualActionPlan().getChangeMouldType())
+                || event.isOriginalMouldsTransferred() || event.isFixedHistoricalCutover()
+                || !shift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate()
+                        .equals(context.originalAlternateDate(event.getPlan()))) {
+            return null;
+        }
+        MachineCleaningWindowDTO retained = context.getCleaningPlanRuntimeState()
+                .getRetainedTypeBlockSandBlasts().get(side);
+        for (MachineCleaningWindowDTO window : machine.getCleaningWindowList()) {
+            if (MachineCleaningOverlapUtil.isInPlaceSandBlast(window)
+                    && (retained == null || window.getSourcePlanId().equals(retained.getSourcePlanId()))
+                    && StringUtils.equals(event.getMaterialCode(), window.getSourceMaterialCode())
+                    && shift.getShiftStartDateTime().equals(window.getCleanStartTime())
+                    && !HistoricalMouldCleaningTransferSupport.isDetached(context, window)
+                    && !MachineCleaningOverlapUtil.hasOtherDowntimeOverlap(context, side, window)
+                    && CleaningDispositionResolver.resolve(context, side, window).getDisposition()
+                            == CleaningDispositionResolver.Disposition.INDEPENDENT) {
+                return window;
+            }
+        }
+        return null;
     }
 
     /**
@@ -122,9 +186,11 @@ public class PreviousAlternateZeroProductionAdvanceService {
      *
      * @param context 当前续作、收尾和机台状态
      * @param event 待核对的精确历史事件
+     * @param sandBlast 可以提前准备的同侧喷砂来源
      * @return 可继续检查较早准备班次时为真
      */
-    private boolean isEligible(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event) {
+    private boolean isEligible(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event,
+            MachineCleaningWindowDTO sandBlast) {
         if (event.resolveProductionRole()
                 != PreviousAlternatePlanReleaseEvent.ProductionRole.BEFORE_MATERIAL_PRODUCTION
                 || event.isSupplementalReleasePending() || event.isSharedEmbryoEndingPending()
@@ -136,7 +202,8 @@ public class PreviousAlternateZeroProductionAdvanceService {
         }
         MachineScheduleDTO machine = context.getMachineScheduleMap().get(event.getMachineCode());
         if (Objects.isNull(machine) || Objects.isNull(event.getNoProductionStartTime())
-                || !event.getOfflineTime().equals(event.getNoProductionStartTime())
+                || (!event.getOfflineTime().equals(event.getNoProductionStartTime())
+                && (sandBlast == null || !event.getOfflineTime().equals(sandBlast.getReadyTime())))
                 || (Objects.nonNull(machine.getEstimatedEndTime())
                 && machine.getEstimatedEndTime().after(event.getOfflineTime()))) {
             return false;
@@ -206,17 +273,18 @@ public class PreviousAlternateZeroProductionAdvanceService {
     }
 
     /**
-     * 精确历史来源、较早班次或同日精度恢复班正量及结构上限同时成立才接受本次完整提交。
+     * 精确历史来源、较早班次或同日并行恢复班正量及结构上限同时成立才接受本次完整提交。
      *
      * @param context 原承接内核提交后的上下文
      * @param event 本次精确历史事件
      * @param shift 较早早班
      * @param readyTime 本次允许的最早释放
      * @param originalRelease 原历史释放边界
-     * @return 后料在较早早班或同日精度恢复班有真实正量且结构未超限时为真
+     * @param sandBlast 本次尝试绑定的喷砂窗口
+     * @return 后料在较早早班或同日恢复班有真实正量且结构未超限时为真
      */
     private boolean hasEarlierPositiveResult(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event,
-            LhShiftConfigVO shift, Date readyTime, Date originalRelease) {
+            LhShiftConfigVO shift, Date readyTime, Date originalRelease, MachineCleaningWindowDTO sandBlast) {
         return context.getPreviousAlternateResultPlanMap().entrySet().stream()
                 .filter(entry -> entry.getValue() == event.getPlan())
                 .map(Map.Entry::getKey)
@@ -226,8 +294,36 @@ public class PreviousAlternateZeroProductionAdvanceService {
                 .filter(result -> Objects.nonNull(result.getMouldChangeStartTime())
                         && !result.getMouldChangeStartTime().before(readyTime)
                         && result.getMouldChangeStartTime().before(originalRelease))
-                .anyMatch(result -> this.hasPositiveQuantityWithinLimit(context, result, shift)
-                        || this.hasSameDayPrecisionProduction(context, result, shift));
+                .anyMatch(result -> sandBlast != null
+                        ? this.hasParallelSandBlastProduction(context, event, result, shift, sandBlast)
+                        : this.hasPositiveQuantityWithinLimit(context, result, shift)
+                                || this.hasSameDayPrecisionProduction(context, result, shift));
+    }
+
+    /**
+     * 按实际动作及完整模具组确认并行换块，首检须落在较长准备窗口的尾段并形成同日正量。
+     *
+     * @param context 已提交结果及首检分摊账本
+     * @param event 本次试排的历史指令
+     * @param result 与该指令精确绑定的后料结果
+     * @param shift 准备所在早班
+     * @param window 本次试排共用的喷砂窗口
+     * @return 同侧原模换块及公共首检都已兑现时为真
+     */
+    private boolean hasParallelSandBlastProduction(LhScheduleContext context, PreviousAlternatePlanReleaseEvent event,
+            LhScheduleResult result, LhShiftConfigVO shift, MachineCleaningWindowDTO window) {
+        if (!"1".equals(result.getIsTypeBlock()) || !window.getCleanStartTime().equals(result.getMouldChangeStartTime())
+                || !event.getOriginalMouldCodes().equals(LhMouldCodeUtil.splitMouldCode(result.getMouldCode()))) {
+            return false;
+        }
+        FirstInspectionAllocationPlan inspection = context.getFirstInspectionResultPlanMap().get(result);
+        long switchEnd = LhCleaningRepairOverlapPolicy.resolveSwitchEnd(context, result).getTime();
+        long ready = Math.max(switchEnd, window.getReadyTime().getTime());
+        long duration = window.getReadyTime().getTime() - window.getCleanEndTime().getTime();
+        return inspection != null && inspection.isValid() && inspection.getInspectionQty() > 0
+                && new Date(ready).equals(inspection.getInspectionEndTime())
+                && new Date(ready - duration).equals(inspection.getInspectionStartTime())
+                && this.hasSameDayInspectionProduction(context, result, shift, inspection);
     }
 
     /**
@@ -257,7 +353,20 @@ public class PreviousAlternateZeroProductionAdvanceService {
                 || !result.getMouldChangeStartTime().before(arrangement.getTimeline().getMaintenanceEndTime())) {
             return false;
         }
-        // 首检是恢复后的第一段计量生产，按它实际所在班校验结构数量，避免借次日正量确认当天提前。
+        return this.hasSameDayInspectionProduction(context, result, preparationShift, inspection);
+    }
+
+    /**
+     * 按实际首检所在班次复核正量及结构额度，避免借次日生产确认当天提前承接。
+     *
+     * @param context 已提交首检及结构账本
+     * @param result 后料排产结果
+     * @param preparationShift 准备所在早班
+     * @param inspection 已校验的公共首检计划
+     * @return 首检归属当日且对应班次有有效正量时为真
+     */
+    private boolean hasSameDayInspectionProduction(LhScheduleContext context, LhScheduleResult result,
+            LhShiftConfigVO preparationShift, FirstInspectionAllocationPlan inspection) {
         return context.getScheduleWindowShifts().stream()
                 .filter(shift -> LhScheduleTimeUtil.isSameDay(shift.getWorkDate(), preparationShift.getWorkDate()))
                 .filter(shift -> !inspection.getInspectionStartTime().before(shift.getShiftStartDateTime())

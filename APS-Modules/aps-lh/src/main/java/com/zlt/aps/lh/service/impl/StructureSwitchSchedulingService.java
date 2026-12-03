@@ -154,7 +154,7 @@ public class StructureSwitchSchedulingService {
     }
 
     /**
-     * 按真实班次执行结构切换，T日仅执行历史指定及已有绑定续排。
+     * 按真实班次执行结构切换，T日续排已有绑定，历史新增按本批固定开关准入。
      * 退出时恢复日期和执行作用域，保留已消费视图供后处理读取。
      *
      * @param context 本批次唯一资源及需求账本
@@ -165,10 +165,7 @@ public class StructureSwitchSchedulingService {
         context.setStructureSwitchScheduling(true);
         List<LhShiftConfigVO> shifts = StructureSwitchSchedulingPolicy.orderedShifts(context);
         Map<LocalDate, List<LhShiftConfigVO>> days = LhScheduleTimeUtil.groupByWorkDate(shifts);
-        Map<String, List<LhMouldChangePlan>> history = context.getEligiblePreviousAlternatePlans().stream()
-                .collect(Collectors.groupingBy(plan -> MonthPlanDateResolver.buildMaterialStatusKey(
-                        plan.getAfterMaterialCode(), plan.getProductStatus()), LinkedHashMap::new, Collectors
-                            .toList()));
+        Map<String, List<LhMouldChangePlan>> history = indexHistory(context.getEligiblePreviousAlternatePlans().stream());
         // 只冻结编码，回滚会替换机台DTO；每轮必须按编码重新读取实时对象。
         List<String> machineCodes = new ArrayList<>(context.getMachineScheduleMap().keySet());
         int dayIndex = 0;
@@ -183,11 +180,6 @@ public class StructureSwitchSchedulingService {
                 dayIndex++;
                 DayScheduleContext day = new DayScheduleContext(entry.getKey(), entry.getValue(),
                         dayIndex == 1, dayIndex == days.size());
-                if (!NewProductionDateAdmissionPolicy.isAllowed(context, day.getScheduleDate())) {
-                    log.info("结构切换T日跳过普通新增选料，仅保留历史交替及在机续排, factoryCode: {}, "
-                                    + "batchNo: {}, businessDate: {}",
-                            context.getFactoryCode(), context.getBatchNo(), day.getScheduleDate());
-                }
                 context.setCurrentScheduleDate(LhScheduleTimeUtil.clearTime(entry.getValue().get(0).getWorkDate()));
                 if (Objects.nonNull(context.getMouldResourceContext())) {
                     context.getMouldResourceContext().refreshAvailability(context);
@@ -200,11 +192,16 @@ public class StructureSwitchSchedulingService {
                 // 业务排序一天一次；班次关系优先级在每轮选择时读取已提交首台状态。
                 strategyFactory.getSkuPriorityStrategy().sortNewSpecPoolByPriority(context, candidates);
                 Map<String, List<SkuScheduleDTO>> groups = this.groupBySupplyTime(context, candidates);
+                Map<String, List<LhMouldChangePlan>> dayHistory = history;
+                if (NewProductionDateAdmissionPolicy.restrictsHistoricalCandidates(context, day.getScheduleDate())) {
+                    dayHistory = indexHistory(context.getEligiblePreviousAlternatePlans().stream()
+                            .filter(plan -> !NewProductionDateAdmissionPolicy.requiresHistoricalDateFloor(context, plan)));
+                }
                 for (LhShiftConfigVO shift : entry.getValue()) {
                     // 原因只代表当前班次；后续班次必须重新观察，不能保留先前已变化的名额拒绝。
                     context.getStructureSwitchFailureReasonMap().clear();
                     productionStrategy.continueStructureSwitchShift(context, day, shift);
-                    this.scheduleShift(context, day, shift, groups, machineCodes, history);
+                    this.scheduleShift(context, day, shift, groups, machineCodes, dayHistory);
                 }
                 // 整个业务日完成后才登记日期上界，避免只完成首班就跳过同日后续班次。
                 context.getPreScheduledMachineBindingList().stream()
@@ -228,6 +225,17 @@ public class StructureSwitchSchedulingService {
                     .forEach(admissions -> admissions.keySet().removeAll(structures));
             context.rebuildStructureSkuMapFromPending(context.getNewSpecSkuList());
         }
+    }
+
+    /**
+     * 按后物料及状态建立历史索引，供同日各班及各资源竞争轮次共用。
+     *
+     * @param plans 已通过日期筛选的历史源计划
+     * @return 保留源计划顺序的后料索引
+     */
+    private static Map<String, List<LhMouldChangePlan>> indexHistory(Stream<LhMouldChangePlan> plans) {
+        return plans.collect(Collectors.groupingBy(plan -> MonthPlanDateResolver.buildMaterialStatusKey(
+                plan.getAfterMaterialCode(), plan.getProductStatus()), LinkedHashMap::new, Collectors.toList()));
     }
 
     /**
@@ -315,6 +323,9 @@ public class StructureSwitchSchedulingService {
      */
     String commitEarlierFirstShift(LhScheduleContext context, DayScheduleContext day, LhShiftConfigVO first,
             SkuScheduleDTO sku, PreviousAlternatePlanReleaseEvent designated, Set<String> attempted) {
+        if (!NewProductionDateAdmissionPolicy.isHistoricalDateAllowed(context, designated.getPlan(), day.getScheduleDate())) {
+            return null;
+        }
         String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(designated.getMachineCode());
         List<LhMouldChangePlan> history = new ArrayList<>();
         Map<String, PreviousAlternatePlanReleaseEvent> localEvents = new LinkedHashMap<>();
@@ -322,6 +333,7 @@ public class StructureSwitchSchedulingService {
             if (!Objects.equals(plan.getAfterMaterialCode(), sku.getMaterialCode())
                     || !Objects.equals(plan.getProductStatus(), sku.getProductStatus())
                     || !Objects.equals(plan.getPlanDate(), first.getWorkDate())
+                    || !NewProductionDateAdmissionPolicy.isHistoricalDateAllowed(context, plan, day.getScheduleDate())
                     || !Objects.equals(plan.getClassIndex(), first.getShiftType())
                     || context.getPreviousAlternateResultPlanMap().containsValue(plan)) {
                 continue;
@@ -538,6 +550,12 @@ public class StructureSwitchSchedulingService {
             Map<String, List<SkuScheduleDTO>> groups, List<String> machineCodes,
             Map<String, List<LhMouldChangePlan>> history, Set<String> failed, NewSpecProposalRoundCache cache,
             Map<String, DailyNewSpecCandidate> candidates) {
+        boolean ordinaryAllowed = NewProductionDateAdmissionPolicy.isAllowed(context, day.getScheduleDate());
+        boolean fixedFirstDay = !ordinaryAllowed && NewProductionDateAdmissionPolicy.isHistoricalPlanFixed(context);
+        if (fixedFirstDay && history.isEmpty()) {
+            return null;
+        }
+        int lastRank = ordinaryAllowed ? StructureSwitchPriorityPolicy.ORDINARY : StructureSwitchPriorityPolicy.HISTORICAL;
         for (List<SkuScheduleDTO> original : groups.values()) {
             CxEmbryoLhTime source = context.getStructureSwitchCandidateSourceMap()
                     .get(StructureSwitchCandidateScope.skuKey(original.get(0)));
@@ -554,15 +572,15 @@ public class StructureSwitchSchedulingService {
             for (List<SkuScheduleDTO> relationGroup : StructureSwitchSecondShiftSelectionPolicy.groupCandidates(
                     context, source, shift, ordered)) {
                 for (int combinationRank = StructureSwitchPriorityPolicy.HISTORICAL;
-                        combinationRank <= StructureSwitchPriorityPolicy.ORDINARY; combinationRank++) {
-                    if (day.isFirstScheduleDay() && combinationRank != StructureSwitchPriorityPolicy.HISTORICAL) {
-                        break;
-                    }
+                        combinationRank <= lastRank; combinationRank++) {
                     for (SkuScheduleDTO sku : relationGroup) {
                         if (targetScheduleQtyResolver.previewUnfulfilledProductionRemainingQty(context, sku) <= 0) {
                             continue;
                         }
                         String skuKey = StructureSwitchCandidateScope.skuKey(sku);
+                        if (fixedFirstDay && !history.containsKey(skuKey)) {
+                            continue;
+                        }
                         // 同一选择轮资源不变，只解析一次普通物料资格；成功提交后下一轮重新读取。
                         DailyNewSpecCandidate ordinary = candidates.computeIfAbsent(skuKey, ignored -> {
                             DailyNewSpecCandidate candidate = materialEligibilityService.resolveCandidate(
@@ -636,9 +654,6 @@ public class StructureSwitchSchedulingService {
                     return Objects.isNull(plan) ? Stream.of(ordinarySelection)
                             : Stream.of(new Selection(machine.getMachineCode(), plan), ordinarySelection);
                 })
-                // 只有局部联合承接可在首日尝试同料替代机，独立切换主循环仍限精确历史组合。
-                .filter(selection -> context.getJointFirstShiftStart() != null || Objects.nonNull(selection.history)
-                        || NewProductionDateAdmissionPolicy.isAllowed(context, day.getScheduleDate()))
                 .filter(selection -> !ordinary.getReasons().isEmpty() || Objects.nonNull(selection.history))
                 .peek(selection -> selection.rank = StructureSwitchPriorityPolicy.resolveRank(context, sku,
                         context.getMachineScheduleMap().get(selection.machineCode), selection.history,
@@ -812,7 +827,8 @@ public class StructureSwitchSchedulingService {
                      PreviousAlternateStructureLimitExemptionPolicy.openScope(context, sku, plan, machineCode)) {
             context.setActivePreviousAlternateEvent(matches ? event : null);
             if (matches) {
-                context.getPreviousAlternateCandidateAvailableTimeMap().put(sku, event.getOfflineTime());
+                context.getPreviousAlternateCandidateAvailableTimeMap().put(sku,
+                        NewProductionDateAdmissionPolicy.alignHistoricalStart(context, plan, event.getOfflineTime()));
             }
             return action.get();
         } finally {

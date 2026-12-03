@@ -37,11 +37,6 @@ public final class SchedulePhysicalShiftTimeUtils {
     private static final int PREVIOUS_DAY_PREDECESSOR_MAX_SHIFT_ORDER = 3;
 
     /**
-     * 默认定时滚动触发宽限窗口分钟数（左闭右开 [targetTriggerTime, targetTriggerTime + 5min)）。
-     */
-    public static final int DEFAULT_TIMED_GRACE_MINUTES = 5;
-
-    /**
      * 主侧物理班次最大序号（1~3 班）。
      */
     public static final int PRIMARY_MAX_SHIFT_ORDER = 3;
@@ -502,60 +497,6 @@ public final class SchedulePhysicalShiftTimeUtils {
             }
         }
         return Optional.empty();
-    }
-
-    /**
-     * 按定时提前偏移分钟数与宽限窗口扫描命中的主侧物理班（左闭右开）。
-     *
-     * @param shiftConfigs    班次时间窗口配置集合
-     * @param dateStartOffset 首班相对排程日偏移天数
-     * @param zoneId          工厂时区
-     * @param triggerTime     定时任务触发时间
-     * @param leadMinutes     提前偏移分钟数（正数提前、0 整点、负数错峰）
-     * @param graceMinutes    宽限窗口分钟数（<= 0 时默认 5 分钟）
-     * @return 命中的主侧窗口列表
-     */
-    public static List<ResolvedPrimaryWindow> resolveTimedPrimaryGraceWindows(
-            Collection<ScheduleShiftTimeWindowModel> shiftConfigs,
-            int dateStartOffset,
-            ZoneId zoneId,
-            Date triggerTime,
-            int leadMinutes,
-            int graceMinutes) {
-        if (shiftConfigs == null || shiftConfigs.isEmpty() || triggerTime == null) {
-            return Collections.emptyList();
-        }
-        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
-        int effectiveGrace = graceMinutes > 0 ? graceMinutes : DEFAULT_TIMED_GRACE_MINUTES;
-        Map<Integer, ScheduleShiftTimeWindowModel> primaryMap = indexPrimaryShiftConfigs(shiftConfigs);
-        if (primaryMap.isEmpty()) {
-            return Collections.emptyList();
-        }
-        LocalDate anchorDate = triggerTime.toInstant().atZone(effectiveZoneId).toLocalDate();
-        List<ResolvedPrimaryWindow> matched = new ArrayList<>();
-        for (int dayDelta = -2; dayDelta <= 2; dayDelta++) {
-            LocalDate candidateScheduleDate = anchorDate.plusDays(dayDelta);
-            for (int shiftOrder = 1; shiftOrder <= PRIMARY_MAX_SHIFT_ORDER; shiftOrder++) {
-                ScheduleShiftTimeWindowModel config = primaryMap.get(shiftOrder);
-                if (config == null) {
-                    continue;
-                }
-                Date[] bounds = resolveShiftWindowSafely(candidateScheduleDate, dateStartOffset, config, effectiveZoneId);
-                if (bounds == null) {
-                    continue;
-                }
-                LocalDateTime targetLdt = bounds[0].toInstant().atZone(effectiveZoneId)
-                        .toLocalDateTime().minusMinutes(leadMinutes);
-                Date targetTriggerTime = Date.from(targetLdt.atZone(effectiveZoneId).toInstant());
-                Date graceEndTime = Date.from(targetLdt.plusMinutes(effectiveGrace).atZone(effectiveZoneId).toInstant());
-                if (!triggerTime.before(targetTriggerTime) && triggerTime.before(graceEndTime)) {
-                    matched.add(buildResolvedPrimaryWindow(
-                            candidateScheduleDate, shiftOrder, bounds[0], bounds[1],
-                            triggerTime, effectiveZoneId, targetTriggerTime));
-                }
-            }
-        }
-        return matched;
     }
 
     /**

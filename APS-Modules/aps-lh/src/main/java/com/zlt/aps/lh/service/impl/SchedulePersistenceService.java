@@ -254,7 +254,7 @@ public class SchedulePersistenceService {
         // S4.6.6.1 清洗计划排程日期回填：将清洗实际安排日期或因收尾跳过的收尾日期回填到设备停机计划，
         // 与排程结果落库同事务，回填异常随事务回滚，保证排程结果与清洗排程日期一致。
         deviceStopPlanScheduleService.batchFillCleaningScheduleDate(context.getCleaningScheduleDateFillList());
-        // 05/06使用实际执行日期回填，与结果落库同事务，不提前写入未来计划。
+        // 维修、故障及盘点按各自日期口径回填，与结果落库同事务。
         deviceStopPlanScheduleService.batchFillStopScheduleDates(context);
         if (!replacedPrecisionDates.isEmpty()) {
             precisionPlanService.clearReplacedScheduleDates(factoryCode, replacedPrecisionDates);

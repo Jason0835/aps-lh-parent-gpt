@@ -211,6 +211,13 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
         return windowEndTime;
     }
 
+    /**
+     * 按当前设备约束筛选候选机台并执行八层软排序。
+     *
+     * @param context 排程上下文
+     * @param sku 待排物料
+     * @return 按选机优先级排列的可用机台
+     */
     @Override
     public List<MachineScheduleDTO> matchMachines(LhScheduleContext context, SkuScheduleDTO sku) {
         if (!context.isPriorityTraceMuted()) {
@@ -239,6 +246,11 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
         List<MachineScheduleDTO> candidates = new ArrayList<>();
         List<MachineScheduleDTO> stopTimeoutCandidates = new ArrayList<>();
         MachineFilterTrace trace = new MachineFilterTrace(context.getMachineScheduleMap().size());
+        // 同一次选机内设备约束固定。只有存在超过阈值的计划时才需按机台和盘点层级核对。
+        List<MdmDevicePlanShut> stopPlans = context.getDevicePlanShutList();
+        long timeoutMillis = this.resolveStopTimeoutMillis(context);
+        boolean hasLongStop = !CollectionUtils.isEmpty(stopPlans) && stopPlans.stream()
+                .anyMatch(plan -> this.exceedsStopDuration(plan, timeoutMillis));
 
         for (MachineScheduleDTO machine : context.getMachineScheduleMap().values()) {
             if (machine != null && !StructureEndingContinuationPolicy.allowsNewMachine(context, sku, machine
@@ -288,7 +300,7 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
                 continue;
             }
             // 长时间停机只在存在其他可用机台时才触发换机，避免唯一候选机台被提前误排除。
-            if (hasPlanStopExceededTimeout(context, sku, machine)) {
+            if (hasLongStop && this.hasPlanStopExceededTimeout(context, sku, machine, stopPlans, timeoutMillis)) {
                 stopTimeoutCandidates.add(machine);
                 continue;
             }
@@ -3198,21 +3210,53 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
     private boolean hasPlanStopExceededTimeout(LhScheduleContext context,
                                                SkuScheduleDTO sku,
                                                MachineScheduleDTO machine) {
-        int timeoutHours = context.getParamIntValue(LhScheduleParamConstant.MACHINE_STOP_TIMEOUT_HOURS,
-                LhScheduleConstant.MACHINE_STOP_TIMEOUT_HOURS);
-        Date candidateReferenceTime =
-                resolveAlignedCandidateReferenceTime(context, sku, machine);
-        Date candidateWindowEndTime = resolveCandidateWindowEndTime(context, candidateReferenceTime);
-        for (MdmDevicePlanShut planShut : LhInventoryPlanMatcher.matchStopPlans(
-                context.getDevicePlanShutList(), machine.getMachineCode())) {
-            if (planShut.getBeginDate() == null || planShut.getEndDate() == null
-                    || !planShut.getEndDate().after(planShut.getBeginDate())) {
-                continue;
-            }
-            long stopMillis = planShut.getEndDate().getTime() - planShut.getBeginDate().getTime();
-            if (stopMillis > (long) timeoutHours * MILLIS_PER_HOUR
-                    && isPlanStopOverlapCandidateWindow(planShut, candidateReferenceTime, candidateWindowEndTime)) {
-                return true;
+        return this.hasPlanStopExceededTimeout(context, sku, machine, context.getDevicePlanShutList(),
+                this.resolveStopTimeoutMillis(context));
+    }
+
+    /**
+     * 读取本轮自动换机停机时长阈值。
+     *
+     * @param context 当前排程上下文
+     * @return 允许的停机毫秒数
+     */
+    private long resolveStopTimeoutMillis(LhScheduleContext context) {
+        return context.getParamIntValue(LhScheduleParamConstant.MACHINE_STOP_TIMEOUT_HOURS,
+                LhScheduleConstant.MACHINE_STOP_TIMEOUT_HOURS) * MILLIS_PER_HOUR;
+    }
+
+    /**
+     * 校验有效停机区间是否严格超过配置时长。
+     *
+     * @param plan 停机计划
+     * @param timeoutMillis 停机阈值毫秒数
+     * @return 有效区间超过阈值时返回 true
+     */
+    private boolean exceedsStopDuration(MdmDevicePlanShut plan, long timeoutMillis) {
+        return plan != null && plan.getBeginDate() != null && plan.getEndDate() != null
+                && plan.getEndDate().after(plan.getBeginDate())
+                && plan.getEndDate().getTime() - plan.getBeginDate().getTime() > timeoutMillis;
+    }
+
+    /**
+     * 在当前停机视图中按原盘点优先级筛选，再判断超长计划与机台候选窗口的交集。
+     *
+     * @param context 排程上下文
+     * @param sku 当前物料
+     * @param machine 候选机台
+     * @param stopPlans 本次匹配的完整设备停机视图
+     * @param timeoutMillis 停机阈值毫秒数
+     * @return 存在与候选时间相交的超长计划时返回 true
+     */
+    private boolean hasPlanStopExceededTimeout(LhScheduleContext context, SkuScheduleDTO sku,
+            MachineScheduleDTO machine, List<MdmDevicePlanShut> stopPlans, long timeoutMillis) {
+        for (MdmDevicePlanShut plan : LhInventoryPlanMatcher.matchStopPlans(stopPlans, machine.getMachineCode())) {
+            if (this.exceedsStopDuration(plan, timeoutMillis)) {
+                Date referenceTime = this.resolveAlignedCandidateReferenceTime(context, sku, machine);
+                if (this.isPlanStopOverlapCandidateWindow(plan, referenceTime,
+                        this.resolveCandidateWindowEndTime(context, referenceTime))) {
+                    return true;
+                }
             }
         }
         return false;

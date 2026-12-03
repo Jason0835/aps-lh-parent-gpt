@@ -6,6 +6,7 @@ import com.zlt.aps.lh.api.domain.dto.MachineMaintenanceWindowDTO;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.api.enums.CleaningTypeEnum;
+import com.zlt.aps.lh.service.impl.LhInventoryOverlapResolver;
 import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
 import org.springframework.util.CollectionUtils;
 
@@ -48,6 +49,10 @@ public final class ResultDowntimeSummaryUtil {
     private static final String SAND_BLAST_SHUTDOWN_ANALYSIS = "喷砂清洗+维修(设备停机计划)";
     /** 干冰清洗与普通换模重叠时写入班次分析的固定原因 */
     private static final String DRY_ICE_MOULD_CHANGE_ANALYSIS = "干冰清洗+换模";
+    /**
+     * 保留原模且干冰与换活字块重叠时的班次原因。
+     */
+    private static final String DRY_ICE_TYPE_BLOCK_ANALYSIS = "干冰清洗+换活字块";
     /** 喷砂清洗与普通换模重叠时写入班次分析的固定原因 */
     private static final String SAND_BLAST_MOULD_CHANGE_ANALYSIS = "喷砂清洗+换模";
     /** 单独干冰清洗时写入班次分析的固定原因 */
@@ -529,11 +534,12 @@ public final class ResultDowntimeSummaryUtil {
     }
 
     /**
-     * 追加喷砂清洗与设备停机计划重叠原因。
+     * 追加喷砂清洗与设备停机计划重叠原因，盘点由其独立备注入口处理。
      *
      * @param result 排程结果
      * @param cleaningWindow 喷砂清洗窗口
      * @param devicePlanShutList 设备停机窗口
+     * @param scheduleWindowShifts 当前排程窗口的标准班次
      */
     private static void appendSandBlastShutdownAnalysis(LhScheduleResult result,
                                                         MachineCleaningWindowDTO cleaningWindow,
@@ -543,7 +549,7 @@ public final class ResultDowntimeSummaryUtil {
             return;
         }
         for (MdmDevicePlanShut planShut : devicePlanShutList) {
-            if (Objects.isNull(planShut)) {
+            if (Objects.isNull(planShut) || LhInventoryOverlapResolver.isInventory(planShut)) {
                 continue;
             }
             appendOverlapAnalysis(result, cleaningWindow.getCleanStartTime(),
@@ -623,19 +629,53 @@ public final class ResultDowntimeSummaryUtil {
                     maintenanceWindowList, devicePlanShutList, mouldChangeStartTime, productionStartTime)) {
                 continue;
             }
-            appendCleaningStartShiftAnalysis(result, cleaningWindow, analysis, scheduleWindowShifts);
+            int inventoryShift = resolveSandBlastInventoryShift(cleaningWindow, devicePlanShutList,
+                    scheduleWindowShifts);
+            if (inventoryShift > 0) {
+                // 单独的喷砂原因放在与盘点相交的班次，避免跨班清洗将它移到首检班。
+                ShiftFieldUtil.appendShiftAnalysis(result, inventoryShift, analysis);
+            } else {
+                appendCleaningStartShiftAnalysis(result, cleaningWindow, analysis, scheduleWindowShifts);
+            }
         }
     }
 
     /**
-     * 判断清洗是否与其他停机事项重叠。
+     * 计算喷砂本体与有效盘点相交的最后一个班次。
+     *
+     * @param cleaningWindow 已排清洗窗口
+     * @param devicePlanShutList 已按当前机台筛选的停机计划
+     * @param scheduleWindowShifts 当前排程窗口的标准班次
+     * @return 最后一个重叠班次索引，无匹配时返回 -1
+     */
+    private static int resolveSandBlastInventoryShift(MachineCleaningWindowDTO cleaningWindow,
+                                                      List<MdmDevicePlanShut> devicePlanShutList,
+                                                      List<LhShiftConfigVO> scheduleWindowShifts) {
+        if (!isSandBlastWindow(cleaningWindow) || CollectionUtils.isEmpty(devicePlanShutList)) {
+            return -1;
+        }
+        Date cleaningStart = cleaningWindow.getCleanStartTime();
+        Date cleaningEnd = cleaningWindow.getCleanEndTime();
+        int lastShift = -1;
+        for (MdmDevicePlanShut plan : devicePlanShutList) {
+            if (LhInventoryOverlapResolver.isInventory(plan)
+                    && isWindowOverlap(cleaningStart, cleaningEnd, plan.getBeginDate(), plan.getEndDate())) {
+                lastShift = Math.max(lastShift, resolveLastOverlapShiftIndex(scheduleWindowShifts,
+                        later(cleaningStart, plan.getBeginDate()), earlier(cleaningEnd, plan.getEndDate())));
+            }
+        }
+        return lastShift;
+    }
+
+    /**
+     * 判断清洗是否与需要组合备注的停机事项重叠，喷砂与盘点分别展示。
      *
      * @param cleaningWindow 清洗窗口
      * @param maintenanceWindowList 精度保养窗口
      * @param devicePlanShutList 普通设备停机窗口
      * @param mouldChangeStartTime 换模开始时间
      * @param productionStartTime 换模完成后首个生产班次开始时间
-     * @return true-存在重叠；false-单独清洗
+     * @return 存在需要组合展示的重叠时返回 true
      */
     private static boolean isCleaningOverlapOtherDowntime(MachineCleaningWindowDTO cleaningWindow,
                                                           List<MachineMaintenanceWindowDTO> maintenanceWindowList,
@@ -656,8 +696,12 @@ public final class ResultDowntimeSummaryUtil {
             }
         }
         if (!CollectionUtils.isEmpty(devicePlanShutList)) {
+            boolean sandBlast = isSandBlastWindow(cleaningWindow);
             for (MdmDevicePlanShut planShut : devicePlanShutList) {
-                if (Objects.nonNull(planShut) && isWindowOverlap(cleaningWindow.getCleanStartTime(),
+                if (Objects.isNull(planShut) || (sandBlast && LhInventoryOverlapResolver.isInventory(planShut))) {
+                    continue;
+                }
+                if (isWindowOverlap(cleaningWindow.getCleanStartTime(),
                         MachineCleaningOverlapUtil.resolveEffectiveCleanEndTime(cleaningWindow),
                         planShut.getBeginDate(), planShut.getEndDate())) {
                     return true;
@@ -745,7 +789,7 @@ public final class ResultDowntimeSummaryUtil {
     }
 
     /**
-     * 按两个窗口的真实交集追加班次原因，必要时回退到首个生产班次。
+     * 按两个窗口的真实交集追加班次原因，干冰组合采用结果已确认的动作名称，必要时回退到首个生产班次。
      *
      * @param result 排程结果
      * @param leftStartTime 左窗口开始时间
@@ -754,6 +798,7 @@ public final class ResultDowntimeSummaryUtil {
      * @param rightEndTime 右窗口结束时间
      * @param analysis 固定原因
      * @param fallbackShiftIndex 未命中重叠班次时的回退班次
+     * @param scheduleWindowShifts 本次排程窗口班次
      */
     private static void appendOverlapAnalysis(LhScheduleResult result,
                                               Date leftStartTime,
@@ -773,6 +818,11 @@ public final class ResultDowntimeSummaryUtil {
             shiftIndex = fallbackShiftIndex;
         }
         if (shiftIndex > 0) {
+            if (DRY_ICE_MOULD_CHANGE_ANALYSIS.equals(analysis) && YES_FLAG.equals(result.getIsTypeBlock())) {
+                // 历史新增先构建换模结果，正式确认换块后仅更正本班干冰组合项。
+                ShiftFieldUtil.removeShiftAnalysis(result, shiftIndex, DRY_ICE_MOULD_CHANGE_ANALYSIS);
+                analysis = DRY_ICE_TYPE_BLOCK_ANALYSIS;
+            }
             ShiftFieldUtil.appendShiftAnalysis(result, shiftIndex, analysis);
         }
     }

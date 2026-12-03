@@ -6,6 +6,7 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.*;
 import com.zlt.aps.lh.service.impl.LhCleaningPlanFinalizer.PlanOutputSupport;
 import com.zlt.aps.lh.util.CleaningScheduleRuleUtil;
+import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import org.springframework.stereotype.Component;
 import javax.annotation.Resource;
 import java.util.*;
@@ -205,13 +206,71 @@ public class LhCleaningScheduleService {
      * @param context 当前批次
      */
     private void publishCurrentEvents(LhScheduleContext context) {
-        for (Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO> item
-                : finalizer.collectCleaningPlanItems(context)) {
+        List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> items = finalizer.collectCleaningPlanItems(context);
+        this.refreshInspectionQuotas(context, items);
+        for (Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO> item : items) {
             String machine = finalizer.resolveCleaningMachineCode(item.getKey(), item.getValue());
             context.getCleaningPlanRuntimeState().apply(overlapResolver.resolveEvent(context, machine,
                     item.getValue()));
         }
     }
+    /**
+     * 正式换活字块提交后立即复核喷砂是否已与切换合并。
+     *
+     * @param context 已完成正量结果与机台回写的上下文
+     */
+    public void refreshInspectionQuotas(LhScheduleContext context) {
+        if (AfternoonFirstInspectionLimit.enabled(context) && !context.isIsolatedNextShiftPlan()) {
+            this.refreshInspectionQuotas(context, finalizer.collectCleaningPlanItems(context));
+        }
+    }
+
+    /**
+     * 仅对新出现、跨班移动或撤销的独立物理事件调整共用换模账本。
+     *
+     * @param context 本轮排程上下文
+     * @param items 已按正式结果投影的清洗事件
+     */
+    private void refreshInspectionQuotas(LhScheduleContext context,
+            List<Map.Entry<MachineScheduleDTO, MachineCleaningWindowDTO>> items) {
+        if (!AfternoonFirstInspectionLimit.enabled(context) || context.isIsolatedNextShiftPlan()) {
+            return;
+        }
+        Map<String, LhShiftConfigVO> current = finalizer.independentInspectionQuotas(context, items);
+        Map<String, LhShiftConfigVO> previous = context.getCleaningPlanRuntimeState().getIndependentInspectionQuotaMap();
+        if (previous.equals(current)) {
+            return;
+        }
+        previous.forEach((key, shift) -> {
+            if (!Objects.equals(shift, current.get(key))) {
+                this.adjustInspectionQuota(context, shift, -1);
+            }
+        });
+        current.forEach((key, shift) -> {
+            if (!Objects.equals(shift, previous.get(key))) {
+                this.adjustInspectionQuota(context, shift, 1);
+            }
+        });
+        previous.clear();
+        previous.putAll(current);
+        // 清洗时间不变时，正量承接或组合身份也可能变化，旧候选的额度快照随之失效。
+        CleaningPlanRuntimeState state = context.getCleaningPlanRuntimeState();
+        state.setConstraintVersion(state.getConstraintVersion() + 1);
+    }
+
+    /**
+     * 按实际首检的业务日及班次登记固定占用，夜班进入该业务日早班换模额度。
+     *
+     * @param context 班次与全日共用同一换模账本的上下文
+     * @param shift 真实首检开始班次
+     * @param delta 本次实际领取或归还的次数
+     */
+    private void adjustInspectionQuota(LhScheduleContext context, LhShiftConfigVO shift, int delta) {
+        String date = LhScheduleTimeUtil.formatDate(shift.getWorkDate());
+        int[] counts = context.getDailyMouldChangeCountMap().computeIfAbsent(date, key -> new int[2]);
+        counts[shift.isAfternoonShift() ? 1 : 0] += delta;
+    }
+
     /**
      * 在原最终摘要位置追加喷砂置换说明。
      *

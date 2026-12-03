@@ -11,6 +11,7 @@ import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
+import com.zlt.aps.lh.util.LhInventoryPlanMatcher;
 import com.zlt.aps.lh.util.CleaningDispositionResolver;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
@@ -21,6 +22,8 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.util.CollectionUtils;
 
 import java.util.List;
+import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Collections;
 import java.util.Date;
@@ -48,11 +51,15 @@ public final class ContinuationEndingMachineProfile {
     /** 残班数量归整单位；普通双模为2，单控整机同时包含两侧配对约束。 */
     private final int multiple;
     /** 当前物理机台的设备停机，避免候选反复扫描全工厂停机列表。 */
-    private final List<MdmDevicePlanShut> deviceStops;
+    private List<MdmDevicePlanShut> deviceStops;
     /** 当前物理机台已登记的胶囊时间窗口，候选期只读。 */
     private final List<CapsuleReplacementTimeWindowDTO> capsuleWindows;
     /** 原机台的实际交接硬截止；纠偏只校验，不改变该物理约束。 */
     private Date releaseDeadline;
+    /**
+     * 提前下机额度落入禁换模时段时，前料保留机台至对应夜班末。
+     */
+    private Date earlyNightHandoffTime;
 
     /**
      * 构造只读时间轴，各侧容量必须已经过真实资源约束校验。
@@ -87,6 +94,100 @@ public final class ContinuationEndingMachineProfile {
                 .filter(window -> StringUtils.equals(physical, window.getPhysicalMachineCode())).collect(Collectors.toList());
     }
 
+    /**
+     * 为提前下机回写建立独立画像，按运行侧选全机台级和硫化线级盘点。
+     *
+     * @return 带有完整盘点来源的物理机画像
+     */
+    public ContinuationEndingMachineProfile copyForEarlyProduction() {
+        ContinuationEndingMachineProfile copy = this.copyForCalculation();
+        copy.deviceStops = originals.stream().flatMap(side -> LhInventoryPlanMatcher.matchStopPlans(
+                context.getDevicePlanShutList(), side.getLhMachineCode()).stream()).distinct().collect(Collectors.toList());
+        return copy;
+    }
+
+    /**
+     * 按物理机各侧的正常班产先确定班量，再按该段内可实际完成的数量回写。
+     * 预算按正常班量递减。收尾落入禁换模时段时，按真实产能补至夜班末。
+     *
+     * @param dayShifts 目标业务日的有序班次
+     * @param target 正常生产额度
+     * @return 从目标日首班起的逐班实排量，可含紧邻的跨日夜班；正常窗口不足时返回空引用
+     */
+    public int[] planEarlyProduction(List<LhShiftConfigVO> dayShifts, int target) {
+        int remaining = target;
+        int first = shifts.indexOf(dayShifts.get(0));
+        int[] quantities = new int[dayShifts.size()];
+        earlyNightHandoffTime = null;
+        for (int offset = 0; offset < dayShifts.size() && remaining > 0; offset++) {
+            LhShiftConfigVO shift = dayShifts.get(offset);
+            int normalCapacity = Integer.MAX_VALUE;
+            for (LhScheduleResult side : originals) {
+                int base = Objects.nonNull(side.getSingleMouldShiftQty()) ? side.getSingleMouldShiftQty() : 0;
+                if (base <= 0) {
+                    return null;
+                }
+                int normal = ShiftCapacityResolverUtil.resolveActualShiftPlanQty(base, shift,
+                        ShiftCapacityResolverUtil.resolveOddShiftCapacityPlusShiftType(context), side.getScheduleType());
+                normalCapacity = Math.min(normalCapacity, normal);
+            }
+            normalCapacity = Math.multiplyExact(normalCapacity, originals.size());
+            int planned = Math.min(remaining, normalCapacity);
+            if (planned <= 0) {
+                continue;
+            }
+            remaining -= planned;
+            Date deadline = ShiftCapacityResolverUtil.resolveShiftPlanEndTime(Collections.emptyList(),
+                    Collections.emptyList(), Collections.emptyList(), originals.get(0).getLhMachineCode(),
+                    shift.getShiftStartDateTime(), shift.getShiftEndDateTime(), planned, normalCapacity);
+            if (remaining == 0 && (LhScheduleTimeUtil.isNoMouldChangeTime(context, deadline)
+                    || (shift.isNightShift() && shift.getShiftEndDateTime().equals(deadline)))) {
+                return this.fillEarlyProductionThroughNight(first, offset, quantities);
+            }
+            quantities[offset] = this.quantityBeforeDeadline(first + offset, planned, deadline, null);
+        }
+        return remaining == 0 ? quantities : null;
+    }
+
+    /**
+     * 按原机画像填满收尾所在的夜间生产时段，并冻结窗口内的最早交接时刻。
+     *
+     * @param first 目标业务日首班的位置
+     * @param offset 正常预算耗尽的班次相对位置
+     * @param quantities 已分配的前序班量
+     * @return 补满夜间实际可用产能后的分配
+     */
+    private int[] fillEarlyProductionThroughNight(int first, int offset, int[] quantities) {
+        int last = first + offset;
+        LhShiftConfigVO tail = shifts.get(last);
+        // 中班后段达到禁换模起点时，覆盖紧接的跨日夜班；窗口外不生成生产量。
+        if (!tail.isNightShift() && last + 1 < shifts.size()) {
+            LhShiftConfigVO next = shifts.get(last + 1);
+            if (next.isNightShift() && tail.getShiftEndDateTime().equals(next.getShiftStartDateTime())) {
+                last++;
+            }
+        }
+        if (last - first >= quantities.length) {
+            quantities = Arrays.copyOf(quantities, last - first + 1);
+        }
+        for (int position = first + offset; position <= last; position++) {
+            quantities[position - first] = this.quantityBeforeDeadline(position, capacities[position],
+                    shifts.get(position).getShiftEndDateTime(), null);
+        }
+        Date shiftEnd = shifts.get(last).getShiftEndDateTime();
+        earlyNightHandoffTime = releaseDeadline != null && releaseDeadline.before(shiftEnd) ? releaseDeadline : shiftEnd;
+        return quantities;
+    }
+
+    /**
+     * 取得提前下机夜间补满后的交接边界。
+     *
+     * @return 夜间交接时刻，正常按量下机时为空
+     */
+    public Date getEarlyNightHandoffTime() {
+        return earlyNightHandoffTime;
+    }
+
     /** @return 原始结果列表，单控整机包含L/R两侧 */
     public List<LhScheduleResult> getOriginals() {
         return originals;
@@ -105,6 +206,21 @@ public final class ContinuationEndingMachineProfile {
     /** @return 已冻结的物理交接硬截止；无后续强制动作时为空 */
     public Date getReleaseDeadline() {
         return releaseDeadline;
+    }
+
+    /**
+     * 判断节点是否为本物理机台正在联合复核的喷砂起点。
+     *
+     * @param node 候选交接时刻
+     * @param historicalWindows 当前降模请求的历史同侧来源
+     * @return 有运行侧登记此喷砂起点时为真
+     */
+    private boolean isReductionSandBlastStart(Date node, Map<String, MachineCleaningWindowDTO> historicalWindows) {
+        return originals.stream().map(LhScheduleResult::getLhMachineCode)
+                .map(code -> historicalWindows.getOrDefault(code,
+                        context.getCleaningPlanRuntimeState().getReductionTypeBlockWindows().get(code)))
+                .filter(Objects::nonNull)
+                .anyMatch(window -> window.getCleanStartTime().equals(node));
     }
 
     /**
@@ -386,10 +502,28 @@ public final class ContinuationEndingMachineProfile {
      * @throws IllegalArgumentException 未提供完成或可用时刻时抛出
      */
     public Date physicalReadyTime(Date completedOrAvailable, Date changeStart) {
+        return this.physicalReadyTime(completedOrAvailable, changeStart, Collections.emptyMap());
+    }
+
+    /**
+     * 按运行侧区分可共享的历史喷砂准备与仍阻挡交机的真实占用。
+     *
+     * @param completedOrAvailable 前料实际完成或已知可用时刻
+     * @param changeStart 本次候选交机时刻
+     * @param historicalWindows 本降模请求冻结的同侧历史换块喷砂来源
+     * @return 各侧真实占用均允许交机的最早时刻
+     */
+    public Date physicalReadyTime(Date completedOrAvailable, Date changeStart,
+            Map<String, MachineCleaningWindowDTO> historicalWindows) {
         if (Objects.isNull(completedOrAvailable)) {
             throw new IllegalArgumentException("时间下机缺少真实完成或零量可用起点");
         }
         Date available = completedOrAvailable;
+        // 前料提前完工时，仍以精确喷砂起点校验交接，保留其他停机、胶囊与维护的硬约束。
+        if (changeStart != null && available.before(changeStart)
+                && this.isReductionSandBlastStart(changeStart, historicalWindows)) {
+            available = changeStart;
+        }
         if (originals.stream().anyMatch(result -> context.isContinuousStopHoldMachine(result.getLhMachineCode()))) {
             return shifts.get(shifts.size() - 1).getShiftEndDateTime();
         }
@@ -397,17 +531,20 @@ public final class ContinuationEndingMachineProfile {
         do {
             previous = available;
             for (int side = 0; side < originals.size(); side++) {
-                MachineScheduleDTO machine = context.getMachineScheduleMap()
-                        .get(originals.get(side).getLhMachineCode());
+                String code = originals.get(side).getLhMachineCode();
+                MachineScheduleDTO machine = context.getMachineScheduleMap().get(code);
+                // 其他占用已将交接推过节点时，同侧喷砂必须重新作为真实占用参与复算。
+                MachineCleaningWindowDTO historical = changeStart != null && !available.after(changeStart)
+                        ? historicalWindows.get(code) : null;
                 available = MachineCleaningOverlapUtil.resolveEarliestAvailableTime(available,
                         CleaningDispositionResolver.resolvePhysicalReleaseWindows(context,
-                                originals.get(side).getLhMachineCode(), cleaningWindows.get(side), changeStart),
+                                code, cleaningWindows.get(side), changeStart, historical),
                         Objects.nonNull(machine) ? machine.getPlanStopStartTime() : null,
                         LhInventoryOverlapResolver.resolvePreparationStopEnd(machine));
                 if (Objects.nonNull(machine)) {
                     available = MachineCleaningOverlapUtil.resolveEarliestAvailableTime(available,
                             CleaningDispositionResolver.resolvePhysicalReleaseWindows(context,
-                                    originals.get(side).getLhMachineCode(), machine.getCleaningWindowList(), changeStart),
+                                    code, machine.getCleaningWindowList(), changeStart, historical),
                             machine.getPlanStopStartTime(), LhInventoryOverlapResolver.resolvePreparationStopEnd(machine));
                     // 最终设备复评可能晚于画像冻结，交接必须同时遵守当前正式维护安排。
                     for (MachineMaintenanceWindowDTO window : machine.getMaintenanceWindowList()) {
@@ -522,6 +659,32 @@ public final class ContinuationEndingMachineProfile {
     }
 
     /**
+     * 在统一扣账前裁掉已分配到喷砂截止以后的前料，逐侧保留此前已排的班量。
+     *
+     * @param deadline 此次下机前料可生产到的最晚时刻
+     */
+    public void limitAllocatedProduction(Date deadline) {
+        for (int position = 0; position < shifts.size(); position++) {
+            LhShiftConfigVO shift = shifts.get(position);
+            if (!shift.getShiftEndDateTime().after(deadline)) {
+                continue;
+            }
+            int index = shift.getShiftIndex();
+            int capacity = this.quantityBeforeDeadline(position, capacities[position], deadline, null) / originals.size();
+            for (int side = 0; side < originals.size(); side++) {
+                LhScheduleResult row = originals.get(side);
+                Integer quantity = ShiftFieldUtil.getShiftPlanQty(row, index);
+                Date plannedEnd = ShiftFieldUtil.getShiftEndTime(row, index);
+                if (quantity != null && quantity > capacity && (plannedEnd == null || plannedEnd.after(deadline))) {
+                    Date start = capacity == 0 ? null : ShiftFieldUtil.getShiftStartTime(row, index);
+                    Date end = capacity == 0 ? null : this.sideEndTime(side, position, capacity);
+                    ShiftFieldUtil.setShiftPlanQty(row, index, capacity, start, end);
+                }
+            }
+        }
+    }
+
+    /**
      * 在单个空班中试算截至正式下机仍可交机的物理台合计量，保留整班容量及残班归整口径。
      *
      * @param position 真实班次位置
@@ -530,19 +693,47 @@ public final class ContinuationEndingMachineProfile {
      * @return 该班允许增加的数量
      */
     public int waitingShiftQuantity(int position, int budget, Date node) {
+        return this.waitingShiftQuantity(position, budget, node, Collections.emptyMap());
+    }
+
+    /**
+     * 计算班内补量，生产截止早于正式交机时只核对生产完成时间。
+     *
+     * @param position 真实班次位置
+     * @param budget 剩余生产预算
+     * @param node 正式下机节点
+     * @param historicalWindows 同时校验物理交接时传入本请求的历史来源，仅限制生产时传空引用
+     * @return 允许增加的生产量
+     */
+    public int waitingShiftQuantity(int position, int budget, Date node,
+            Map<String, MachineCleaningWindowDTO> historicalWindows) {
+        return this.quantityBeforeDeadline(position, budget, node, historicalWindows);
+    }
+
+    /**
+     * 以实际完成时间限制单班数量。等待换模时还须在节点前完成物理交接。
+     *
+     * @param position 窗口班次位置
+     * @param budget 本班生产上限
+     * @param node 本班截止时间
+     * @param historicalWindows 需校验交接时的同侧历史来源，仅测算生产能力时为空引用
+     * @return 本班可完成的合法数量
+     */
+    private int quantityBeforeDeadline(int position, int budget, Date node,
+            Map<String, MachineCleaningWindowDTO> historicalWindows) {
         int capacity = capacities[position];
         Date deadline = releaseDeadline != null && releaseDeadline.before(node) ? releaseDeadline : node;
         if (budget <= 0 || capacity <= 0 || !shifts.get(position).getShiftStartDateTime().before(deadline)) {
             return 0;
         }
-        if (budget >= capacity && this.canFinishWaitingShift(position, capacity, deadline)) {
+        if (budget >= capacity && this.canFinishWaitingShift(position, capacity, deadline, historicalWindows)) {
             return capacity;
         }
         int low = 0;
         int high = Math.min(budget, capacity) / multiple;
         while (low < high) {
             int units = low + (int) (((long) high - low + 1) / 2);
-            if (this.canFinishWaitingShift(position, units * multiple, deadline)) {
+            if (this.canFinishWaitingShift(position, units * multiple, deadline, historicalWindows)) {
                 low = units;
             } else {
                 high = units - 1;
@@ -557,9 +748,11 @@ public final class ContinuationEndingMachineProfile {
      * @param position 班次位置
      * @param quantity 物理台合计排量
      * @param deadline 生产及物理交接的最晚时刻
+     * @param historicalWindows 需核对交机时的同侧来源，纯生产能力测算传空引用
      * @return 各侧均可在本班完工并按时交机时为真
      */
-    private boolean canFinishWaitingShift(int position, int quantity, Date deadline) {
+    private boolean canFinishWaitingShift(int position, int quantity, Date deadline,
+            Map<String, MachineCleaningWindowDTO> historicalWindows) {
         Date latest = null;
         for (int side = 0; side < originals.size(); side++) {
             Date end = this.sideEndTime(side, position, quantity / originals.size());
@@ -570,7 +763,7 @@ public final class ContinuationEndingMachineProfile {
                 latest = end;
             }
         }
-        return !this.physicalReadyTime(latest, deadline).after(deadline);
+        return historicalWindows == null || !this.physicalReadyTime(latest, deadline, historicalWindows).after(deadline);
     }
 
     /**
