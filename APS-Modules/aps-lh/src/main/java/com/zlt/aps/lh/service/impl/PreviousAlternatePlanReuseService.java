@@ -15,6 +15,8 @@ import com.zlt.aps.lh.engine.strategy.support.ContinuationEndingAllocationSnapsh
 import cn.hutool.core.bean.BeanUtil;
 import java.time.ZoneId;
 import com.zlt.aps.lh.util.LhMouldCodeUtil;
+import com.zlt.aps.lh.util.SandBlastChangeoverSupport;
+import com.zlt.aps.lh.util.HistoricalMouldCleaningTransferSupport;
 import com.zlt.aps.lh.engine.strategy.support.ContinuationCutoverResult;
 import com.zlt.aps.lh.component.UnscheduledResultCollector;
 import com.zlt.aps.lh.component.TargetScheduleQtyResolver;
@@ -78,6 +80,9 @@ import org.springframework.util.CollectionUtils;
 import javax.annotation.Resource;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.function.Consumer;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
@@ -1246,14 +1251,14 @@ public class PreviousAlternatePlanReuseService {
             return;
         }
         this.prioritizeSupplyHandoffs(context, events);
+        Map<Long, MachineCleaningWindowDTO> cleaningSources = this.findReceiverCleaningSources(context, events);
         if (context.isTimedMachineOffLoadPreview()) {
             // 外层已捕获整批快照，负荷只需要原关联预演的成功事实，不再恢复并重放同一组。
             boolean originalPreview = context.isPreviousAlternateGroupPreview();
             try {
                 context.setPreviousAlternateGroupPreview(true);
-                for (PreviousAlternatePlanReleaseEvent event : events) {
-                    this.reuseWithEarlierFirstShift(context, day, event, completed);
-                }
+                this.visitReleasedHandoffs(context, events, cleaningSources,
+                        event -> this.reuseWithEarlierFirstShift(context, day, event, completed));
             } finally {
                 context.setPreviousAlternateGroupPreview(originalPreview);
             }
@@ -1270,9 +1275,8 @@ public class PreviousAlternatePlanReuseService {
         boolean originalPreview = context.isPreviousAlternateGroupPreview();
         try {
             context.setPreviousAlternateGroupPreview(true);
-            for (PreviousAlternatePlanReleaseEvent event : events) {
-                this.reuseWithEarlierFirstShift(context, day, event, previewCompleted);
-            }
+            this.visitReleasedHandoffs(context, events, cleaningSources,
+                    event -> this.reuseWithEarlierFirstShift(context, day, event, previewCompleted));
             context.getPreviousAlternateResultPlanMap().forEach((result, plan) -> {
                 if (!completed.contains(result.getLhMachineCode())) {
                     chosenMoulds.put(result.getLhMachineCode(), new ArrayList<String>(
@@ -1291,18 +1295,101 @@ public class PreviousAlternatePlanReuseService {
         }
         try {
             context.getPreviousAlternatePlannedMouldMap().putAll(chosenMoulds);
-            for (PreviousAlternatePlanReleaseEvent event : events) {
+            this.visitReleasedHandoffs(context, events, cleaningSources, event -> {
                 if (chosenExecutions.containsKey(event.getPlan())) {
                     event.setExecutionPlan(chosenExecutions.get(event.getPlan()));
                 }
                 this.reuseWithEarlierFirstShift(context, day, event, completed);
-            }
+            });
         } finally {
             context.getPreviousAlternatePlannedMouldMap().clear();
             // 重放失败只撤销该任务的候选决定，已经兑现的动作留给清洗与结果后处理。
             for (PreviousAlternatePlanReleaseEvent event : context.getPreviousAlternateReleaseEventMap().values()) {
                 if (!completed.contains(event.getMachineCode()) && originalExecutions.containsKey(event.getPlan())) {
                     event.setExecutionPlan(originalExecutions.get(event.getPlan()));
+                }
+            }
+        }
+    }
+
+    /**
+     * 找出同组内依赖另一台机当日换料卸模的收尾接收计划，供预演和正式提交共用。
+     *
+     * @param context 已冻结历史计划和清洗来源的上下文
+     * @param events 本轮已通过资格过滤的交替事件
+     * @return 接收计划主键与待确认离机的精确清洗来源
+     */
+    private Map<Long, MachineCleaningWindowDTO> findReceiverCleaningSources(LhScheduleContext context,
+            List<PreviousAlternatePlanReleaseEvent> events) {
+        if (events.size() < 2 || context.getCleaningPlanRuntimeState().getSourceWindowMap().isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Set<String> materials = HistoricalMouldCleaningTransferSupport.sources(context)
+                .map(MachineCleaningWindowDTO::getSourceMaterialCode).collect(Collectors.toSet());
+        if (materials.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, LhMouldChangePlan> plans = new LinkedHashMap<>();
+        events.forEach(event -> plans.put(event.getPlan().getId(), event.getPlan()));
+        Map<Long, MachineCleaningWindowDTO> dependencies = new LinkedHashMap<>();
+        for (PreviousAlternatePlanReleaseEvent event : events) {
+            LhMouldChangePlan receiver = event.getPlan();
+            if (event.getCompletedStrictEndingReleaseTime() == null || event.getActualActionPlan() == null
+                    || !MouldChangeTypeEnum.REGULAR.getCode().equals(event.getActualActionPlan().getChangeMouldType())
+                    || !materials.contains(receiver.getAfterMaterialCode())) {
+                continue;
+            }
+            MachineCleaningWindowDTO window = HistoricalMouldCleaningTransferSupport.resolveReceivingSource(
+                    context, receiver);
+            if (window == null || window.getHistoricalSourceChangePlanId() == null) {
+                continue;
+            }
+            LhMouldChangePlan source = plans.get(window.getHistoricalSourceChangePlanId());
+            if (source != null && LhScheduleTimeUtil.isSameDay(source.getPlanDate(), receiver.getPlanDate())
+                    && !LhSingleControlMachineUtil.resolvePhysicalMachineCode(source.getLhMachineCode()).equals(
+                            LhSingleControlMachineUtil.resolvePhysicalMachineCode(receiver.getLhMachineCode()))
+                    && StringUtils.equals(window.getSourceProductStatus(), receiver.getProductStatus())
+                    && !HistoricalMouldCleaningTransferSupport.isDetached(context, window)) {
+                dependencies.put(receiver.getId(), window);
+            }
+        }
+        return dependencies;
+    }
+
+    /**
+     * 按原顺序尝试历史承接，遇到待卸原模时暂存接收计划，来源尝试后以本阶段真实离机事实放行。
+     *
+     * @param context 当前预演或正式重放的资源上下文
+     * @param events 按既有业务优先级排列的事件
+     * @param dependencies 精确接收计划与离机喷砂来源
+     * @param attempt 保留本阶段原有快照、数量与额度处理的承接动作
+     */
+    private void visitReleasedHandoffs(LhScheduleContext context, List<PreviousAlternatePlanReleaseEvent> events,
+            Map<Long, MachineCleaningWindowDTO> dependencies, Consumer<PreviousAlternatePlanReleaseEvent> attempt) {
+        if (dependencies.isEmpty()) {
+            events.forEach(attempt);
+            return;
+        }
+        Deque<PreviousAlternatePlanReleaseEvent> remaining = new ArrayDeque<>(events);
+        Map<Long, List<PreviousAlternatePlanReleaseEvent>> waiting = new LinkedHashMap<>();
+        while (!remaining.isEmpty()) {
+            PreviousAlternatePlanReleaseEvent event = remaining.removeFirst();
+            Long id = event.getPlan().getId();
+            MachineCleaningWindowDTO source = dependencies.get(id);
+            if (source != null && !HistoricalMouldCleaningTransferSupport.isDetached(context, source)) {
+                waiting.computeIfAbsent(source.getHistoricalSourceChangePlanId(), key -> new ArrayList<>()).add(event);
+                this.traceAlternate(context, "历史接收等待喷砂旧模离机", String.format(
+                        "工厂=%s, 批次=%s, 来源计划=%s, 接收计划=%s, 机台=%s, 后料=%s, 模具=%s",
+                        context.getFactoryCode(), context.getBatchNo(), source.getHistoricalSourceChangePlanId(),
+                        id, event.getMachineCode(), event.getPlan().getAfterMaterialCode(), source.getMouldCode()));
+                continue;
+            }
+            attempt.accept(event);
+            List<PreviousAlternatePlanReleaseEvent> receivers = waiting.remove(id);
+            if (receivers != null) {
+                // 同源竞争保留原候选顺序；来源失败时再次校验仍不放行，其他机台继续尝试。
+                for (int index = receivers.size() - 1; index >= 0; index--) {
+                    remaining.addFirst(receivers.get(index));
                 }
             }
         }
@@ -1647,8 +1734,15 @@ public class PreviousAlternatePlanReuseService {
                 ? MouldChangeTypeEnum.TYPE_BLOCK.getCode() : MouldChangeTypeEnum.REGULAR.getCode();
         PreviousAlternateActionPlan action = PreviousAlternateActionPlan.resolve(context, event)
                 .withActionType(actionType, "本次完整时间轴及实际模具确认动作");
-        event.setExecutionPlan(new PreviousAlternateExecutionPlan(action,
-                new ArrayList<>(LhMouldCodeUtil.splitMouldCode(result.getMouldCode())), result.getMouldChangeStartTime().getTime()));
+        PreviousAlternateExecutionPlan execution = event.getExecutionPlan();
+        Set<String> actualMoulds = LhMouldCodeUtil.splitMouldCode(result.getMouldCode());
+        boolean parallel = execution != null && execution.getParallelCleaningSourceId() != null
+                && MouldChangeTypeEnum.REGULAR.getCode().equals(actionType)
+                && actualMoulds.equals(new LinkedHashSet<>(execution.getMouldCodes()));
+        long start = result.getMouldChangeStartTime().getTime();
+        event.setExecutionPlan(new PreviousAlternateExecutionPlan(action, new ArrayList<>(actualMoulds),
+                parallel ? Math.max(start, execution.getResourceReadyTime()) : start,
+                parallel ? execution.getParallelCleaningSourceId() : null));
     }
 
     /**
@@ -1980,17 +2074,36 @@ public class PreviousAlternatePlanReuseService {
                 previousAlternatePlanEligibilityService.fillMachineDemand(context, day.getScheduleDate(), demand);
                 // 实际动作先于指定增机资格确定，替代01不能在资格仍读取旧02之后才生效。
                 MachineScheduleDTO machine = context.getMachineScheduleMap().get(event.getMachineCode());
-                Date resourceTime = this.resolvePreviousAlternateResourceTime(context, event, machine);
+                Date machineReady = this.resolvePreviousAlternateResourceTime(context, event, machine);
+                Date resourceTime = machineReady;
+                if (previousExecution != null && previousExecution.getResourceReadyTime() > resourceTime.getTime()) {
+                    resourceTime = new Date(previousExecution.getResourceReadyTime());
+                }
+                MachineCleaningWindowDTO receiverSource = SandBlastChangeoverSupport.resolveEndingReceiverSource(
+                        context, source, event);
+                // 两副指定模具的已知清洗时段属于正常准备，放行后仍缺模才进入原等待原因判断。
+                if (receiverSource != null && receiverSource.getCleanEndTime().after(resourceTime)) {
+                    resourceTime = receiverSource.getCleanEndTime();
+                }
                 LhConstraintTimeDecision mouldResourceDecision = this.resolvePreviousAlternateMouldResourceDecision(
                         context, day, source, machine, resourceTime);
                 resourceTime = mouldResourceDecision.getStartTime();
+                Date preparationTime = resourceTime;
                 List<MouldSelectionDecision> mouldChoices =
                         MouldSelectionPolicy.candidates(context, source, machine, resourceTime);
                 if (!mouldChoices.isEmpty()) {
                     MouldSelectionDecision selected = mouldChoices.get(0);
+                    boolean parallel = receiverSource != null && MouldChangeTypeEnum.REGULAR.getCode().equals(selected.getActionType())
+                            && LhMouldCodeUtil.splitMouldCode(receiverSource.getMouldCode())
+                            .equals(new LinkedHashSet<>(selected.getMouldCodes()));
+                    if (parallel) {
+                        preparationTime = SandBlastChangeoverSupport.receivingPreparationStart(machineReady,
+                                resourceTime, receiverSource, LhScheduleTimeUtil.getMouldChangeTotalHours(context));
+                    }
                     event.setExecutionPlan(new PreviousAlternateExecutionPlan(
                             PreviousAlternateActionPlan.resolve(context, event).withActionType(
-                                    selected.getActionType(), selected.getReason()), selected.getMouldCodes(), resourceTime.getTime()));
+                                    selected.getActionType(), selected.getReason()), selected.getMouldCodes(),
+                            resourceTime.getTime(), parallel ? receiverSource.getSourcePlanId() : null));
                 }
                 boolean retainingContinuation =
                         this.prepareAdditionalMachineDemand(context, day, event, source, demand);
@@ -2036,12 +2149,12 @@ public class PreviousAlternatePlanReuseService {
                 candidateSku.setContinuationActiveMachineCount(candidate.getScheduledMachineCount());
                 candidateSku.setContinuationShortageMachineCount(Math.max(0,
                         candidate.getTargetMachineCount() - candidate.getScheduledMachineCount()));
-                context.getPreviousAlternateCandidateAvailableTimeMap().put(candidateSku, resourceTime);
+                context.getPreviousAlternateCandidateAvailableTimeMap().put(candidateSku, preparationTime);
                 log.info("前日交替准备资源时刻, batchNo: {}, planId: {}, businessDate: {}, machineCode: {}, "
-                                + "materialCode: {}, offlineTime: {}, resourceTime: {}",
+                                + "materialCode: {}, offlineTime: {}, resourceTime: {}, preparationTime: {}",
                         context.getBatchNo(), event.getPlan().getId(), day.getScheduleDate(), event.getMachineCode(),
                         candidateSku.getMaterialCode(), LhScheduleTimeUtil.formatDateTime(event.getOfflineTime()),
-                        LhScheduleTimeUtil.formatDateTime(resourceTime));
+                        LhScheduleTimeUtil.formatDateTime(resourceTime), LhScheduleTimeUtil.formatDateTime(preparationTime));
                 MouldResourceAllocationResult allocation = context.getMouldResourceContext()
                         .previewPreferredAllocation(candidateSku, machine, resourceTime);
                 reason = this.resolveRejection(context, candidate, allocation, event.getPlan(),
@@ -2058,7 +2171,7 @@ public class PreviousAlternatePlanReuseService {
                 day.setCurrentPhase(candidate.hasReason(DailyCandidateReason.EARLY_PRODUCTION)
                         ? DailySchedulePhase.EARLY_PRODUCTION : DailySchedulePhase.NORMAL_RESOURCE_COMPETITION);
                 // 从真实释放时刻逐班预演，截止只限制交替开始，首检和正式生产仍使用完整时间轴。
-                success = this.executePreviousAlternateByShift(context, day, event, candidate, resourceTime);
+                success = this.executePreviousAlternateByShift(context, day, event, candidate, preparationTime);
                 reason = success ? "指定交替已提交" : candidate.getLastFailure();
                 if (success) {
                     // 正式承接成功后按本次新增结果身份登记来源，避免同机其他结果误继承。
@@ -2159,7 +2272,7 @@ public class PreviousAlternatePlanReuseService {
      * @param day 当前生产业务日，可回看此前合法准备时间
      * @param event 已冻结本次承接窗口的历史交替事件
      * @param candidate 后料候选及实际剩余需求
-     * @param resourceTime 机台及完整模具组最早可用时间
+     * @param resourceTime 接收机最早准备时间，模具另按冻结的放行时刻校验
      * @return 是否成功提交一次历史承接
      */
     private boolean executePreviousAlternateByShift(LhScheduleContext context, DayScheduleContext day,
@@ -2225,11 +2338,10 @@ public class PreviousAlternatePlanReuseService {
                 && event.getPlannedShiftStartTime().after(resourceTime)) {
             resourceTime = event.getPlannedShiftStartTime();
         }
-        resourceTime = event.getOfflineTime().after(resourceTime) ? event.getOfflineTime() : resourceTime;
-        if (event.getExecutionPlan() != null
-                && event.getExecutionPlan().getResourceReadyTime() > resourceTime.getTime()) {
-            resourceTime = new Date(event.getExecutionPlan().getResourceReadyTime());
+        if (event.getCrossDayPreparationStart() != null && event.getCrossDayPreparationStart().after(resourceTime)) {
+            resourceTime = event.getCrossDayPreparationStart();
         }
+        resourceTime = event.getOfflineTime().after(resourceTime) ? event.getOfflineTime() : resourceTime;
         return NewProductionDateAdmissionPolicy.alignHistoricalStart(context, event.getPlan(), resourceTime);
     }
 

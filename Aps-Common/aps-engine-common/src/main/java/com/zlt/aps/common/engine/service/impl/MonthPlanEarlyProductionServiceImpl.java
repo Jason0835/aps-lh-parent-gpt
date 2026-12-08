@@ -143,11 +143,9 @@ public class MonthPlanEarlyProductionServiceImpl implements IMonthPlanEarlyProdu
     public List<MonthPlanFirstDateDTO> calculateFirstPlanDates(
             String factoryCode, LocalDate windowEndDate, int advanceDays,
             List<FactoryMonthPlanProductionFinalResult> monthPlans) {
-        if (!firstPlanDateEnabled) {
-            log.info("提前生产首个计划日期功能关闭, factoryCode: {}, windowEndDate: {}, firstPlanDate: null",
-                    factoryCode, windowEndDate);
-            return Collections.emptyList();
-        }
+        // 排程快照入口（硫化/成型余量）不拦截 Spring 开关：提前天数由调用方按硫化参数 SYS0304028 传入，
+        // 避免成型未配 aps.month-plan.early-production-first-date-enabled 时 firstDateByBefore 恒空、前后段口径分叉。
+        // 只读查询入口 listFirstPlanDates 仍受该开关约束。
         if (StringUtils.isBlank(factoryCode) || Objects.isNull(windowEndDate)
                 || advanceDays <= 0 || CollectionUtils.isEmpty(monthPlans)) {
             return Collections.emptyList();

@@ -80,7 +80,7 @@ public class TimedMachineOffLoadPreviewService {
         List<TimedMachineOffRequest> requests = context.getTimedMachineOffRequests().stream()
                 .filter(request -> !timedMachineOffShiftService.hasFixedRelease(context, request)).collect(Collectors.toList());
         // 全部请求已按历史节点固定时，正式交接直接使用这些节点，无需整批模拟负荷。
-        if (requests.stream().noneMatch(request -> request.getDesignatedHandoffShift() == null)) {
+        if (requests.stream().allMatch(request -> request.resolveFixedHandoffShift() != null)) {
             return null;
         }
         long started = System.nanoTime();

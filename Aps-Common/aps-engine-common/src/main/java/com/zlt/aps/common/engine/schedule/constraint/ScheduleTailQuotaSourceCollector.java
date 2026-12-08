@@ -21,6 +21,7 @@ import java.util.function.Function;
  *     <li>同一胎胚存在多个成型余量时，空值按 0 处理并取最大值；</li>
  *     <li>余量为负表示数据异常，该产品当日不启用额度，保持既有行为；</li>
  *     <li>成型连续停产收尾来源不参与额度，避免把 0 余量当成额度耗尽；</li>
+ *     <li>直接复用上游 {@code CLOSE_OUT_JUDGE} 的收尾判定标记（{@code tailFlag}），非收尾规格（{@code tailFlag="0"}）不启用当日成型余量额度；</li>
  *     <li>单位长度无效的来源不参与额度；</li>
  *     <li>同一胎胚按去除首尾空格后的编码去重。</li>
  * </ul>
@@ -127,12 +128,16 @@ public class ScheduleTailQuotaSourceCollector {
         Map<String, BigDecimal> bucketUnitLengthMap = new LinkedHashMap<>();
         // 胎胚 -> 已归属的产品编码，用于多产品告警与去重
         Map<String, String> embryoProductMap = new LinkedHashMap<>();
-        // 胎胚 -> 最大余量（空值按 0 处理）
+        // 胎胚 -> 最大余量（仅统计非空余量）
         Map<String, BigDecimal> embryoMaxRemainMap = new LinkedHashMap<>();
         // 胎胚 -> 归属桶键
         Map<String, String> embryoBucketKeyMap = new LinkedHashMap<>();
         // 出现负余量的产品，当日整体不启用额度
         java.util.Set<String> disabledProductSet = new java.util.LinkedHashSet<>();
+        // 存在余量为空的胎胚或来源的产品，当日整体不启用额度
+        java.util.Set<String> incompleteProductSet = new java.util.LinkedHashSet<>();
+        // 上游 CLOSE_OUT_JUDGE 明确标记为非收尾（tailFlag="0"）的产品，当日整体不启用额度
+        java.util.Set<String> nonCloseOutProductSet = new java.util.LinkedHashSet<>();
 
         for (K sourceTask : sourceTaskList) {
             if (sourceTask == null) {
@@ -142,8 +147,11 @@ public class ScheduleTailQuotaSourceCollector {
             if (Boolean.TRUE.equals(sourceTask.getFormingShutdownCloseOutFlag())) {
                 continue;
             }
+            if ("0".equals(sourceTask.getTailFlag())) {
+                nonCloseOutProductSet.add(productCode);
+                continue;
+            }
             BigDecimal rawRemainQty = remainQtyResolver.apply(sourceTask);
-            BigDecimal remainQty = rawRemainQty == null ? BigDecimal.ZERO : rawRemainQty;
             BigDecimal unitLength = unitLengthResolver.apply(sourceTask);
             if (unitLength == null || unitLength.compareTo(BigDecimal.ZERO) <= 0) {
                 continue;
@@ -165,19 +173,38 @@ public class ScheduleTailQuotaSourceCollector {
                     // 已计入其他产品，本来源不再重复计入
                     continue;
                 }
-                BigDecimal currentMax = embryoMaxRemainMap.get(embryoCode);
-                embryoMaxRemainMap.put(embryoCode,
-                        currentMax == null ? remainQty : currentMax.max(remainQty));
+                if (rawRemainQty != null) {
+                    BigDecimal currentMax = embryoMaxRemainMap.get(embryoCode);
+                    embryoMaxRemainMap.put(embryoCode,
+                            currentMax == null ? rawRemainQty : currentMax.max(rawRemainQty));
+                }
                 embryoBucketKeyMap.putIfAbsent(embryoCode, bucketKey);
                 bucketUnitLengthMap.putIfAbsent(bucketKey, unitLength);
                 continue;
             }
-            if (remainQty.compareTo(BigDecimal.ZERO) < 0) {
+            if (rawRemainQty == null) {
+                incompleteProductSet.add(productCode);
+                if (!result.getWarningList().contains(SOURCE_INCOMPLETE)) {
+                    result.getWarningList().add(SOURCE_INCOMPLETE);
+                }
+                continue;
+            }
+            if (rawRemainQty.compareTo(BigDecimal.ZERO) < 0) {
                 disabledProductSet.add(productCode);
                 continue;
             }
-            bucketRemainMap.merge(bucketKey, remainQty, BigDecimal::add);
+            bucketRemainMap.merge(bucketKey, rawRemainQty, BigDecimal::add);
             bucketUnitLengthMap.put(bucketKey, unitLength);
+        }
+
+        for (Map.Entry<String, String> embryoProductEntry : embryoProductMap.entrySet()) {
+            String embryoCode = embryoProductEntry.getKey();
+            if (!embryoMaxRemainMap.containsKey(embryoCode)) {
+                incompleteProductSet.add(embryoProductEntry.getValue());
+                if (!result.getWarningList().contains(SOURCE_INCOMPLETE)) {
+                    result.getWarningList().add(SOURCE_INCOMPLETE);
+                }
+            }
         }
 
         for (Map.Entry<String, BigDecimal> embryoEntry : embryoMaxRemainMap.entrySet()) {
@@ -195,8 +222,9 @@ public class ScheduleTailQuotaSourceCollector {
         for (Map.Entry<String, BigDecimal> entry : bucketRemainMap.entrySet()) {
             String bucketKey = entry.getKey();
             String productCode = this.resolveProductCodeFromBucketKey(bucketKey);
-            if (disabledProductSet.contains(productCode)) {
-                // 同产品存在负余量来源：当日整体不启用额度
+            if (disabledProductSet.contains(productCode) || incompleteProductSet.contains(productCode)
+                    || nonCloseOutProductSet.contains(productCode)) {
+                // 同产品存在负余量、全空余量或非收尾胎胚：当日整体不启用额度
                 continue;
             }
             BigDecimal totalQuota = entry.getValue()

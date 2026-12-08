@@ -3,6 +3,8 @@ package com.zlt.aps.lh.service;
 import com.zlt.aps.lh.context.LhScheduleContext;
 
 import java.util.Date;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 硫化排程基础数据服务接口
@@ -30,4 +32,13 @@ public interface ILhBaseDataService {
      * @param reportRangeEndDate 报表日期末端（可为空，为空时只覆盖排程窗口与提前生产观察期）
      */
     void loadMonthSurplusData(LhScheduleContext context, Date reportRangeEndDate);
+
+    /**
+     * 批量计算硫化日计划导出所需的前日物料余量，共用正式排程的计划选择、首计划日和计算方法。
+     *
+     * @param context 已按前日目标日期初始化的只读上下文
+     * @param requestedSkus 待核对的物料及产品状态键
+     * @return 按物料及产品状态索引的公共余量，缺少来源的键不返回
+     */
+    Map<String, Integer> loadExportSkuSurplus(LhScheduleContext context, Set<String> requestedSkus);
 }

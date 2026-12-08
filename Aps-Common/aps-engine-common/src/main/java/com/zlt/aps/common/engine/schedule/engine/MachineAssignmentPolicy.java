@@ -1,9 +1,11 @@
 package com.zlt.aps.common.engine.schedule.engine;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * 机台分配公共引擎领域策略端口。
@@ -128,6 +130,17 @@ public interface MachineAssignmentPolicy<C, T extends ScheduleTaskDraftModel, P>
 
     void prepareTaskOrder(List<T> taskList);
 
+    /**
+     * 在基础任务排序之后、冻结工装台账消费顺序之前执行的上下文精修重排钩子。
+     * 默认无动作以兼容既有策略与单测桩；非两阶段压出路径可在此补做静态单机受限预评估并同步重排，
+     * 保证工装台账消费顺序与实际选任务顺序一致。
+     *
+     * @param context  排程上下文
+     * @param taskList 当前班次任务列表
+     */
+    default void refineTaskOrderWithContext(C context, List<T> taskList) {
+    }
+
     T selectNextTask(List<T> remainingTaskList, C context, int assignmentSequence);
 
     /**
@@ -153,6 +166,35 @@ public interface MachineAssignmentPolicy<C, T extends ScheduleTaskDraftModel, P>
      */
     default void expandExtraInPlace(Integer shiftOrder, List<T> shiftTaskList, C context) {
         // 非两阶段领域默认不扩增。
+    }
+
+    /**
+     * 两阶段阶段 2A/2B：按谓词过滤后原地扩增同班已有行。
+     */
+    default void expandExtraInPlace(Integer shiftOrder, List<T> shiftTaskList, C context, Predicate<T> taskFilter) {
+        if (taskFilter == null) {
+            this.expandExtraInPlace(shiftOrder, shiftTaskList, context);
+            return;
+        }
+        if (shiftTaskList == null || shiftTaskList.isEmpty()) {
+            return;
+        }
+        List<T> filtered = new ArrayList<>();
+        for (T task : shiftTaskList) {
+            if (task != null && taskFilter.test(task)) {
+                filtered.add(task);
+            }
+        }
+        if (!filtered.isEmpty()) {
+            this.expandExtraInPlace(shiftOrder, filtered, context);
+        }
+    }
+
+    /**
+     * 两阶段阶段 3：备库完成后，使用剩余产能原地逐班延伸合并本班已有规格在需求计算窗口内的后续成型需求。
+     */
+    default void advanceExistingSpecsFutureDemand(Integer shiftOrder, List<T> shiftTaskList, C context) {
+        // 非两阶段或未接入领域默认不延伸。
     }
 
     /**
@@ -200,6 +242,16 @@ public interface MachineAssignmentPolicy<C, T extends ScheduleTaskDraftModel, P>
                                        BigDecimal availableToolQtyBeforeShift,
                                        List<ScheduleShiftToolDemand> nextShiftDemandList) {
         // 默认策略不启用工装班次级结算。
+    }
+
+    /**
+     * 单班分配与备库建行完成后、关账前执行班内机台链表顺序优化。
+     *
+     * @param context    排程上下文
+     * @param shiftOrder 当前班次顺序
+     */
+    default void optimizeShiftMachineChains(C context, int shiftOrder) {
+        // 默认策略不执行班内顺序优化。
     }
 
     void finishAssignment(C context);

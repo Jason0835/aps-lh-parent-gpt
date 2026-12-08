@@ -58,6 +58,7 @@ import com.zlt.aps.lh.engine.strategy.IFirstInspectionBalanceStrategy;
 import com.zlt.aps.lh.engine.strategy.IMachineMatchStrategy;
 import com.zlt.aps.lh.engine.strategy.IMouldChangeBalanceStrategy;
 import com.zlt.aps.lh.engine.strategy.ITypeBlockProductionStrategy;
+import com.zlt.aps.lh.engine.strategy.support.FormalNewSurplusRule;
 import com.zlt.aps.lh.engine.strategy.support.DailyMachineExpansionPlanner;
 import com.zlt.aps.lh.engine.strategy.support.DailyMachineShortageQuotaPlan;
 import com.zlt.aps.lh.engine.strategy.support.DailyQuotaLedgerBaseline;
@@ -1218,7 +1219,8 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
             if (PendingSkuUnscheduledRule.blocksOrdinaryTrialProduction(context, sku)) {
                 continue;
             }
-            if (LhSpecifyMachineUtil.isLimitSpecifyMachine(context, machineCode, sku.getMaterialCode())) {
+            if (LhSpecifyMachineUtil.isLimitSpecifyMachine(context, machineCode, sku.getMaterialCode())
+                    && !FormalNewSurplusRule.blocksDirectTypeBlock(context, sku, machineCode)) {
                 return sku;
             }
         }
@@ -1254,6 +1256,9 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                                                            MachineScheduleDTO machine) {
         List<SkuScheduleDTO> candidateList = new ArrayList<>(context.getNewSpecSkuList().size());
         for (SkuScheduleDTO sku : context.getNewSpecSkuList()) {
+            if (FormalNewSurplusRule.blocksDirectTypeBlock(context, sku, machine.getMachineCode())) {
+                continue;
+            }
             if (sku != null && sku.isEndingDeferredExpansion()) {
                 // 保留候选，由S4.5按天换活字块反选及普通新增链共同确定最早实际生产日。
                 continue;
@@ -2301,17 +2306,22 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
                     || pairResult.getSpecEndTime().after(finalPrecisionCompletionTime))) {
                 finalPrecisionCompletionTime = pairResult.getSpecEndTime();
             }
-            String finalPrecisionRejectReason = getMaintenanceScheduleService()
+            String commitRejectReason = getMaintenanceScheduleService()
                     .resolvePrecisionCandidateRejectReason(
                             context, machine, sku, precisionPendingQty, finalPrecisionPlannedQty,
                             switchStartTime, startTime, finalPrecisionCompletionTime,
                             this.resolveTypeBlockSwitchCompleteTime(context, machine, switchStartTime, startTime),
                             preparedInspection, ScheduleTypeEnum.TYPE_BLOCK.getCode());
-            if (StringUtils.isNotEmpty(finalPrecisionRejectReason)) {
-                // dayN回裁可能把原本完整的候选缩成部分数量，必须按扣账前快照恢复，
-                // 禁止以“少排一点”的方式占用精度前空闲时间。
+            if (StringUtils.isEmpty(commitRejectReason)) {
+                EarlyProductionDecision commitEarlyDecision = this.resolveTypeBlockEarlyDecision(context, sku, occupiedDate);
+                commitRejectReason = structureMachineLimitAdmissionService.validateNewMachineResult(
+                        context, sku, commitEarlyDecision == null ? DailySchedulePhase.NORMAL_RESOURCE_COMPETITION
+                                : DailySchedulePhase.EARLY_PRODUCTION, commitEarlyDecision, result, pairResult);
+            }
+            if (StringUtils.isNotEmpty(commitRejectReason)) {
+                // 最终计划违反精度或结构限额时，撤销本次扣账及首检占用。
                 precisionQuotaBaseline.restore(context, sku);
-                recordTypeBlockAppendFailure(failureReason, finalPrecisionRejectReason);
+                recordTypeBlockAppendFailure(failureReason, commitRejectReason);
                 rollbackTypeBlockFirstInspectionSequence(
                         context, machine, sku, switchStartTime, startTime,
                         shifts, earliestEmbryoAvailableTime, context.getFirstInspectionResultPlanMap().get(result));
@@ -4909,15 +4919,13 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
         // 产品状态从月计划获取
         result.setProductStatus(sku.getProductStatus());
 
-        // 通过物料编码+产品状态查询SKU与示方书关系获取文字/硫化/制造示方书号
-        String embryoNo = null;
+        // 通过物料编码+产品状态查询SKU与示方书关系获取文字/硫化示方书号
         String textNo = null;
         String lhNo = null;
         String lhType = null;
         MdmSkuConstructionRef constructionRef = context.findSkuConstructionRef(
                 sku.getMaterialCode(), sku.getProductStatus());
         if (constructionRef != null) {
-            embryoNo = constructionRef.getEmbryoNo();
             textNo = constructionRef.getTextNo();
             lhNo = constructionRef.getLhNo();
             lhType = constructionRef.getLhType();
@@ -4939,10 +4947,10 @@ public class TypeBlockProductionStrategy implements ITypeBlockProductionStrategy
         result.setClass7LhType(lhType);
         result.setClass8LhNo(lhNo);
         result.setClass8LhType(lhType);
-        // 文字/硫化/制造示方书号回写：关系查不到时置空，以关系值为准
+        // 文字/硫化示方书号回写：关系查不到时置空，以关系值为准
         result.setLhNo(lhNo);
         result.setChangedTrialStatus(lhType);
-        result.setEmbryoNo(embryoNo);
+        result.setEmbryoNo(context.resolveManufacturingNo(sku));
         result.setTextNo(textNo);
         result.setMonthPlanVersion(sku.getMonthPlanVersion());
         result.setProductionVersion(sku.getProductionVersion());

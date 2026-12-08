@@ -28,6 +28,19 @@ import java.util.Set;
 public interface IMachineMatchStrategy {
 
     /**
+     * 在既定前料和具体模具组上计算软匹配指标。
+     *
+     * @param context 本轮资源
+     * @param sku 待比较物料
+     * @param machine 描述前料的机台
+     * @param targetMouldCodes 目标模具
+     * @param previousMouldCodes 前料实际模具
+     * @return 完整适配指标
+     */
+    MachinePriorityMetricSnapshot evaluateMouldMatch(LhScheduleContext context, SkuScheduleDTO sku,
+            MachineScheduleDTO machine, Set<String> targetMouldCodes, Set<String> previousMouldCodes);
+
+    /**
      * 匹配可用硫化机台
      * <p>
      * 规则：先复用模具、胶囊、特殊物料、单控粒度等既有硬性约束保留合法机台，

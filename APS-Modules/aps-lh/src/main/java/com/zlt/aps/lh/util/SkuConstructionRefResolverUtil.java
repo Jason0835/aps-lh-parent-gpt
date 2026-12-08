@@ -72,6 +72,40 @@ public final class SkuConstructionRefResolverUtil {
     }
 
     /**
+     * 解析自动排程使用的制造示方书号。试制和量试优先采用本行月计划值，
+     * 关系匹配按制造号独立判断，允许硫化号与制造号命中不同状态。
+     *
+     * @param materialCode 物料编码
+     * @param productStatus 原始产品状态
+     * @param monthPlanNo 同物料同状态对应月计划的制造号
+     * @param compositeKeyMap 当前工厂按物料和状态索引的示方关系
+     * @return 首个非空白制造号，缺失时返回 null
+     */
+    public static String resolveManufacturingNo(String materialCode, String productStatus, String monthPlanNo,
+                                                 Map<String, MdmSkuConstructionRef> compositeKeyMap) {
+        if (StringUtils.isBlank(materialCode) || StringUtils.isBlank(productStatus)) {
+            return null;
+        }
+        if (TrialStatusEnum.isTrialStatus(productStatus) && StringUtils.isNotBlank(monthPlanNo)) {
+            return monthPlanNo;
+        }
+        if (CollectionUtils.isEmpty(compositeKeyMap)) {
+            return null;
+        }
+        MdmSkuConstructionRef exact = compositeKeyMap.get(materialCode + "::" + productStatus);
+        if (exact != null && StringUtils.isNotBlank(exact.getEmbryoNo())) {
+            return exact.getEmbryoNo();
+        }
+        for (String fallbackStatus : getFallbackStatuses(productStatus)) {
+            MdmSkuConstructionRef ref = compositeKeyMap.get(materialCode + "::" + fallbackStatus);
+            if (ref != null && StringUtils.isNotBlank(ref.getEmbryoNo())) {
+                return ref.getEmbryoNo();
+            }
+        }
+        return null;
+    }
+
+    /**
      * 将产品状态编码转换为中文描述。
      *
      * @param productStatus 产品状态编码（S/T/X）

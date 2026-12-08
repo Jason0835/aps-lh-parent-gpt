@@ -152,6 +152,51 @@ public class ScheduleTaskLinkedList<T> implements IScheduleTaskLinkedList<T> {
     }
 
     /**
+     * 按给定完整节点顺序受控原地重排当前链表，校验节点集合与当前链表完全等价后重建指针并重新编号。
+     *
+     * @param orderedNodes 新顺序下的完整节点列表
+     * @param context      操作上下文
+     */
+    public void reorderNodes(List<ScheduleTaskNode<T>> orderedNodes, ScheduleOperationContext context) {
+        if (orderedNodes == null || orderedNodes.size() != this.size) {
+            throw new IllegalArgumentException("重排节点数量与当前链表不一致");
+        }
+        if (this.size == 0) {
+            return;
+        }
+        List<ScheduleTaskNode<T>> currentNodes = this.toList();
+        java.util.Set<ScheduleTaskNode<T>> currentNodeSet = java.util.Collections.newSetFromMap(
+                new java.util.IdentityHashMap<>(currentNodes.size()));
+        currentNodeSet.addAll(currentNodes);
+        java.util.Set<ScheduleTaskNode<T>> seenNodes = java.util.Collections.newSetFromMap(
+                new java.util.IdentityHashMap<>(orderedNodes.size()));
+        java.util.Set<String> seenTaskIds = new java.util.HashSet<>(orderedNodes.size());
+        for (ScheduleTaskNode<T> node : orderedNodes) {
+            if (node == null || node.getOwnerList() != this || !currentNodeSet.contains(node)
+                    || !seenNodes.add(node)) {
+                throw new IllegalArgumentException("重排节点集合与当前链表不等价");
+            }
+            String taskId = node.getTaskId();
+            if (taskId == null || !seenTaskIds.add(taskId)) {
+                throw new IllegalArgumentException("重排节点存在空或重复的 taskId");
+            }
+        }
+        ScheduleTaskNode<T> previous = null;
+        for (ScheduleTaskNode<T> node : orderedNodes) {
+            node.setPreviousNode(previous);
+            if (previous != null) {
+                previous.setNextNode(node);
+            }
+            node.setOwnerList(this);
+            previous = node;
+        }
+        this.head = orderedNodes.get(0);
+        this.tail = previous;
+        this.tail.setNextNode(null);
+        this.resequence(context);
+    }
+
+    /**
      * 按头到尾返回链表快照。
      *
      * <p>返回集合是新的不可变集合，调用方不能通过集合增删影响链表结构；节点对象本身仍是运行态对象。</p>

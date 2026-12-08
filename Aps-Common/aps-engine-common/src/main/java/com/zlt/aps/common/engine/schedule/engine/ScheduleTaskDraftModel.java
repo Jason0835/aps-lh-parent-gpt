@@ -102,6 +102,22 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
      */
     protected Integer extraPrioritySnapshot;
     /**
+     * 本班静态硬约束下是否仅 1 台压出机台可行（定点、口型、胶料及禁排/开班叠加后可行机台数等于 1）。
+     */
+    protected Boolean singleMachineRestricted;
+    /**
+     * 本班静态硬约束下的可行压出机台数量，不含动态剩余产能与当日机台绑定。
+     */
+    protected Integer staticFeasibleMachineCount;
+    /**
+     * 本班单机台受限主因编码（FIXED_MACHINE_SINGLE/MOUTH_PLATE_SINGLE/GLUE_MACHINE_SINGLE/COMBINED_STATIC_SINGLE）。
+     */
+    protected String singleMachineRestrictReason;
+    /**
+     * 本班单机台受限时的唯一可行压出机台编码。
+     */
+    protected String singleMachineRestrictMachineCode;
+    /**
      * 显式派机阻断；诊断缺口不作为实际生产量。
      */
     protected Boolean dispatchBlocked;
@@ -121,6 +137,10 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
      * 来源分摊视图引用的物理行备库总量。
      */
     protected BigDecimal physicalExtraAssignQty;
+    /**
+     * 来源分摊视图引用的物理行阶段 3 提前合并总量。
+     */
+    protected BigDecimal physicalExtraAdvanceQty;
     /**
      * 数量候选结算采用的机台证明，不等于已成功生产的当日绑定。
      */
@@ -158,13 +178,21 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
      */
     protected BigDecimal baseRequired;
     /**
-     * 已承接基础量；仅实际行与extra之和等于planQty。
+     * 已承接基础量；仅实际行与 extra、extraAdvance 之和等于 planQty。
      */
     protected BigDecimal baseAssignQty;
     /**
      * 已原地承接的累计备库量。
      */
     protected BigDecimal extraAssignQty;
+    /**
+     * 阶段 3 原地提前合并的累计增量（不占 extraRemaining）。
+     */
+    protected BigDecimal extraAdvanceQty;
+    /**
+     * 阶段 3 原地提前合并已触达的最远成型逻辑班次（含需求计算外推班次）。
+     */
+    protected Integer extraAdvanceEndShift;
     /**
      * 基础候选未承接余额，不能作为备库追加。
      */
@@ -275,6 +303,18 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
     protected Set<String> twoPhaseReasonCodes;
 
     /**
+     * 库存深度口径下对应的关联机台编码集合（静态输入，不纳入两阶段运行态拷贝）。
+     */
+    protected Set<String> depthMachineCodeSet;
+
+    /**
+     * 派生只读：库存深度口径下的关联机台数（null/空返回 0）。
+     */
+    public int getDepthMachineQty() {
+        return this.depthMachineCodeSet == null ? 0 : this.depthMachineCodeSet.size();
+    }
+
+    /**
      * 收尾规格最小计划量，单位米
      */
     protected BigDecimal tailMinPlanQty;
@@ -338,6 +378,27 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
      */
     protected ScheduleStockCoverageWindowModel stockCoverageWindow;
     /**
+     * 新规格/实验来源内部封顶覆盖窗口，仅在普通与特殊来源混排同组时参与覆盖聚合与权重拆解；
+     * 单来源与纯特殊组仍保持对外 stockCoverageWindow 为空。
+     */
+    protected ScheduleStockCoverageWindowModel internalStockCoverageWindow;
+    /**
+     * 组级是否因全组均为新规格/实验来源而豁免库存覆盖起排门禁。
+     */
+    protected Boolean stockCoverageExemptBySpecialSpec;
+    /**
+     * 阶段 1 优先分配有效需求班数（含当班，支持小数）。
+     */
+    protected BigDecimal basePriorityShiftCount;
+    /**
+     * 阶段 1 优先分配需求窗口（已按成型余量封顶）。
+     */
+    protected ScheduleStockCoverageWindowModel basePriorityWindow;
+    /**
+     * 阶段 1 优先分配累计需求，单位米。
+     */
+    protected BigDecimal basePriorityDemandQty;
+    /**
      * 剩余库存起排班数覆盖窗口累计需求，单位米。
      */
     protected BigDecimal stockCoverageDemandQty;
@@ -378,6 +439,25 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
     }
 
     /**
+     * 设置内部封顶覆盖窗口并复制对象，供混排组聚合与来源权重拆解使用。
+     *
+     * @param internalStockCoverageWindow 内部封顶覆盖窗口
+     */
+    public void setInternalStockCoverageWindow(ScheduleStockCoverageWindowModel internalStockCoverageWindow) {
+        this.internalStockCoverageWindow = internalStockCoverageWindow == null
+                ? null : internalStockCoverageWindow.copy();
+    }
+
+    /**
+     * 设置阶段 1 优先分配需求窗口并复制对象，避免派生任务与来源任务共享可变窗口。
+     *
+     * @param basePriorityWindow 优先分配需求窗口
+     */
+    public void setBasePriorityWindow(ScheduleStockCoverageWindowModel basePriorityWindow) {
+        this.basePriorityWindow = basePriorityWindow == null ? null : basePriorityWindow.copy();
+    }
+
+    /**
      * 来源行成型余量封顶条数，空值表示不封顶。
      */
     protected BigDecimal formingGuardFormingQtyLimit;
@@ -387,8 +467,10 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
     protected BigDecimal sixClockStockQty;
     /** 月计划剩余量快照，沿用上游任务值；无值时保持为空。 */
     protected BigDecimal monthSurplusQty;
-    /** 库存最低保证班数 */
-    protected Integer guardShiftCount;
+    /**
+     * 库存最低保证班数（支持小数）
+     */
+    protected BigDecimal guardShiftCount;
     /** 保证范围总小时数 */
     protected BigDecimal guardRangeHours;
     /** 库存供应成型时长，单位小时；越小表示库存越紧急 */
@@ -567,6 +649,11 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
     public void copyTwoPhaseStateTo(ScheduleTaskDraftModel target) {
         target.setDemandOnlyMinimumQty(this.demandOnlyMinimumQty);
         target.setDemandOnlyEvidence(ScheduleWorkspaceCopyUtils.copyMap(this.demandOnlyEvidence));
+        target.setBasePriorityShiftCount(this.basePriorityShiftCount);
+        target.setBasePriorityWindow(this.basePriorityWindow);
+        target.setBasePriorityDemandQty(this.basePriorityDemandQty);
+        target.setInternalStockCoverageWindow(this.internalStockCoverageWindow);
+        target.setStockCoverageExemptBySpecialSpec(this.stockCoverageExemptBySpecialSpec);
         target.setTailPlanCandidateQty(this.tailPlanCandidateQty);
         target.setTailPlanLossAddQty(this.tailPlanLossAddQty);
         target.setTailLimitQty(this.tailLimitQty);
@@ -587,11 +674,16 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
         target.setInputQuantityStage(this.inputQuantityStage);
         target.setCopyPurpose(this.copyPurpose);
         target.setExtraPrioritySnapshot(this.extraPrioritySnapshot);
+        target.setSingleMachineRestricted(this.singleMachineRestricted);
+        target.setStaticFeasibleMachineCount(this.staticFeasibleMachineCount);
+        target.setSingleMachineRestrictReason(this.singleMachineRestrictReason);
+        target.setSingleMachineRestrictMachineCode(this.singleMachineRestrictMachineCode);
         target.setDispatchBlocked(this.dispatchBlocked);
         target.setTwoPhaseDuplicateTask(this.twoPhaseDuplicateTask);
         target.setPhysicalPlanQty(this.physicalPlanQty);
         target.setPhysicalBaseAssignQty(this.physicalBaseAssignQty);
         target.setPhysicalExtraAssignQty(this.physicalExtraAssignQty);
+        target.setPhysicalExtraAdvanceQty(this.physicalExtraAdvanceQty);
         target.setSettlementMachineCode(this.settlementMachineCode);
         target.setCarryRequestQty(this.carryRequestQty);
         target.setIntegerRoundingBeforeQty(this.integerRoundingBeforeQty);
@@ -604,6 +696,8 @@ public class ScheduleTaskDraftModel implements ScheduleSortableTask, ScheduleQua
         target.setBaseRequired(this.baseRequired);
         target.setBaseAssignQty(this.baseAssignQty);
         target.setExtraAssignQty(this.extraAssignQty);
+        target.setExtraAdvanceQty(this.extraAdvanceQty);
+        target.setExtraAdvanceEndShift(this.extraAdvanceEndShift);
         target.setBaseRemaining(this.baseRemaining);
         target.setExtraPotentialQty(this.extraPotentialQty);
         target.setExtraTargetQty(this.extraTargetQty);

@@ -31,6 +31,20 @@ public class TimedMachineOffRequest {
      * 自目标日首班起的冻结排量，含禁换模时段紧接的夜班，预演和正式提交共用。
      */
     private int[] earlyShiftQuantities;
+    /**
+     * 跨日提前下机冲突时保留原机已分配的生产段，最晚生产到指定交替班初。
+     */
+    private LhShiftConfigVO crossDayHandoffShift;
+
+    /**
+     * 取得已确定的历史交接班次，用于选班和判断是否需要整批负荷预演。
+     *
+     * @return 固定的前料交接班次，普通均衡请求为空
+     */
+    public LhShiftConfigVO resolveFixedHandoffShift() {
+        return crossDayHandoffShift == null ? designatedHandoffShift : crossDayHandoffShift;
+    }
+
     /** 原选机规则确定的最早下机业务日。 */
     private LocalDate startDate;
     /**

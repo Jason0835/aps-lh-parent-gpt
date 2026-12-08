@@ -25,6 +25,18 @@ public class DailyNewSpecCandidate {
             EnumSet.noneOf(DailyCandidateReason.class);
     /** 提前生产候选在正式选机前形成的只读运行视图预览 */
     private EarlyProductionRuntimePlan earlyProductionPreview;
+    /**
+     * 本次独立提前生产候选仅用于已开产后结构末个名额的空机复核。
+     */
+    @lombok.Getter
+    @lombok.Setter
+    private boolean idleWaitReview;
+    /**
+     * 最近一次固定组合预演是否由结构等待检查拒绝，只供本轮记录失败键。
+     */
+    @lombok.Getter
+    @lombok.Setter
+    private boolean structureWaitRejected;
     /** 本次准入实际消费或提前拉取的计划日期 */
     private LocalDate targetPlanDate;
     /**
@@ -264,7 +276,13 @@ public class DailyNewSpecCandidate {
         return runtimeState.getLastFailure();
     }
 
+    /**
+     * 更新最近失败原因，同时清除上一组合的等待诊断。
+     *
+     * @param lastFailure 本次失败原因
+     */
     public void setLastFailure(String lastFailure) {
+        structureWaitRejected = false;
         runtimeState.setLastFailure(lastFailure);
     }
 

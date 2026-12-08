@@ -128,13 +128,13 @@ public class TimedMachineOffShiftService {
         if (Objects.isNull(startDate) || CollectionUtils.isEmpty(shifts)) {
             throw new IllegalArgumentException("按时间下机缺少需求日期或排程班次");
         }
-        if (request != null && request.getDesignatedHandoffShift() != null) {
+        LhShiftConfigVO fixedShift = request == null ? null : request.resolveFixedHandoffShift();
+        if (fixedShift != null) {
             // 已确认交接后仍有其他实机续排，历史指定时刻决定前料交机，后料在承接时校验换模与首检资源。
-            LhShiftConfigVO shift = request.getDesignatedHandoffShift();
-            Date boundary = shift.getShiftStartDateTime();
+            Date boundary = fixedShift.getShiftStartDateTime();
             OffMachineDecision decision = new OffMachineDecision();
             decision.setPlanDate(startDate);
-            decision.setShift(shift.getShiftType());
+            decision.setShift(fixedShift.getShiftType());
             decision.setRuleOffMachineTime(boundary);
             decision.setOffMachineTime(boundary);
             decision.setOccupancyEndTime(boundary);
@@ -781,7 +781,11 @@ public class TimedMachineOffShiftService {
         List<LhShiftConfigVO> shifts = context.getScheduleWindowShifts();
         LhShiftConfigVO productionStart = TimedMachineOffReleaseResolver.resolveProductionStartShift(
                 shifts, request.getStartDate());
-        if (request.getEarlyProductionDate() != null) {
+        if (request.getCrossDayHandoffShift() != null) {
+            Date deadline = request.limitProductionTime(request.getCrossDayHandoffShift().getShiftStartDateTime());
+            request.getProfile().limitAllocatedProduction(deadline);
+            decision.setEarlyReleaseStart(deadline);
+        } else if (request.getEarlyProductionDate() != null) {
             this.applyEarlyProduction(context, request, decision);
             if (request.getProductionDeadline() != null) {
                 request.getProfile().limitAllocatedProduction(request.getProductionDeadline());
@@ -1013,7 +1017,7 @@ public class TimedMachineOffShiftService {
     }
 
     /**
-     * 同步实际有量末班及分组释放日期，班中释放必须保留该班已生产数量。
+     * 同步实际有量末班、历史交替退出的前料身份及分组释放日期，保留释放前的生产量。
      *
      * @param context 上下文
      * @param result 原机台结果
@@ -1026,15 +1030,16 @@ public class TimedMachineOffShiftService {
                         && ShiftFieldUtil.getShiftPlanQty(result, shift.getShiftIndex()) > 0))
                 .mapToInt(LhShiftConfigVO::getShiftIndex).max().orElse(0);
         context.registerContinuousReducedMachineReleaseBoundary(result.getLhMachineCode(), lastProductionShift);
+        String groupKey = MonthPlanDateResolver.buildMaterialStatusKey(result.getMaterialCode(), result.getProductStatus());
         PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(result.getLhMachineCode());
         if (Objects.nonNull(event)) {
-            // 普通降模历史承接必须消费同一时间下机事实，后置恢复不得将前料重新提前释放。
+            // 历史承接按释放时刻和前料身份排除已下机的机台，当天已生产的前料仍计入产量。
             event.setOfflineTime(decision.getOccupancyEndTime());
             context.getPreviousAlternateReleasedMachineTimeMap().put(result.getLhMachineCode(), decision.getOccupancyEndTime());
+            context.getPreviousAlternateReleasedSkuKeyMap().put(result.getLhMachineCode(), groupKey);
         }
         context.markContinuousStopHoldMachineReleased(result.getLhMachineCode());
         // 该键与既有降模分组一致，正式补偿阶段从新的释放业务日评估需求。
-        String groupKey = MonthPlanDateResolver.buildMaterialStatusKey(result.getMaterialCode(), result.getProductStatus());
         LocalDate releaseDate = context.getTimedMachineOffDecisionMap().entrySet().stream()
                 .filter(entry -> StringUtils.equals(result.getMaterialCode(), entry.getKey().getMaterialCode())
                         && StringUtils.equals(result.getProductStatus(), entry.getKey().getProductStatus()))

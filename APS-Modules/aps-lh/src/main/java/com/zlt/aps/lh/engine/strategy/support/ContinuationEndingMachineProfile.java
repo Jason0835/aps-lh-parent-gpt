@@ -536,15 +536,21 @@ public final class ContinuationEndingMachineProfile {
                 // 其他占用已将交接推过节点时，同侧喷砂必须重新作为真实占用参与复算。
                 MachineCleaningWindowDTO historical = changeStart != null && !available.after(changeStart)
                         ? historicalWindows.get(code) : null;
+                // 其他占用推过指定节点时，恢复该旧模的喷砂等待，后料只能在原节点确认离机。
+                Date handoffStart = changeStart;
+                if (changeStart != null && available.after(changeStart)
+                        && context.getDesignatedHandoffCleaningSources().containsKey(code)) {
+                    handoffStart = null;
+                }
                 available = MachineCleaningOverlapUtil.resolveEarliestAvailableTime(available,
                         CleaningDispositionResolver.resolvePhysicalReleaseWindows(context,
-                                code, cleaningWindows.get(side), changeStart, historical),
+                                code, cleaningWindows.get(side), handoffStart, historical),
                         Objects.nonNull(machine) ? machine.getPlanStopStartTime() : null,
                         LhInventoryOverlapResolver.resolvePreparationStopEnd(machine));
                 if (Objects.nonNull(machine)) {
                     available = MachineCleaningOverlapUtil.resolveEarliestAvailableTime(available,
                             CleaningDispositionResolver.resolvePhysicalReleaseWindows(context,
-                                    code, machine.getCleaningWindowList(), changeStart, historical),
+                                    code, machine.getCleaningWindowList(), handoffStart, historical),
                             machine.getPlanStopStartTime(), LhInventoryOverlapResolver.resolvePreparationStopEnd(machine));
                     // 最终设备复评可能晚于画像冻结，交接必须同时遵守当前正式维护安排。
                     for (MachineMaintenanceWindowDTO window : machine.getMaintenanceWindowList()) {

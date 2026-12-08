@@ -13,6 +13,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.zlt.aps.common.engine.domain.MaterialCodeNamePair;
 import com.zlt.aps.common.engine.mapper.MdmMaterialCodeNameCommonMapper;
 import com.zlt.aps.common.engine.service.FactoryService;
 import com.zlt.aps.common.engine.service.MaterialCodeNameService;
@@ -79,5 +80,44 @@ public class MaterialCodeNameServiceImpl implements MaterialCodeNameService {
             result.add(option);
         });
         return result;
+    }
+
+    /**
+     * 获取指定物料类型的编码名称对照关系（当前工厂口径，与部件下拉同源）。
+     *
+     * @param materialType 物料类型枚举
+     * @return 编码名称对照关系，对照表无数据时返回空映射
+     */
+    @Override
+    public MaterialCodeNamePair getCodeNamePair(MaterialCodeTypeEnum materialType) {
+        if (materialType == null) {
+            log.warn("物料对照取数：物料类型为空，返回空映射");
+            return new MaterialCodeNamePair(new HashMap<>(), new HashMap<>());
+        }
+        // 与部件下拉同口径：当前工厂 + 物料类型；工厂取不到时不按工厂过滤，避免配置缺失导致对照关系整体为空
+        String factoryCode = factoryService.getFactoryCode();
+        LambdaQueryWrapper<MdmMaterialCodeName> wrapper = new LambdaQueryWrapper<>();
+        wrapper.select(MdmMaterialCodeName::getMaterialCode, MdmMaterialCodeName::getMaterialName)
+                .eq(StringUtils.isNotEmpty(factoryCode), MdmMaterialCodeName::getFactoryCode, factoryCode)
+                .eq(MdmMaterialCodeName::getMaterialType, materialType.getCode());
+        List<MdmMaterialCodeName> list = mdmMaterialCodeNameCommonMapper.selectList(wrapper);
+        if (list == null || list.isEmpty()) {
+            log.warn("物料对照取数：对照表无数据，factoryCode={}，materialType={}({})",
+                    factoryCode, materialType.getCode(), materialType.getName());
+            return new MaterialCodeNamePair(new HashMap<>(), new HashMap<>());
+        }
+        // 编码 → 名称、名称 → 编码双向映射；同一编码或名称重复维护时取首条，避免 toMap 抛重复键异常
+        Map<String, String> nameByCode = new LinkedHashMap<>();
+        Map<String, String> codeByName = new LinkedHashMap<>();
+        for (MdmMaterialCodeName item : list) {
+            if (StringUtils.isBlank(item.getMaterialCode()) || StringUtils.isBlank(item.getMaterialName())) {
+                continue;
+            }
+            String materialCode = StringUtils.trim(item.getMaterialCode());
+            String materialName = StringUtils.trim(item.getMaterialName());
+            nameByCode.putIfAbsent(materialCode, materialName);
+            codeByName.putIfAbsent(materialName, materialCode);
+        }
+        return new MaterialCodeNamePair(nameByCode, codeByName);
     }
 }

@@ -4,38 +4,11 @@ import cn.hutool.core.util.StrUtil;
 import com.ruoyi.common.i18n.utils.I18nUtil;
 import com.zlt.aps.common.core.utils.SixShiftWorkCalendarUtil;
 import com.zlt.aps.common.engine.enums.ScheduleStepEnum;
-import com.zlt.aps.common.engine.schedule.ScheduleProcessEvidenceFormatter;
-import com.zlt.aps.common.engine.schedule.ScheduleProcessLogLevel;
-import com.zlt.aps.common.engine.schedule.ScheduleProcessLogSection;
-import com.zlt.aps.common.engine.schedule.ScheduleProcessTraceEvent;
-import com.zlt.aps.common.engine.schedule.ScheduleTaskNode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleContextModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleParamValueModel;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePlanTaskGroup;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailCloseOutState;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailDecision;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleProcessLogFormatter;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTrace;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTraceItemModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSettlementMode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleStockCoverageWindowModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
-import com.zlt.aps.common.engine.schedule.engine.StockForecast;
+import com.zlt.aps.common.engine.schedule.*;
+import com.zlt.aps.common.engine.schedule.engine.*;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
+import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -840,9 +813,12 @@ public final class ExtrusionProcessLogRenderer<
                                 task.getProcessCode(), task.getShiftOrder(),
                                 decision.getActualCloseOutShiftOrder(), decision.getIntervalShiftCount(),
                                 decision.getRecoveryShiftOrder());
+                        BigDecimal priorityBaseDemandQty = ScheduleDemandOnlyQuantityPolicy.enabled(task)
+                                ? this.nvl(task.getCurrentShiftDemandQty())
+                                : ScheduleDemandWindowSupport.resolveBasePriorityDemandQty(task);
                         context.appendShiftProcessLog(task.getShiftOrder(),
                                 ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
-                                "收尾禁排与库存覆盖：{0}代码={1}，班次={2}，覆盖命中={3}，窗口班数={4}，逐班需求={5}，窗口需求={6}米，班初库存={7}米，两班基础缺口={8}米，禁排缺口={9}米，未排原因={10}。",
+                                "收尾禁排与库存覆盖：{0}代码={1}，班次={2}，覆盖命中={3}，窗口班数={4}，逐班需求={5}，窗口需求={6}米，班初库存={7}米，优先基础缺口={8}米，禁排缺口={9}米，未排原因={10}。",
                                 productName, task.getProcessCode(), task.getShiftOrder(),
                                 task.getStockCoverageCovered(),
                                 task.getStockCoverageWindow() == null
@@ -850,12 +826,12 @@ public final class ExtrusionProcessLogRenderer<
                                 task.getStockCoverageWindow() == null
                                         ? null : task.getStockCoverageWindow().getDemandQtyByOffset(),
                                 task.getStockCoverageDemandQty(), task.getRollingStockQty(),
-                                this.nvl(task.getCurrentShiftDemandQty()).add(this.nvl(task.getNextShiftDemandQty()))
-                                        .subtract(this.nvl(task.getRollingStockQty())).max(BigDecimal.ZERO),
+                                priorityBaseDemandQty.subtract(this.nvl(task.getRollingStockQty())).max(BigDecimal.ZERO),
                                 task.getPostTailBlockedQty(), task.getUnplannedReasonCode());
                     } else if (this.isTwoShiftStockCoveredTask(task)) {
-                        int coverageShiftCount = task.getStockCoverageWindow() == null
-                                || task.getStockCoverageWindow().getShiftCount() == null ? 2
+                        BigDecimal coverageShiftCount = task.getStockCoverageWindow() == null
+                                || task.getStockCoverageWindow().getShiftCount() == null
+                                ? BigDecimal.valueOf(2)
                                 : task.getStockCoverageWindow().getShiftCount();
                         BigDecimal coverageDemandQty = this.domainAdapter.resolveStockCoverageDemandQty(task);
                         if (context.isTwoPhaseEnabled() && (this.nvl(task.getBaseRequestQty()).signum() > 0
@@ -863,7 +839,7 @@ public final class ExtrusionProcessLogRenderer<
                             context.appendShiftProcessLog(task.getShiftOrder(),
                                     ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
                                     "库存覆盖判定：" + productName
-                                            + "代码={0}，班次={1}，{2}={3}米，滚动库存={4}米，配置窗口已覆盖；两班基础请求={5}米，备库目标={6}米，按阶段和资源条件分配。",
+                                            + "代码={0}，班次={1}，{2}={3}米，滚动库存={4}米，配置窗口已覆盖；优先基础请求={5}米，备库目标={6}米，按阶段和资源条件分配。",
                                     task.getProcessCode(), task.getShiftOrder(),
                                     this.commonLogFormatter.resolveStockCoverageProcessDemandLabel(coverageShiftCount),
                                     coverageDemandQty, task.getRollingStockQty(),
@@ -908,34 +884,67 @@ public final class ExtrusionProcessLogRenderer<
         BigDecimal targetRequestQty = this.nvl(task.getTargetRequestQty());
         String codeLabel = this.domainAdapter.planConclusionCodeLabel();
         if (planQty.signum() > 0) {
-            if (this.nvl(task.getExtraAssignQty()).signum() <= 0) {
+            if (this.nvl(task.getExtraAssignQty()).signum() <= 0
+                    && this.nvl(task.getExtraAdvanceQty()).signum() <= 0) {
                 return;
             }
             context.appendShiftProcessLog(task.getShiftOrder(), ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
-                    "计划结论：" + codeLabel + "={0}，班次={1}，基础实排={2}米，备库实排={3}米，机台={4}，本班计划量={5}米。",
+                    "计划结论：" + codeLabel + "={0}，班次={1}，基础实排={2}米，备库实排={3}米，提前合并={4}米，机台={5}，本班计划量={6}米。",
                     task.getProcessCode(), task.getShiftOrder(), this.nvl(task.getBaseAssignQty()),
-                    this.nvl(task.getExtraAssignQty()), StrUtil.blankToDefault(task.getMachineCode(), "-"), planQty);
+                    this.nvl(task.getExtraAssignQty()), this.nvl(task.getExtraAdvanceQty()),
+                    StrUtil.blankToDefault(task.getMachineCode(), "-"), planQty);
             return;
         }
-        if (targetRequestQty.signum() <= 0) {
+        boolean coverageMiss = this.isStockCoverageMissTask(task);
+        if (targetRequestQty.signum() <= 0 && !coverageMiss) {
             return;
         }
-        String baseReason = baseRequestQty.signum() > 0
-                ? "基础请求" + baseRequestQty.toPlainString() + "米未承接"
-                : "当班" + this.nvl(task.getCurrentShiftDemandQty()).toPlainString()
-                + "米+下班" + this.nvl(task.getNextShiftDemandQty()).toPlainString()
-                + "米≤班初库存" + this.nvl(task.getRollingStockQty()).toPlainString() + "米";
+        String baseReason = this.resolveZeroPlanBaseReason(task, baseRequestQty);
         String i18nPrefix = this.domainAdapter.twoPhaseReasonI18nPrefix();
         String extraReason = task.getTwoPhaseReasonCodes() == null ? "" : task.getTwoPhaseReasonCodes().stream()
                 .map(reason -> I18nUtil.getMessage(i18nPrefix + reason))
                 .distinct().collect(Collectors.joining("；"));
         if (StrUtil.isBlank(extraReason)) {
-            extraReason = "未记录具体原因";
+            Object disabledSwitch = context != null && context.getQualitySummary() != null
+                    && task.getShiftOrder() != null
+                    ? context.getQualitySummary().get(
+                    ScheduleExtraCreateDomainPolicy.disabledShiftSummaryKey(task.getShiftOrder()))
+                    : null;
+            if (disabledSwitch != null
+                    && baseRequestQty.signum() == 0
+                    && (task.getExtraPolicy() == null || task.getExtraPolicy() == ScheduleExtraPolicy.ALLOW)) {
+                extraReason = "纯备库新行开关" + disabledSwitch + "已关闭，未创建独立备库行";
+            } else {
+                extraReason = "未记录具体原因";
+            }
         }
         context.appendShiftProcessLog(task.getShiftOrder(), ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
                 "计划结论：" + codeLabel + "={0}，班次={1}，基础请求={2}米（{3}），备库目标={4}米，"
                         + "本班计划量=0米；不排原因：{5}。",
                 task.getProcessCode(), task.getShiftOrder(), baseRequestQty, baseReason, targetRequestQty, extraReason);
+    }
+
+    /**
+     * 构造零计划任务在计划结论中的基础请求判定说明。
+     *
+     * @param task           当前任务
+     * @param baseRequestQty 基础请求量
+     * @return 基础请求判定说明
+     */
+    private String resolveZeroPlanBaseReason(T task, BigDecimal baseRequestQty) {
+        if (baseRequestQty.signum() > 0) {
+            return "基础请求" + baseRequestQty.toPlainString() + "米未承接";
+        }
+        String stockText = this.nvl(task.getRollingStockQty()).toPlainString();
+        if (task.getBasePriorityDemandQty() != null) {
+            BigDecimal priorityShifts = task.getBasePriorityShiftCount() == null
+                    ? BigDecimal.valueOf(2) : task.getBasePriorityShiftCount();
+            return "优先分配" + priorityShifts.stripTrailingZeros().toPlainString() + "班需求"
+                    + this.nvl(task.getBasePriorityDemandQty()).toPlainString() + "米≤班初库存" + stockText + "米";
+        }
+        return "当班" + this.nvl(task.getCurrentShiftDemandQty()).toPlainString()
+                + "米+下班" + this.nvl(task.getNextShiftDemandQty()).toPlainString()
+                + "米≤班初库存" + stockText + "米";
     }
 
     /**
@@ -956,8 +965,8 @@ public final class ExtrusionProcessLogRenderer<
      */
     private void appendStockCoverageMissLog(C context, T task) {
         ScheduleStockCoverageWindowModel window = task.getStockCoverageWindow();
-        int coverageShiftCount = window == null || window.getShiftCount() == null
-                ? 2 : window.getShiftCount();
+        BigDecimal coverageShiftCount = window == null || window.getShiftCount() == null
+                ? BigDecimal.valueOf(2) : window.getShiftCount();
         Map<Integer, BigDecimal> demandQtyByOffset;
         if (window == null) {
             demandQtyByOffset = new LinkedHashMap<>();
@@ -978,8 +987,8 @@ public final class ExtrusionProcessLogRenderer<
                 ? "两班兼容窗口" : window.getParamCode();
         int extrapolatedStartOffset = window == null || window.getExtrapolatedStartOffset() == null
                 ? -1 : window.getExtrapolatedStartOffset();
-        int extrapolatedShiftCount = window == null || window.getExtrapolatedShiftCount() == null
-                ? 0 : window.getExtrapolatedShiftCount();
+        BigDecimal extrapolatedShiftCount = window == null || window.getExtrapolatedShiftCount() == null
+                ? BigDecimal.ZERO : window.getExtrapolatedShiftCount();
         BigDecimal extrapolatedDemandQty = window == null
                 ? BigDecimal.ZERO : this.nvl(window.getExtrapolatedDemandQtyPerShift());
         context.appendShiftProcessLog(task.getShiftOrder(), ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
@@ -987,8 +996,10 @@ public final class ExtrusionProcessLogRenderer<
                         + "代码={0}，班次={1}，参数={2}，覆盖班数={3}，逐班需求偏移量={4}，"
                         + "CLASS8后外推起始偏移={5}、班数={6}、单班={7}米，窗口需求合计={8}米，"
                         + "班初滚动库存={9}米，库存缺口={10}米；两班需求={11}米、两班库存差={12}米、两班覆盖={13}。",
-                task.getProcessCode(), task.getShiftOrder(), paramCode, coverageShiftCount,
-                demandQtyByOffset, extrapolatedStartOffset, extrapolatedShiftCount, extrapolatedDemandQty,
+                task.getProcessCode(), task.getShiftOrder(), paramCode,
+                coverageShiftCount.stripTrailingZeros().toPlainString(),
+                demandQtyByOffset, extrapolatedStartOffset,
+                extrapolatedShiftCount.stripTrailingZeros().toPlainString(), extrapolatedDemandQty,
                 coverageDemandQty, rollingStockQty, stockGapQty, twoShiftDemandQty, twoShiftStockGapQty,
                 twoShiftStockGapQty.compareTo(BigDecimal.ZERO) <= 0);
     }
@@ -1001,19 +1012,43 @@ public final class ExtrusionProcessLogRenderer<
      */
     private void appendDisabledExtraCreateLog(C context, T task) {
         if (!context.isTwoPhaseEnabled() || task.getBaseRequestQty() == null
-                || task.getBaseRequestQty().signum() != 0 || task.getTargetRequestQty() == null
-                || task.getTargetRequestQty().signum() <= 0 || context.getQualitySummary() == null) {
+                || task.getBaseRequestQty().signum() != 0 || context.getQualitySummary() == null
+                || (task.getExtraPolicy() != null && task.getExtraPolicy() != ScheduleExtraPolicy.ALLOW)
+                || this.nvl(task.getPlanQty()).signum() != 0) {
+            return;
+        }
+        boolean hasTarget = task.getTargetRequestQty() != null && task.getTargetRequestQty().signum() > 0;
+        BigDecimal coverageGap = this.nvl(task.getStockCoverageDemandQty())
+                .subtract(this.nvl(task.getRollingStockQty()));
+        boolean hasCoverageMiss = Boolean.FALSE.equals(task.getStockCoverageCovered())
+                && coverageGap.signum() > 0;
+        if (!hasTarget && !hasCoverageMiss) {
+            return;
+        }
+        if (task.getShiftOrder() == null) {
             return;
         }
         Object disabledSwitch = context.getQualitySummary()
-                .get("extraCreateDisabledShift" + task.getShiftOrder());
+                .get(ScheduleExtraCreateDomainPolicy.disabledShiftSummaryKey(task.getShiftOrder()));
         if (disabledSwitch == null) {
+            return;
+        }
+        if (hasTarget) {
+            context.appendShiftProcessLog(task.getShiftOrder(), ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
+                    "两阶段备库判定：" + this.domainAdapter.productName()
+                            + "代码={0}，基础请求为0米，备库目标={1}米；纯备库新行开关{2}未启用，未创建独立备库行。",
+                    task.getProcessCode(), task.getTargetRequestQty(), disabledSwitch);
+            return;
+        }
+        String loggedKey = ScheduleExtraCreateDomainPolicy.disabledLoggedSummaryKey(
+                task.getShiftOrder(), task.getBusinessKey());
+        if (Boolean.TRUE.equals(context.getQualitySummary().get(loggedKey))) {
             return;
         }
         context.appendShiftProcessLog(task.getShiftOrder(), ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
                 "两阶段备库判定：" + this.domainAdapter.productName()
-                        + "代码={0}，基础请求为0米，备库目标={1}米；纯备库新行开关{2}未启用，未创建独立备库行。",
-                task.getProcessCode(), task.getTargetRequestQty(), disabledSwitch);
+                        + "代码={0}，基础请求为0米，未覆盖起排缺口={1}米；纯备库新行开关{2}未启用，未创建独立备库行。",
+                task.getProcessCode(), coverageGap, disabledSwitch);
     }
 
     /**
@@ -1325,8 +1360,9 @@ public final class ExtrusionProcessLogRenderer<
                 && Boolean.TRUE.equals(this.domainAdapter.resolveStockCoverageCovered(task))) {
             BigDecimal coverageDemandQty = this.nvl(this.domainAdapter.resolveStockCoverageDemandQty(task));
             String coverageRelation = coverageDemandQty.compareTo(rollingStockQty) < 0 ? "<" : "=";
-            int coverageShiftCount = task.getStockCoverageWindow() == null
-                    || task.getStockCoverageWindow().getShiftCount() == null ? 2
+            BigDecimal coverageShiftCount = task.getStockCoverageWindow() == null
+                    || task.getStockCoverageWindow().getShiftCount() == null
+                    ? BigDecimal.valueOf(2)
                     : task.getStockCoverageWindow().getShiftCount();
             String conclusion = task.getBaseRequestQty() != null
                     && (this.nvl(task.getBaseRequestQty()).signum() > 0
@@ -1371,7 +1407,7 @@ public final class ExtrusionProcessLogRenderer<
      * @param guardShiftCount 库存保证班数
      * @return 可展示的库存保证班数
      */
-    private String displayGuardShiftCount(Integer guardShiftCount) {
+    private String displayGuardShiftCount(BigDecimal guardShiftCount) {
         return this.commonLogFormatter.displayGuardShiftCount(guardShiftCount);
     }
 
@@ -1405,7 +1441,7 @@ public final class ExtrusionProcessLogRenderer<
      * @return 合计及按班次顺序排列的明细
      */
     private String displayGuardWindow(Map<Integer, BigDecimal> windowQtyMap, Integer currentFormingShiftOrder,
-                                      Integer effectiveGuardShiftCount) {
+                                      BigDecimal effectiveGuardShiftCount) {
         return this.commonLogFormatter.displayGuardWindow(windowQtyMap, currentFormingShiftOrder,
                 effectiveGuardShiftCount);
     }

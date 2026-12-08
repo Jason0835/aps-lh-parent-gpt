@@ -38,9 +38,9 @@ public class ScheduleExtraCreateWindowProof {
      */
     private Integer currentFormingLogicalShiftOrder;
     /**
-     * 实际采用的库存保证班数，供解释核对。
+     * 实际采用的库存保证班数（支持小数），供解释核对。
      */
-    private Integer guardShiftCount;
+    private BigDecimal guardShiftCount;
     /**
      * 静态白名单核对的口型编码。
      */

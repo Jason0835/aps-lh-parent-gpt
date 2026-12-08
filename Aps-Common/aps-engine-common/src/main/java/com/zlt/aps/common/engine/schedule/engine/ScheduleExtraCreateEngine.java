@@ -3,6 +3,7 @@ package com.zlt.aps.common.engine.schedule.engine;
 import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -22,6 +23,19 @@ public final class ScheduleExtraCreateEngine<C, T extends ScheduleTaskDraftModel
      * @throws RuntimeException 不可恢复故障、取消或恢复证明失败时向原任务失败链传播
      */
     public void create(C context, int shiftOrder, ScheduleExtraCreatePolicy<C, T> policy) {
+        this.create(context, shiftOrder, policy, null);
+    }
+
+    /**
+     * 按候选过滤谓词执行单轮备库新行编排（支持 2A 单机台与 2B 其余规格分批建行）。
+     *
+     * @param context         主上下文
+     * @param shiftOrder      当前班
+     * @param policy          领域端口，null表示尚未接入
+     * @param candidateFilter 候选过滤谓词（null 表示不过滤）
+     */
+    public void create(C context, int shiftOrder, ScheduleExtraCreatePolicy<C, T> policy,
+                       Predicate<T> candidateFilter) {
         if (policy == null) {
             return;
         }
@@ -31,7 +45,10 @@ public final class ScheduleExtraCreateEngine<C, T extends ScheduleTaskDraftModel
         }
         // 无正请求时仍执行取消检查和不变量校验，外层班末关账照常执行。
         policy.assertActive(context, shiftOrder);
-        if (!policy.requiresWorkspace(context, shiftOrder)) {
+        boolean requiresWorkspace = candidateFilter == null
+                ? policy.requiresWorkspace(context, shiftOrder)
+                : policy.requiresWorkspace(context, shiftOrder, candidateFilter);
+        if (!requiresWorkspace) {
             policy.assertActive(context, shiftOrder);
             policy.validate(context);
             policy.recordSkipped(context, shiftOrder, Collections.emptyList());
@@ -43,9 +60,14 @@ public final class ScheduleExtraCreateEngine<C, T extends ScheduleTaskDraftModel
         }
         List<ScheduleExtraCreateSkipReason> skippedList = new ArrayList<>();
         try {
-            List<T> tasks = new ArrayList<>(policy.candidates(workspace, shiftOrder));
+            List<T> rawCandidates = candidateFilter == null
+                    ? policy.candidates(workspace, shiftOrder)
+                    : policy.candidates(workspace, shiftOrder, candidateFilter);
+            List<T> tasks = new ArrayList<>(rawCandidates);
             tasks.removeIf(Objects::isNull);
-            tasks.sort(Comparator.<T, Integer>comparing(ScheduleTaskDraftModel::getExtraPrioritySnapshot,
+            tasks.sort(Comparator.<T, Boolean>comparing(ScheduleTwoPhaseTaskOrder::isSingleMachineRestricted,
+                            Comparator.reverseOrder())
+                    .thenComparing(ScheduleTaskDraftModel::getExtraPrioritySnapshot,
                             Comparator.nullsLast(Integer::compareTo))
                     .thenComparing(ScheduleTaskDraftModel::getSupplyHours, Comparator.nullsLast(BigDecimal::compareTo))
                     .thenComparing(ScheduleTaskDraftModel::getTargetRequestQty, Comparator.nullsLast(Comparator.reverseOrder()))

@@ -2,6 +2,7 @@ package com.zlt.aps.common.engine.schedule.engine;
 
 import com.ruoyi.common.i18n.utils.I18nUtil;
 import com.zlt.aps.common.core.utils.BigDecimalUtils;
+import com.zlt.aps.common.engine.schedule.ScheduleProcessLogSection;
 import com.zlt.aps.common.engine.schedule.ScheduleTaskNode;
 
 import java.math.BigDecimal;
@@ -10,10 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
-import java.util.function.BiConsumer;
-import java.util.function.BiFunction;
-import java.util.function.BiPredicate;
-import java.util.function.Function;
+import java.util.function.*;
 import java.util.stream.Collectors;
 
 /**
@@ -31,6 +29,7 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
     private final BiPredicate<C, ScheduleExtraCreateCandidateEvaluation<T>> appender;
     private final BiConsumer<C, T> skipRecorder;
     private final BiConsumer<C, List<ScheduleExtraCreateSkipReason>> skipDetailRecorder;
+    private final BiConsumer<C, List<T>> candidatePreparer;
 
     /**
      * @param enabledKey         本模块已冻结的工厂开关
@@ -47,6 +46,26 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
                                            BiPredicate<C, ScheduleExtraCreateCandidateEvaluation<T>> appender,
                                            BiConsumer<C, T> skipRecorder,
                                            BiConsumer<C, List<ScheduleExtraCreateSkipReason>> skipDetailRecorder) {
+        this(enabledKey, copier, publisher, evaluator, appender, skipRecorder, skipDetailRecorder, null);
+    }
+
+    /**
+     * @param enabledKey         本模块已冻结的工厂开关
+     * @param copier             领域工作区复制器
+     * @param publisher          已验证工作区发布器
+     * @param evaluator          逐机隔离试算器
+     * @param appender           最新状态复核及即时挂链器
+     * @param skipRecorder       本模块国际化拒绝日志
+     * @param skipDetailRecorder 本模块逐机未建行原因日志
+     * @param candidatePreparer  候选返回前运行态静态评估回调（可为空）
+     */
+    public ScheduleExtraCreateDomainPolicy(String enabledKey, Function<C, C> copier,
+                                           BiConsumer<C, C> publisher,
+                                           BiFunction<C, T, List<ScheduleExtraCreateCandidateEvaluation<T>>> evaluator,
+                                           BiPredicate<C, ScheduleExtraCreateCandidateEvaluation<T>> appender,
+                                           BiConsumer<C, T> skipRecorder,
+                                           BiConsumer<C, List<ScheduleExtraCreateSkipReason>> skipDetailRecorder,
+                                           BiConsumer<C, List<T>> candidatePreparer) {
         this.enabledKey = enabledKey;
         this.copier = copier;
         this.publisher = publisher;
@@ -54,6 +73,7 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
         this.appender = appender;
         this.skipRecorder = skipRecorder;
         this.skipDetailRecorder = skipDetailRecorder;
+        this.candidatePreparer = candidatePreparer;
     }
 
     /**
@@ -66,11 +86,68 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
     }
 
     /**
+     * 生成指定班次纯备库新行开关关闭标记的质量摘要键。
+     *
+     * @param shiftOrder 班次顺序
+     * @return 质量摘要键
+     */
+    public static String disabledShiftSummaryKey(int shiftOrder) {
+        return "extraCreateDisabledShift" + shiftOrder;
+    }
+
+    /**
+     * 生成指定任务未覆盖起排缺口已登记关闭日志的质量摘要去重键。
+     *
+     * @param shiftOrder  班次顺序
+     * @param businessKey 任务业务键
+     * @return 质量摘要去重键
+     */
+    public static String disabledLoggedSummaryKey(int shiftOrder, String businessKey) {
+        return "extraCreateDisabledLogged:" + shiftOrder + ":" + businessKey;
+    }
+
+    /**
      * @param context 上下文 @param shiftOrder 班次；记录关闭状态供批次解释核对
      */
     @Override
     public void disabled(C context, int shiftOrder) {
-        context.getQualitySummary().put("extraCreateDisabledShift" + shiftOrder, this.enabledKey);
+        if (context == null || context.getQualitySummary() == null) {
+            return;
+        }
+        Object previous = context.getQualitySummary()
+                .putIfAbsent(disabledShiftSummaryKey(shiftOrder), this.enabledKey);
+        if (previous != null || context.getTaskDraftList() == null) {
+            return;
+        }
+        for (T task : context.getTaskDraftList()) {
+            if (!this.isDisabledCoverageMissCandidate(task, shiftOrder)) {
+                continue;
+            }
+            BigDecimal coverageDemand = BigDecimalUtils.valueOf(task.getStockCoverageDemandQty());
+            BigDecimal rollingStock = BigDecimalUtils.valueOf(task.getRollingStockQty());
+            BigDecimal coverageGap = coverageDemand.subtract(rollingStock);
+            if (coverageGap.signum() <= 0) {
+                continue;
+            }
+            context.getQualitySummary().put(disabledLoggedSummaryKey(shiftOrder, task.getBusinessKey()), Boolean.TRUE);
+            context.appendShiftProcessLog(shiftOrder, ScheduleProcessLogSection.PLAN_QTY_CALCULATION,
+                    "两阶段备库判定：规格={0}，班次={1}，基础请求为0米，未覆盖起排缺口={2}米，"
+                            + "覆盖窗口需求={3}米，班初滚动库存={4}米；纯备库新行开关{5}已关闭，未创建独立备库行。",
+                    task.getProcessCode(), shiftOrder, coverageGap, coverageDemand, rollingStock, this.enabledKey);
+        }
+    }
+
+    private boolean isDisabledCoverageMissCandidate(T task, int shiftOrder) {
+        return task != null
+                && Objects.equals(task.getShiftOrder(), shiftOrder)
+                && !Boolean.TRUE.equals(task.getSourceExplainTask())
+                && (task.getSettlementMode() == null || task.getSettlementMode() == ScheduleSettlementMode.NORMAL)
+                && task.getExtraPolicy() == ScheduleExtraPolicy.ALLOW
+                && BigDecimalUtils.valueOf(task.getPlanQty()).signum() == 0
+                && BigDecimalUtils.valueOf(task.getBaseRequestQty()).signum() == 0
+                && BigDecimalUtils.valueOf(task.getBaseRemaining()).signum() == 0
+                && BigDecimalUtils.valueOf(task.getTargetRequestQty()).signum() <= 0
+                && Boolean.FALSE.equals(task.getStockCoverageCovered());
     }
 
     /**
@@ -91,20 +168,26 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
      */
     @Override
     public boolean requiresWorkspace(C context, int shiftOrder) {
+        return this.requiresWorkspace(context, shiftOrder, null);
+    }
+
+    @Override
+    public boolean requiresWorkspace(C context, int shiftOrder, Predicate<T> candidateFilter) {
         return context.getTaskDraftList().stream()
-                .filter(task -> this.isPreliminaryCandidate(context, task, shiftOrder))
+                .filter(task -> this.isPreliminaryCandidate(context, task, shiftOrder, candidateFilter))
                 .anyMatch(task -> ScheduleExtraCreateWindowSupport.resolveRequest(context, task).signum() > 0);
     }
 
     /**
      * 复用预检和正式候选的静态条件，保证两条路径的任务范围一致。
      *
-     * @param context    排程上下文
-     * @param task       候选任务
-     * @param shiftOrder 当前班次
+     * @param context         排程上下文
+     * @param task            候选任务
+     * @param shiftOrder      当前班次
+     * @param candidateFilter 候选过滤谓词（null 表示不过滤）
      * @return 是否符合净请求计算前的条件
      */
-    private boolean isPreliminaryCandidate(C context, T task, int shiftOrder) {
+    private boolean isPreliminaryCandidate(C context, T task, int shiftOrder, Predicate<T> candidateFilter) {
         return task != null && Objects.equals(task.getShiftOrder(), shiftOrder)
                 && !Boolean.TRUE.equals(task.getSourceExplainTask())
                 && task.getSettlementMode() == ScheduleSettlementMode.NORMAL
@@ -112,7 +195,8 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
                 && BigDecimalUtils.valueOf(task.getPlanQty()).signum() == 0
                 && BigDecimalUtils.valueOf(task.getBaseRequestQty()).signum() == 0
                 && BigDecimalUtils.valueOf(task.getBaseRemaining()).signum() == 0
-                && context.getPlanTaskGroupMap().containsKey(task.getPlanGroupKey());
+                && context.getPlanTaskGroupMap().containsKey(task.getPlanGroupKey())
+                && (candidateFilter == null || candidateFilter.test(task));
     }
 
     /**
@@ -120,11 +204,26 @@ public final class ScheduleExtraCreateDomainPolicy<C extends ScheduleContextMode
      */
     @Override
     public List<T> candidates(C workspace, int shiftOrder) {
-        return workspace.getTaskDraftList().stream()
-                .filter(task -> this.isPreliminaryCandidate(workspace, task, shiftOrder))
+        return this.candidates(workspace, shiftOrder, null);
+    }
+
+    @Override
+    public List<T> candidates(C workspace, int shiftOrder, Predicate<T> candidateFilter) {
+        List<T> candidateList = workspace.getTaskDraftList().stream()
+                .filter(task -> this.isPreliminaryCandidate(workspace, task, shiftOrder, candidateFilter))
                 // 普通库存覆盖只抑制普通生产；独立新行按批准窗口重建净请求，不能读取其已清零的目标。
                 .filter(task -> this.rebuildCandidateRequest(workspace, task))
                 .collect(Collectors.toList());
+        if (this.candidatePreparer != null && !candidateList.isEmpty()) {
+            List<T> unassessedCandidates = candidateList.stream()
+                    .filter(Objects::nonNull)
+                    .filter(task -> task.getSingleMachineRestricted() == null)
+                    .collect(Collectors.toList());
+            if (!unassessedCandidates.isEmpty()) {
+                this.candidatePreparer.accept(workspace, unassessedCandidates);
+            }
+        }
+        return candidateList;
     }
 
     /**

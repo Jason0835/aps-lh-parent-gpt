@@ -46,6 +46,20 @@ public final class StructureSwitchSelectionTimePolicy {
      */
     public static String validate(LhScheduleContext context, SkuScheduleDTO sku,
             NewSpecMachineAvailabilityPlan availability) {
+        return validate(context, sku, availability, false);
+    }
+
+    /**
+     * 核对冻结首检及供胚来源，末位空机复核只允许放宽比较时差。
+     *
+     * @param context 本批上下文
+     * @param sku 提前生产候选
+     * @param availability 当前机台完整时间轴
+     * @param idleWaitReview 已开产后结构末位空机复核标识
+     * @return 拒绝原因，通过时为空
+     */
+    public static String validate(LhScheduleContext context, SkuScheduleDTO sku,
+            NewSpecMachineAvailabilityPlan availability, boolean idleWaitReview) {
         CxEmbryoLhTime source = StructureSwitchSchedulingPolicy.resolveSource(context, sku);
         if (Objects.isNull(source) || Objects.isNull(availability) || !availability.isAvailable()) {
             return null;
@@ -73,7 +87,7 @@ public final class StructureSwitchSelectionTimePolicy {
             return decision.getReason();
         }
         return validate(context, source, availability.getSkuSelectionStartTime(), shift,
-                sku.getMaterialCode(), sku.getProductStatus(), availability.getMachine().getMachineCode(), decision);
+                sku.getMaterialCode(), sku.getProductStatus(), availability.getMachine().getMachineCode(), decision, idleWaitReview);
     }
 
     /**
@@ -93,7 +107,7 @@ public final class StructureSwitchSelectionTimePolicy {
             Date selectionInspectionStartTime, LhShiftConfigVO shift, String materialCode,
             String productStatus, String machineCode) {
         return validate(context, source, selectionInspectionStartTime, shift, materialCode,
-                productStatus, machineCode, null);
+                productStatus, machineCode, null, false);
     }
 
     /**
@@ -107,11 +121,13 @@ public final class StructureSwitchSelectionTimePolicy {
      * @param productStatus 产品状态
      * @param machineCode 运行态机台
      * @param decision 候选规则首班判定
+     * @param idleWaitReview 是否为末个名额的空机复核
      * @return 拒绝原因，通过时为空
      */
     private static String validate(LhScheduleContext context, CxEmbryoLhTime source,
             Date selectionInspectionStartTime, LhShiftConfigVO shift, String materialCode,
-            String productStatus, String machineCode, StructureSwitchFirstShiftDecision decision) {
+            String productStatus, String machineCode, StructureSwitchFirstShiftDecision decision,
+            boolean idleWaitReview) {
         if (!StructureSwitchSchedulingPolicy.isEnabled(context) || Objects.isNull(source)
                 || Objects.isNull(source.getEarliestLhTime()) || Objects.isNull(shift)
                 || Objects.isNull(selectionInspectionStartTime)) {
@@ -167,7 +183,11 @@ public final class StructureSwitchSelectionTimePolicy {
                 context.getFactoryCode(), context.getBatchNo(), source.getId(), materialCode, productStatus,
                 machineCode, shift.getShiftIndex(), anchor, source.getIsWaitNotify(), source.getEarliestLhTime(),
                 offsetHours, selectionInspectionStartTime, gapMillis, threshold, allowed);
-        if (allowed) {
+        if (!allowed && idleWaitReview) {
+            log.info("后结构末位空机复核供胚等待差, batchNo={}, sku={}, machine={}, shift={}, gapMillis={}",
+                    context.getBatchNo(), materialCode, machineCode, shift.getShiftIndex(), gapMillis);
+        }
+        if (allowed || idleWaitReview) {
             return null;
         }
         return MessageFormat.format(I18nUtil.getMessage("ui.lh.structureSwitch.embryoTimeGapExceeded"),

@@ -169,6 +169,9 @@ public final class ScheduleTwoPhaseRequestPreparer {
         if (Boolean.TRUE.equals(task.getFutureShutdownSupplementTask())) {
             forbids.add(ScheduleExtraPolicy.FORBID_FUTURE_SUPPLEMENT);
         }
+        if (ScheduleDemandOnlyQuantityPolicy.enabled(task)) {
+            forbids.add(ScheduleExtraPolicy.FORBID_DEMAND_ONLY);
+        }
         task.setExtraPolicy(ScheduleExtraPolicy.primary(forbids));
         forbids.forEach(policy -> this.quantities.addReason(task, policy.name()));
         if (blocked) {
@@ -202,8 +205,9 @@ public final class ScheduleTwoPhaseRequestPreparer {
             task.setQuantityStage(ScheduleQuantityStage.PRE_LOSS_REQUEST);
             return;
         }
-        // 规格标志只标识需求来源；新规格和实验规格也必须先满足基础需求，再竞争备库资源。
-        this.quantities.prepareNormalRequest(task, !shutdown);
+        // 组级特殊豁免仅在全组均为新规格/实验来源时生效；普通与混排组执行库存覆盖起排硬门禁。
+        boolean specialSpecExempt = ScheduleDemandWindowSupport.isSpecialSpecCoverageExempt(task);
+        this.quantities.prepareNormalRequest(task, !shutdown && !specialSpecExempt);
     }
 
     /**

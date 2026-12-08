@@ -20,6 +20,10 @@ import com.zlt.aps.lh.engine.strategy.support.NewSpecMachineAvailabilityPlan;
 import com.zlt.aps.lh.engine.strategy.support.DailyNewSpecCandidate;
 import com.zlt.aps.lh.engine.strategy.support.NewSpecCandidateAttemptService;
 import com.zlt.aps.lh.engine.strategy.support.StructureMachineLimitDecision;
+import com.zlt.aps.lh.engine.strategy.support.StructureLimitRejectionCode;
+import com.zlt.aps.lh.util.ShiftFieldUtil;
+import com.zlt.aps.lh.util.FirstInspectionAllocationUtil;
+import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.engine.strategy.IMachineMatchStrategy;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.MachineStatusUtil;
@@ -136,6 +140,8 @@ public class SpecifiedMachineProductionService {
                         ? assignment.getCandidate().getPoolDate() : assignment.getPoolDate(), null);
         if (Objects.nonNull(decision) && !decision.isAllowed()) {
             assignment.getCandidate().setLastFailure(decision.getReason());
+            assignment.getCandidate().setStructureWaitRejected(
+                    decision.getRejectionCode() == StructureLimitRejectionCode.WAITING_TIME);
             candidateAttemptService.logStructureMachineLimitDecision("指定组合提交复核", decision, assignment.getCandidate());
             return false;
         }
@@ -246,6 +252,11 @@ public class SpecifiedMachineProductionService {
                     assignmentPlan.getCandidate().setLastFailure("结构切换换模和换活字块合并次数超过实际班次或每日上限");
                     return 0;
                 }
+                if (assignmentPlan.getCandidate().isIdleWaitReview()
+                        && !this.hasReviewedProduction(context, assignmentPlan, beforeCount)) {
+                    assignmentPlan.getCandidate().setLastFailure("空机复核在竞争班次无正式生产量");
+                    return 0;
+                }
                 for (int index = beforeCount; index < context.getScheduleResultList().size(); index++) {
                     StructureSwitchSchedulingPolicy.bindResult(context, context.getScheduleResultList().get(index));
                 }
@@ -274,6 +285,29 @@ public class SpecifiedMachineProductionService {
             }
             return result;
         }
+    }
+
+    /**
+     * 逐行扣除本次实际首检，配对机台的左右侧按各自行的归属数量核对。
+     *
+     * @param context 本次原子提交的结果和首检分摊
+     * @param assignment 末位空机的冻结组合
+     * @param beforeCount 当前提交前的结果行数
+     * @return 当前班至少一行实际包含正常生产量时为真
+     */
+    private boolean hasReviewedProduction(LhScheduleContext context, NewSpecMachineAssignmentPlan assignment,
+            int beforeCount) {
+        int shift = assignment.getStructureSwitchShift().getShiftIndex();
+        for (int index = beforeCount; index < context.getScheduleResultList().size(); index++) {
+            LhScheduleResult result = context.getScheduleResultList().get(index);
+            Integer quantity = ShiftFieldUtil.getShiftPlanQty(result, shift);
+            int inspection = FirstInspectionAllocationUtil.toShiftQtyMap(context.getFirstInspectionResultPlanMap()
+                    .getOrDefault(result, assignment.getAvailabilityPlan().getFirstInspectionPlan())).getOrDefault(shift, 0);
+            if (quantity != null && quantity > inspection) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

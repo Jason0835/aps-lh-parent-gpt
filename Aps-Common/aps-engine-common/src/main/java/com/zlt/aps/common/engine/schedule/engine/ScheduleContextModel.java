@@ -204,6 +204,14 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
      * 当前来源日期轴CLASS1至CLASS8的成型日历快照；缺失不视为开放。
      */
     protected Map<Integer, Boolean> extraCreateFormingCalendarOpenMap = new LinkedHashMap<>();
+    /**
+     * 成型日历明确配置为停产的逻辑班次集合（与远端未维护日历行区分）。
+     */
+    protected Set<Integer> formingCalendarExplicitClosedShiftSet = new LinkedHashSet<>();
+    /**
+     * 是否已显式冻结成型日历停产班次集合（区分“全开无停产”与“未初始化”）。
+     */
+    protected boolean formingCalendarExplicitClosedInitialized;
     /** 成型需求为空时的国际化提示信息。 */
     protected String emptyFormingTaskMessage;
     /** 延后按最终展示顺序渲染的任务过程日志列表。 */
@@ -370,6 +378,9 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
         target.setShiftHoursMap(ScheduleWorkspaceCopyUtils.copyMap(this.shiftHoursMap));
         target.setExtraCreateFormingCalendarOpenMap(
                 ScheduleWorkspaceCopyUtils.copyMap(this.extraCreateFormingCalendarOpenMap));
+        target.setFormingCalendarExplicitClosedShiftSet(
+                ScheduleWorkspaceCopyUtils.copySet(this.formingCalendarExplicitClosedShiftSet));
+        target.setFormingCalendarExplicitClosedInitialized(this.formingCalendarExplicitClosedInitialized);
         target.setCompletedProcessSteps(new ArrayList<>(this.completedProcessSteps));
         target.setStartupShiftOrderSet(ScheduleWorkspaceCopyUtils.copySet(this.startupShiftOrderSet));
         target.setWorkCalendarStoppedShiftOrderSet(
@@ -1484,5 +1495,14 @@ public abstract class ScheduleContextModel<T extends ScheduleTaskDraftModel,
     /** 设置工艺损耗率规则列表，传入空值时兜底为空列表。 */
     public void setLossRuleList(List<ScheduleLossRuleModel> lossRuleList) {
         this.lossRuleList = lossRuleList == null ? new ArrayList<>() : lossRuleList;
+    }
+
+    /**
+     * 设置显式停产的成型逻辑班次集合，并同步标记该集合是否已由加载阶段显式冻结。
+     */
+    public void setFormingCalendarExplicitClosedShiftSet(Set<Integer> formingCalendarExplicitClosedShiftSet) {
+        this.formingCalendarExplicitClosedShiftSet = formingCalendarExplicitClosedShiftSet == null
+                ? new LinkedHashSet<>() : formingCalendarExplicitClosedShiftSet;
+        this.formingCalendarExplicitClosedInitialized = formingCalendarExplicitClosedShiftSet != null;
     }
 }

@@ -127,6 +127,7 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                 List<T> ledgerOrderedTaskList = new ArrayList<>(shiftTaskList);
                 long orderStartMs = System.currentTimeMillis();
                 policy.prepareTaskOrder(ledgerOrderedTaskList);
+                policy.refineTaskOrderWithContext(context, ledgerOrderedTaskList);
                 orderMs = System.currentTimeMillis() - orderStartMs;
                 List<T> remainingTaskList = ledgerOrderedTaskList.stream()
                         .filter(policy::isMachineAssignmentRequired)
@@ -176,12 +177,11 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                     policy.settleNonAssignedTaskToolLedger(context, nonAssignedTaskList.remove(0));
                 }
                 assignLoopMs = System.currentTimeMillis() - assignLoopStartMs;
-                // 分段计时：班内闲置产能填充或两阶段原地扩增
+                // 分段计时：非两阶段班内闲置产能填充与顺位优化（两阶段统一在下方 2A/2B/阶段3 编排）
                 long idleFillStartMs = System.currentTimeMillis();
-                if (context.isTwoPhaseEnabled()) {
-                    policy.expandExtraInPlace(shiftOrder, shiftTaskList, context);
-                } else {
+                if (!context.isTwoPhaseEnabled()) {
                     policy.fillCurrentShiftIdleCapacity(shiftOrder, shiftTaskMap, context);
+                    policy.optimizeShiftMachineChains(context, shiftOrder);
                 }
                 idleFillMs = System.currentTimeMillis() - idleFillStartMs;
                 if (inventoryClosedLoopEnabled && !context.isTwoPhaseEnabled()) {
@@ -191,14 +191,30 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                     closeInventoryMs = System.currentTimeMillis() - closeStartMs;
                 }
             }
-            // 分段计时：两阶段新行与班末关账（非两阶段恒为0）
+            // 分段计时：两阶段 原行扩增(2A 1台机 -> 2B 其余规格) -> 备库新建行(2A 1台机 -> 2B 其余规格) -> 阶段3(后续需求合并) -> 顺序优化 -> 唯一关账
             long extraCreateMs = 0L;
             if (context.isTwoPhaseEnabled()) {
-                // 空基础班也保留入口；新行成功必须先入链，再由唯一关账读取实际生产。
+                // 空基础班也保留入口；新行成功必须先入链，再由后续阶段和唯一关账读取实际生产。
                 long extraStartMs = System.currentTimeMillis();
-                new ScheduleExtraCreateEngine<C, T>().create(context, shiftOrder, policy.extraCreatePolicy());
-                // 新行工作区发布会替换上下文任务对象；关账和后续班次必须读取发布后的同一批任务。
+                ScheduleExtraCreateEngine<C, T> extraCreateEngine = new ScheduleExtraCreateEngine<>();
+                ScheduleExtraCreatePolicy<C, T> extraCreatePolicy = policy.extraCreatePolicy();
+                if (!shiftTaskList.isEmpty()) {
+                    policy.expandExtraInPlace(shiftOrder, shiftTaskList, context,
+                            ScheduleTwoPhaseTaskOrder::isSingleDepthMachine);
+                    policy.expandExtraInPlace(shiftOrder, shiftTaskList, context,
+                            task -> !ScheduleTwoPhaseTaskOrder.isSingleDepthMachine(task));
+                }
+                extraCreateEngine.create(context, shiftOrder, extraCreatePolicy,
+                        ScheduleTwoPhaseTaskOrder::isSingleDepthMachine);
+                // 新行工作区发布会替换上下文任务对象；后续阶段和关账必须读取发布后的同一批任务。
                 shiftTaskList = this.resolveTwoPhaseShiftTasks(context, shiftOrder);
+                extraCreateEngine.create(context, shiftOrder, extraCreatePolicy,
+                        task -> !ScheduleTwoPhaseTaskOrder.isSingleDepthMachine(task));
+                shiftTaskList = this.resolveTwoPhaseShiftTasks(context, shiftOrder);
+                if (!shiftTaskList.isEmpty()) {
+                    policy.advanceExistingSpecsFutureDemand(shiftOrder, shiftTaskList, context);
+                }
+                policy.optimizeShiftMachineChains(context, shiftOrder);
                 extraCreateMs = System.currentTimeMillis() - extraStartMs;
                 // 活动需求独立于生产行，空班也必须扣需求并形成后班开库存。
                 long closeStartMs = System.currentTimeMillis();
@@ -388,6 +404,11 @@ public final class MachineAssignmentEngine<C extends MachineAssignmentContext<T>
                                 task -> this.nvl(task.getPlanQty()), BigDecimal::add)));
         Set<String> productCodeSet = new java.util.LinkedHashSet<>(demandQtyMap.keySet());
         productCodeSet.addAll(assignedQtyMap.keySet());
+        shiftTaskList.stream()
+                .filter(Objects::nonNull)
+                .map(policy::getProductCode)
+                .filter(this::isNotBlank)
+                .forEach(productCodeSet::add);
         for (String productCode : productCodeSet) {
             BigDecimal rawBalance = runtimeStockMap.getOrDefault(productCode, BigDecimal.ZERO)
                     .add(assignedQtyMap.getOrDefault(productCode, BigDecimal.ZERO))

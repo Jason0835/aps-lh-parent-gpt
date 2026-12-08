@@ -318,6 +318,36 @@ public final class SchedulePhysicalShiftTimeUtils {
     }
 
     /**
+     * 将工厂本地墙上时间按工厂时区转换为精确时间点。
+     *
+     * @param localDateTime 工厂本地墙上时间（不携带时区）
+     * @param zoneId        工厂时区；为空时回退缺省越南时区
+     * @return 对应的精确时间点；输入为空时返回 null
+     */
+    public static Date toDate(LocalDateTime localDateTime, ZoneId zoneId) {
+        if (localDateTime == null) {
+            return null;
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        return Date.from(localDateTime.atZone(effectiveZoneId).toInstant());
+    }
+
+    /**
+     * 将精确时间点按工厂时区格式化为 {@code yyyy-MM-dd HH:mm:ss} 文本。
+     *
+     * @param dateTime 精确时间点
+     * @param zoneId   工厂时区；为空时回退缺省越南时区
+     * @return 工厂时区下的标准日期时间文本；输入为空时返回 null
+     */
+    public static String formatDateTime(Date dateTime, ZoneId zoneId) {
+        if (dateTime == null) {
+            return null;
+        }
+        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
+        return DATE_TIME_FORMATTER.format(dateTime.toInstant().atZone(effectiveZoneId));
+    }
+
+    /**
      * 格式化班次物理时间窗口供过程日志使用。
      *
      * @param shiftWindow 班次开始、结束时间数组
@@ -328,9 +358,7 @@ public final class SchedulePhysicalShiftTimeUtils {
         if (shiftWindow == null || shiftWindow.length < 2 || shiftWindow[0] == null || shiftWindow[1] == null) {
             return "未解析";
         }
-        ZoneId effectiveZoneId = zoneId == null ? ZoneId.of(DEFAULT_FACTORY_ZONE_ID) : zoneId;
-        return DATE_TIME_FORMATTER.format(shiftWindow[0].toInstant().atZone(effectiveZoneId)) + "~"
-                + DATE_TIME_FORMATTER.format(shiftWindow[1].toInstant().atZone(effectiveZoneId));
+        return formatDateTime(shiftWindow[0], zoneId) + "~" + formatDateTime(shiftWindow[1], zoneId);
     }
 
     /**

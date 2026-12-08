@@ -143,6 +143,17 @@ public class ScheduleConstraintCalculator {
     }
 
     /**
+     * 解析生效的收尾最小计划量（向上取整为整数米，0 表示不限制）。
+     *
+     * @param tailMinPlanQty 任务配置的收尾最小计划量
+     * @return 生效的收尾最小计划量（整数米）
+     */
+    public BigDecimal resolveEffectiveTailMinPlanQty(BigDecimal tailMinPlanQty) {
+        BigDecimal normalized = this.nonNegative(tailMinPlanQty);
+        return normalized.signum() > 0 ? normalized.setScale(0, RoundingMode.CEILING) : BigDecimal.ZERO;
+    }
+
+    /**
      * 计算两个相邻任务之间的切换产能。
      *
      * @param previousTask 前置任务；班次没有有效前置时可为空

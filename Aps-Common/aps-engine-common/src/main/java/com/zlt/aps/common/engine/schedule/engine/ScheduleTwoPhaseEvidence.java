@@ -87,6 +87,10 @@ public final class ScheduleTwoPhaseEvidence {
         evidence.put("baseProductionShiftKey", task.getBaseProductionShiftKey());
         evidence.put("actualProductionShiftKey", task.getActualProductionShiftKey());
         evidence.put("extraPrioritySnapshot", task.getExtraPrioritySnapshot());
+        evidence.put("singleMachineRestricted", task.getSingleMachineRestricted());
+        evidence.put("staticFeasibleMachineCount", task.getStaticFeasibleMachineCount());
+        evidence.put("singleMachineRestrictReason", task.getSingleMachineRestrictReason());
+        evidence.put("singleMachineRestrictMachineCode", task.getSingleMachineRestrictMachineCode());
         evidence.put("baseSortIndex", task.getBaseSortIndex());
         evidence.put("planCalcOrderIndex", task.getPlanCalcOrderIndex());
         evidence.put("currentShiftDemandQty", task.getCurrentShiftDemandQty());
@@ -105,6 +109,11 @@ public final class ScheduleTwoPhaseEvidence {
         evidence.put("baseRequired", task.getBaseRequired());
         evidence.put("baseAssignQty", task.getBaseAssignQty());
         evidence.put("extraAssignQty", task.getExtraAssignQty());
+        evidence.put("extraAdvanceQty", task.getExtraAdvanceQty());
+        evidence.put("extraAdvanceEndShift", task.getExtraAdvanceEndShift());
+        evidence.put("depthMachineCodeSet", task.getDepthMachineCodeSet() == null ? null
+                : new java.util.LinkedHashSet<>(task.getDepthMachineCodeSet()));
+        evidence.put("depthMachineQty", task.getDepthMachineQty());
         evidence.put("baseRemaining", task.getBaseRemaining());
         evidence.put("extraPotentialQty", task.getExtraPotentialQty());
         evidence.put("extraEligibleTask", task.getExtraEligibleTask());

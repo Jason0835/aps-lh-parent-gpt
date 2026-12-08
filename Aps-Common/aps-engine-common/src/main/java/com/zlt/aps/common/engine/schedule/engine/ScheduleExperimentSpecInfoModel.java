@@ -29,9 +29,9 @@ public class ScheduleExperimentSpecInfoModel {
     /** 实验规格提前生产班数来源。 */
     protected String advanceShiftCountSource;
     /** 基础备库班数。 */
-    protected Integer baseGuardShiftCount;
+    protected BigDecimal baseGuardShiftCount;
     /** 取最大值后的有效备库班数。 */
-    protected Integer effectiveGuardShiftCount;
+    protected BigDecimal effectiveGuardShiftCount;
     /** 备库窗口起始成型班次。 */
     protected Integer formingWindowStartClass;
     /** 备库窗口结束成型班次。 */

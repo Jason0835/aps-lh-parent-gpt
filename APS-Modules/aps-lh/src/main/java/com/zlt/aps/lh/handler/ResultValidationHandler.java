@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.handler;
 
+import com.zlt.aps.lh.engine.chain.validators.SkuConstructionValidator;
 import com.zlt.aps.lh.util.ActualMouldPlanSupport;
 
 import com.zlt.aps.lh.engine.strategy.support.FirstInspectionAllocationPlan;
@@ -261,6 +262,7 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             LhTemporaryFaultService.validateProductionWindows(context);
             this.applySpecifiedMouldCodes(context, outputSources);
             this.logFinalMouldChangePlanMouldCodes(context);
+            this.validateManufacturingNos(context);
             schedulePersistenceService.replaceScheduleAtomically(context);
 
             /*
@@ -281,6 +283,25 @@ public class ResultValidationHandler extends AbsScheduleStepHandler {
             scheduleEventPublisher.publish(ScheduleEvent.completed(context));
         } finally {
             clearScheduleOrderCounter(scheduleOrderBusinessKey);
+        }
+    }
+
+    /**
+     * 核对最终待保存结果的制造号，覆盖未参与月计划前置校验的独立调整需求。
+     *
+     * @param context 本轮自动排程上下文
+     * @throws ScheduleException 存在制造号缺失的结果行时阻断目标日批次替换
+     */
+    private void validateManufacturingNos(LhScheduleContext context) {
+        Set<String> missingManufacturingNos = context.getScheduleResultList().stream()
+                .filter(result -> StringUtils.isBlank(result.getEmbryoNo()))
+                .map(result -> SkuConstructionValidator.missingManufacturingNo(
+                        result.getMaterialCode(), result.getProductStatus()))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (!missingManufacturingNos.isEmpty()) {
+            throw new ScheduleException(ScheduleStepEnum.S4_6_RESULT_VALIDATION,
+                    ScheduleErrorCode.RESULT_VALIDATION_FAILED, context.getFactoryCode(),
+                    context.getBatchNo(), String.join("; ", missingManufacturingNos));
         }
     }
 

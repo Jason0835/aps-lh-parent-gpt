@@ -43,4 +43,16 @@ public interface IScheduleMachineFilterRule<
     default ScheduleRuleResult evaluateStatic(M candidate, ScheduleMachineRuleContext<T, C> context) {
         return this.evaluate(candidate, context);
     }
+
+    /**
+     * 判断候选机台在当前任务班次下本身是否可用（启用、开班、工作日历及共享机台错班等机台-班次级约束，
+     * 不受口型/胶料/定点等产品工艺规则短路顺序影响）。
+     *
+     * @param candidate 候选机台
+     * @param context   机台规则上下文
+     * @return 机台在本班可用返回 true
+     */
+    default boolean isMachineAvailableForShift(M candidate, ScheduleMachineRuleContext<T, C> context) {
+        return true;
+    }
 }

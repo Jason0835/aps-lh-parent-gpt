@@ -229,8 +229,10 @@ public final class CleaningDispositionResolver {
             // 普通时间下机与余量收尾完全沿用原窗口，不在共享画像中扩大清洗取消口径。
             return windows;
         }
+        Long designatedSource = context.getDesignatedHandoffCleaningSources().get(machineCode);
         return windows.stream().filter(window -> {
-            if (candidate && isPendingSandBlastCovered(context, window, changeStart)) {
+            if (candidate && isPendingSandBlastCovered(context, window, changeStart)
+                    && (designatedSource == null || designatedSource.equals(window.getSourcePlanId()))) {
                 return false;
             }
             // 正式阶段仅移除本次已兑现节点覆盖的喷砂，其他清洗仍按原画像参与交接。

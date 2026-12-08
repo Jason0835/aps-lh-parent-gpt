@@ -29,6 +29,16 @@ public class LhScheduleConfig {
      */
     private final int afternoonFirstInspectionLimit;
 
+    /**
+     * 普通新增及直接换块共用的最小余量，随工厂快照解析一次。
+     */
+    private final int formalNewMinSurplusQty;
+
+    /**
+     * 收尾与新增小余量共用的继续排产百分比。
+     */
+    private final int smallEndingSurplusKeepRatioPercent;
+
     /** 已解析的参数快照（值均为字符串，按需转换） */
     private final Map<String, String> resolvedParamMap;
 
@@ -63,6 +73,11 @@ public class LhScheduleConfig {
                         UNLIMITED_AFTERNOON_FIRST_INSPECTION));
         this.lightweightLogistics = LightweightLogisticsMatchService.parse(this.resolvedParamMap.getOrDefault(
                 LhScheduleParamConstant.LIGHTWEIGHT_LOGISTICS_CONFIG, LhScheduleConstant.LIGHTWEIGHT_LOGISTICS_CONFIG));
+        this.formalNewMinSurplusQty = this.resolveNonNegativeThreshold(LhScheduleParamConstant.FORMAL_NEW_MIN_SURPLUS_QTY,
+                LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY);
+        this.smallEndingSurplusKeepRatioPercent = this.resolveNonNegativeThreshold(
+                LhScheduleParamConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT,
+                LhScheduleConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT);
         this.firstShiftPlanQtyLimit = this.parseFirstShiftPlanQtyLimit();
         this.dailyStandardCapacityStructureSet = parseDailyStandardCapacityStructureSet(
                 this.resolvedParamMap.get(LhScheduleParamConstant.DAILY_STANDARD_CAPACITY_STRUCTURE_LIST));
@@ -780,14 +795,12 @@ public class LhScheduleConfig {
     }
 
     /**
-     * 获取本批次正规物料完全新增所需的最小硫化余量。
+     * 获取本批次完全新增和直接换活字块所需的最小硫化余量。
      *
      * @return 非负条数，零允许任意余量通过本规则
      */
     public int getFormalNewMinSurplusQty() {
-        int minimum = this.getParamIntValue(LhScheduleParamConstant.FORMAL_NEW_MIN_SURPLUS_QTY,
-                LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY);
-        return minimum >= 0 ? minimum : LhScheduleConstant.FORMAL_NEW_MIN_SURPLUS_QTY;
+        return formalNewMinSurplusQty;
     }
 
     /**
@@ -799,17 +812,19 @@ public class LhScheduleConfig {
      * @return 收尾小余量继续排产的最低比例阈值
      */
     public int getSmallEndingSurplusKeepRatioPercent() {
-        String value = resolvedParamMap.get(LhScheduleParamConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT);
-        if (StringUtils.isEmpty(value)) {
-            return LhScheduleConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT;
-        }
-        try {
-            int ratioPercent = Integer.parseInt(value.trim());
-            return ratioPercent >= 0
-                    ? ratioPercent : LhScheduleConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT;
-        } catch (NumberFormatException e) {
-            return LhScheduleConstant.SMALL_ENDING_SURPLUS_KEEP_RATIO_PERCENT;
-        }
+        return smallEndingSurplusKeepRatioPercent;
+    }
+
+    /**
+     * 构造快照时解析非负整数门槛，负值及非法文本按参数默认值处理。
+     *
+     * @param paramCode 工厂参数编码
+     * @param defaultValue 缺省阈值
+     * @return 本批次生效的非负阈值
+     */
+    private int resolveNonNegativeThreshold(String paramCode, int defaultValue) {
+        int value = this.getParamIntValue(paramCode, defaultValue);
+        return value >= 0 ? value : defaultValue;
     }
 
     /**

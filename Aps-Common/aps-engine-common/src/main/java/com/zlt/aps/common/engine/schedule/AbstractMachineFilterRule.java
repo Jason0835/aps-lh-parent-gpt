@@ -45,6 +45,46 @@ public abstract class AbstractMachineFilterRule<C extends ScheduleMachineRuleCon
     }
 
     /**
+     * 独立校验机台-班次级可用性（工作日历停产、机台启用、班次开班及共享机台静态错班），
+     * 不受口型/胶料/定点等产品级规则在规则链中先短路的影响。
+     *
+     * @param candidate 候选机台
+     * @param context   机台规则上下文
+     * @return 本班机台本身可用返回 true
+     */
+    public final boolean isMachineAvailableForShift(M candidate, C context) {
+        this.validateCandidateAndContext(candidate, context);
+        if (this.checkWorkCalendarConflict(candidate, context) != null) {
+            return false;
+        }
+        List<String> ruleOrder = this.resolveRuleOrder(context);
+        for (String ruleCode : ruleOrder) {
+            if (!this.isMachineShiftAvailabilityRule(ruleCode)) {
+                continue;
+            }
+            if (!this.isRuleEnabled(context, ruleCode)) {
+                continue;
+            }
+            if (this.evaluateRule(ruleCode, candidate, context) != null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 判断规则编码是否属于机台-班次级可用性约束。
+     *
+     * @param ruleCode 规则编码
+     * @return 属于机台-班次级可用性规则返回 true
+     */
+    protected boolean isMachineShiftAvailabilityRule(String ruleCode) {
+        return "MACHINE_STATUS".equals(ruleCode)
+                || "MACHINE_OPEN_SHIFT".equals(ruleCode)
+                || "SHARED_MACHINE".equals(ruleCode);
+    }
+
+    /**
      * 执行指定过滤范围。
      *
      * @param candidate 候选机台

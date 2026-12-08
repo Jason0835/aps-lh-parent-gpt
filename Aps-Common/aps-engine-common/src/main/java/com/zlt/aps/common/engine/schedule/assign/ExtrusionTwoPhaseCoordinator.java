@@ -6,38 +6,15 @@ import com.zlt.aps.common.engine.schedule.ScheduleTaskLinkedList;
 import com.zlt.aps.common.engine.schedule.ScheduleTaskNode;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleConstraintCalculator;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailQuotaLedger;
-import com.zlt.aps.common.engine.schedule.engine.ISchedulePlanCalcService;
-import com.zlt.aps.common.engine.schedule.engine.ISchedulePlanQtyStrategy;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentEngine;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleBaseCarryQuota;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleContextModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleCopyPurpose;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleExtraPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleParamValueModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleQuantityStage;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePlanTaskGroup;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTrace;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSettlementMode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseEvidence;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseQuantityCalculator;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseRequestPreparer;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseTaskOrder;
+import com.zlt.aps.common.engine.schedule.engine.*;
 import org.slf4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.MessageFormat;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Date;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
+import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -152,6 +129,40 @@ public final class ExtrusionTwoPhaseCoordinator {
     }
 
     /**
+     * 阶段 3（EXTRA_ADVANCE）专用轨迹与过程日志：显式输出目标成型班、本次提前合并量、累计提前合并量与最新计划量。
+     */
+    private <T extends ScheduleTaskDraftModel, R extends ScheduleRuleTrace> void appendExtraAdvanceLog(
+            ScheduleContextModel<T, ?, R, ?, ?> context,
+            T task,
+            Integer targetFormingShift,
+            BigDecimal stepAllowed,
+            String i18nPrefix,
+            Supplier<R> traceSupplier) {
+        Map<String, Object> evidence = new ScheduleTwoPhaseEvidence().snapshot(task);
+        evidence.put("event", "EXTRA_ADVANCE");
+        evidence.put("twoPhaseEnabled", true);
+        evidence.put("twoPhaseBaseSortMode", context.getTwoPhaseBaseSortMode());
+        evidence.put("advanceTargetFormingShift", targetFormingShift);
+        evidence.put("advanceStepAllowed", stepAllowed);
+        context.getTwoPhaseTaskEvents().computeIfAbsent(task.getOriginBaseQuotaKey(),
+                key -> new ArrayList<>()).add(evidence);
+        ExtrusionAssignTraceSupport.traceOf(context, task, traceSupplier).addRuleHit("EXTRA_ADVANCE", "PASS", evidence);
+        String message = MessageFormat.format(
+                I18nUtil.getMessage(i18nPrefix + ".advanceAllocation"),
+                I18nUtil.getMessage(i18nPrefix + ".event.EXTRA_ADVANCE"),
+                task.getProcessCode(),
+                Objects.toString(targetFormingShift, "-"),
+                this.displayTwoPhaseQty(stepAllowed),
+                this.displayTwoPhaseQty(task.getExtraAdvanceQty()),
+                Objects.toString(task.getExtraAdvanceEndShift(), "-"),
+                this.displayTwoPhaseQty(task.getBaseAssignQty()),
+                this.displayTwoPhaseQty(task.getExtraAssignQty()),
+                this.displayTwoPhaseQty(task.getPlanQty()),
+                Objects.toString(task.getMachineCode(), "-"));
+        context.appendDeferredShiftProcessLog(task.getShiftOrder(), "{0}", message);
+    }
+
+    /**
      * 所有派机出口统一登记无候选请求，避免无机台或版本拒绝路径遗漏后班保供。
      *
      * @param context         排程上下文
@@ -222,13 +233,38 @@ public final class ExtrusionTwoPhaseCoordinator {
             String standingParamCode,
             String i18nPrefix,
             Supplier<R> traceSupplier) {
+        this.expandExtraInPlace(shiftOrder, shiftTaskList, context, host, chainService, constraintCalculator,
+                engine, filterRetainedFact, useTaskOverload, fallbackRemainOnNull,
+                standingParamCode, i18nPrefix, traceSupplier, task -> true);
+    }
+
+    /**
+     * 按谓词过滤后执行两阶段备库原地扩增（阶段 2A 仅 1 台机，阶段 2B 仅其余规格）。
+     */
+    public <C extends ScheduleContextModel<T, ?, R, ?, M>, T extends ScheduleTaskDraftModel,
+            R extends ScheduleRuleTrace, M extends ScheduleMachineCandidateModel> void expandExtraInPlace(
+            Integer shiftOrder,
+            List<T> shiftTaskList,
+            C context,
+            ExtrusionTwoPhaseCoordinator.TwoPhaseExpandOperations<C, T, M> host,
+            ExtrusionChainPort<C, T> chainService,
+            ScheduleConstraintCalculator constraintCalculator,
+            MachineAssignmentEngine<C, T, ?> engine,
+            boolean filterRetainedFact,
+            boolean useTaskOverload,
+            boolean fallbackRemainOnNull,
+            String standingParamCode,
+            String i18nPrefix,
+            Supplier<R> traceSupplier,
+            Predicate<T> taskFilter) {
         context.setTwoPhasePhase("EXTRA");
         ScheduleTwoPhaseQuantityCalculator quantities = new ScheduleTwoPhaseQuantityCalculator();
-        List<T> extraTasks = filterRetainedFact
-                ? shiftTaskList.stream()
-                .filter(task -> task != null && task.getSettlementMode() != ScheduleSettlementMode.RETAINED_FACT)
-                .collect(Collectors.toList())
-                : new ArrayList<>(shiftTaskList);
+        List<T> extraTasks = shiftTaskList.stream()
+                .filter(Objects::nonNull)
+                .filter(task -> !filterRetainedFact || task.getSettlementMode() != ScheduleSettlementMode.RETAINED_FACT)
+                .filter(task -> taskFilter == null || taskFilter.test(task))
+                .collect(Collectors.toList());
+        this.evaluateUnassessedStaticFeasibility(context, extraTasks, host::evaluateStaticMachineFeasibility);
         new ScheduleTwoPhaseTaskOrder().sortExtraTasks(extraTasks);
         for (T task : extraTasks) {
             ScheduleTaskNode<T> node = context.getTaskNode(task.getBusinessKey());
@@ -247,24 +283,12 @@ public final class ExtrusionTwoPhaseCoordinator {
                 this.appendTwoPhaseLog(context, task, "EXTRA_REDUCE", i18nPrefix, traceSupplier);
                 continue;
             }
-            BigDecimal speed = this.nvl(task.getMachineSpeed());
-            BigDecimal maxCapacity = fallbackRemainOnNull && candidate.getMaxCapacity() == null
-                    ? this.nvl(candidate.getRemainCapacity())
-                    : host.resolveEffectiveShiftMaxCapacity(task, context, candidate);
-            BigDecimal remainingCapacity = maxCapacity
-                    .subtract(host.resolveMaintenanceHours(task, candidate).multiply(speed))
-                    .subtract(host.resolveAssignedPlanQty(context, task.getMachineCode(), shiftOrder))
-                    .subtract(host.resolveExistingSwitchDeduct(context, task.getMachineCode(), shiftOrder))
-                    .max(BigDecimal.ZERO);
+            BigDecimal remainingCapacity = this.resolveRemainingCapacity(
+                    shiftOrder, task, context, candidate, host, fallbackRemainOnNull);
             BigDecimal curlLength = host.resolveCurlLength(task);
-            BigDecimal toolBalance = host.resolveCurrentAvailableToolQty(context, task);
-            BigDecimal toolAllowed = toolBalance == null ? null : toolBalance.multiply(curlLength);
             BigDecimal quotaAvailable = host.resolveTailQuotaAvailable(task, context);
-            BigDecimal rawAllowed = useTaskOverload
-                    ? quantities.calculateAllowedExtraForRow(task, task.getPlanQty(), task.getExtraRemaining(),
-                    curlLength, remainingCapacity, toolAllowed, quotaAvailable)
-                    : quantities.calculateAllowedExtraForRow(task.getPlanQty(), task.getExtraRemaining(),
-                    curlLength, remainingCapacity, toolAllowed, quotaAvailable);
+            BigDecimal rawAllowed = this.calculateRawAllowedExtra(task, context, host, quantities,
+                    task.getExtraRemaining(), curlLength, remainingCapacity, quotaAvailable, useTaskOverload);
             BigDecimal allowed = constraintCalculator.capByTailQuota(rawAllowed, quotaAvailable);
             if (allowed.compareTo(rawAllowed) < 0) {
                 task.setCalcFormulaDesc(engine.appendFormulaDesc(task.getCalcFormulaDesc(), "成型余量额度封顶"));
@@ -284,6 +308,217 @@ public final class ExtrusionTwoPhaseCoordinator {
             this.appendTwoPhaseLog(context, task, allowed.signum() > 0 ? "EXTRA_EXPAND" : "EXTRA_REDUCE",
                     i18nPrefix, traceSupplier);
         }
+    }
+
+    /**
+     * 阶段 3（EXTRA_ADVANCE）：备库完成后，使用机台剩余产能原地逐班延伸合并本班已有规格
+     * 在本批需求计算窗口（含超 CLASS8 外推）内的后续成型计划需求（0 新增换型）。
+     */
+    public <C extends ScheduleContextModel<T, ?, R, ?, M>, T extends ScheduleTaskDraftModel,
+            R extends ScheduleRuleTrace, M extends ScheduleMachineCandidateModel> void advanceExistingSpecsFutureDemand(
+            Integer shiftOrder,
+            List<T> shiftTaskList,
+            C context,
+            ExtrusionTwoPhaseCoordinator.TwoPhaseExpandOperations<C, T, M> host,
+            ExtrusionChainPort<C, T> chainService,
+            ScheduleConstraintCalculator constraintCalculator,
+            MachineAssignmentEngine<C, T, ?> engine,
+            boolean filterRetainedFact,
+            boolean useTaskOverload,
+            boolean fallbackRemainOnNull,
+            String standingParamCode,
+            String i18nPrefix,
+            Supplier<R> traceSupplier) {
+        if (shiftTaskList == null || shiftTaskList.isEmpty()) {
+            return;
+        }
+        context.setTwoPhasePhase("EXTRA_ADVANCE");
+        ScheduleTwoPhaseQuantityCalculator quantities = new ScheduleTwoPhaseQuantityCalculator();
+        List<T> candidates = shiftTaskList.stream()
+                .filter(Objects::nonNull)
+                .filter(task -> !filterRetainedFact || task.getSettlementMode() != ScheduleSettlementMode.RETAINED_FACT)
+                .filter(task -> task.getExtraPolicy() == ScheduleExtraPolicy.ALLOW)
+                .filter(task -> !ScheduleDemandOnlyQuantityPolicy.enabled(task))
+                .filter(task -> this.nvl(task.getBaseRemaining()).signum() == 0)
+                .filter(task -> task.getTailLimitQty() == null
+                        || this.nvl(task.getPlanQty()).compareTo(task.getTailLimitQty()) < 0)
+                .filter(task -> {
+                    ScheduleTaskNode<T> node = context.getTaskNode(task.getBusinessKey());
+                    return node != null && node.getOwnerList() != null
+                            && Objects.equals(node.getShiftOrder(), shiftOrder)
+                            && this.nvl(node.getPlanQty()).signum() > 0
+                            && Objects.equals(task.getMachineCode(),
+                            context.resolveProductMachineBinding(task.getProcessCode(), shiftOrder));
+                })
+                .collect(Collectors.toList());
+        if (candidates.isEmpty()) {
+            return;
+        }
+        this.evaluateUnassessedStaticFeasibility(context, candidates, host::evaluateStaticMachineFeasibility);
+        new ScheduleTwoPhaseTaskOrder().sortExtraAdvanceTasks(candidates);
+        int calcScale = host.getCalcScale();
+        List<AdvanceCandidateState<T, M>> activeStates = this.buildAdvanceCandidateStates(
+                candidates, context, host, engine, quantities, calcScale);
+        int step = 0;
+        while (!activeStates.isEmpty()) {
+            boolean roundProgressed = false;
+            Iterator<AdvanceCandidateState<T, M>> iterator = activeStates.iterator();
+            while (iterator.hasNext()) {
+                AdvanceCandidateState<T, M> state = iterator.next();
+                if (step >= state.pendingShifts.size()) {
+                    iterator.remove();
+                    continue;
+                }
+                T task = state.task;
+                ScheduleTaskNode<T> node = context.getTaskNode(task.getBusinessKey());
+                if (node == null || node.getOwnerList() == null) {
+                    iterator.remove();
+                    continue;
+                }
+                Map.Entry<Integer, BigDecimal> shiftEntry = state.pendingShifts.get(step);
+                Integer targetFormingShift = shiftEntry.getKey();
+                BigDecimal cumulativeNetDemand = shiftEntry.getValue()
+                        .subtract(state.rollingStock).max(BigDecimal.ZERO);
+                BigDecimal newTargetCommitted = quantities.calculateAdvanceTargetCommittedQty(
+                        task, cumulativeNetDemand, state.lossRate, state.curlLength, calcScale);
+                BigDecimal rawStepNeeded = newTargetCommitted.subtract(this.nvl(task.getPlanQty())).max(BigDecimal.ZERO);
+                if (rawStepNeeded.signum() == 0) {
+                    if (task.getExtraAdvanceEndShift() == null
+                            || targetFormingShift > task.getExtraAdvanceEndShift()) {
+                        task.setExtraAdvanceEndShift(targetFormingShift);
+                    }
+                    roundProgressed = true;
+                    continue;
+                }
+                BigDecimal stepNeeded = rawStepNeeded;
+                if (task.getTailLimitQty() != null) {
+                    BigDecimal tailHeadroom = task.getTailLimitQty()
+                            .subtract(this.nvl(task.getPlanQty())).max(BigDecimal.ZERO);
+                    if (tailHeadroom.signum() == 0) {
+                        iterator.remove();
+                        continue;
+                    }
+                    stepNeeded = stepNeeded.min(tailHeadroom);
+                }
+                BigDecimal remainingCapacity = this.resolveRemainingCapacity(
+                        shiftOrder, task, context, state.candidate, host, fallbackRemainOnNull);
+                BigDecimal quotaAvailable = host.resolveTailQuotaAvailable(task, context);
+                BigDecimal rawAllowed = this.calculateRawAllowedExtra(task, context, host, quantities,
+                        stepNeeded, state.curlLength, remainingCapacity, quotaAvailable, useTaskOverload);
+                BigDecimal allowed = constraintCalculator.capByTailQuota(rawAllowed, quotaAvailable);
+                if (allowed.compareTo(rawAllowed) < 0) {
+                    task.setCalcFormulaDesc(engine.appendFormulaDesc(task.getCalcFormulaDesc(), "成型余量额度封顶"));
+                }
+                if (allowed.signum() > 0) {
+                    node.getOwnerList().toList().forEach(baseNode ->
+                            this.refreshTwoPhaseLatestStart(context, baseNode.getTask(), standingParamCode));
+                    quantities.recordExtraAdvanceAssignment(task, allowed, targetFormingShift);
+                    chainService.changeQty(task.getBusinessKey(), task.getPlanQty(), shiftOrder, context);
+                    host.registerTailQuotaAssignment(task, context);
+                    host.applyCommittedToolState(task, allowed, context, "EXTRA_ADVANCE");
+                    task.setMachineRemainCapacity(remainingCapacity.subtract(allowed).max(BigDecimal.ZERO));
+                    this.appendExtraAdvanceLog(context, task, targetFormingShift, allowed, i18nPrefix, traceSupplier);
+                    roundProgressed = true;
+                }
+                boolean reachedTailLimit = task.getTailLimitQty() != null
+                        && this.nvl(task.getPlanQty()).compareTo(task.getTailLimitQty()) >= 0;
+                if (allowed.compareTo(rawStepNeeded) < 0 || reachedTailLimit) {
+                    iterator.remove();
+                }
+            }
+            if (!roundProgressed) {
+                break;
+            }
+            step++;
+        }
+    }
+
+    private <C extends ScheduleContextModel<T, ?, R, ?, M>, T extends ScheduleTaskDraftModel,
+            R extends ScheduleRuleTrace, M extends ScheduleMachineCandidateModel> List<AdvanceCandidateState<T, M>> buildAdvanceCandidateStates(
+            List<T> candidates,
+            C context,
+            ExtrusionTwoPhaseCoordinator.TwoPhaseExpandOperations<C, T, M> host,
+            MachineAssignmentEngine<C, T, ?> engine,
+            ScheduleTwoPhaseQuantityCalculator quantities,
+            int calcScale) {
+        List<AdvanceCandidateState<T, M>> activeStates = new ArrayList<>();
+        for (T task : candidates) {
+            M machineCandidate = engine.findCandidateByMachineCode(
+                    context.getMachineCandidateList(), task.getMachineCode());
+            if (machineCandidate == null) {
+                continue;
+            }
+            NavigableMap<Integer, BigDecimal> realDemandByShift =
+                    ScheduleExtraCreateWindowSupport.resolveAdvanceDemandByShift(context, task);
+            if (realDemandByShift.isEmpty()) {
+                continue;
+            }
+            BigDecimal rollingStock = this.nvl(task.getRollingStockQty());
+            BigDecimal lossRate = this.nvl(task.getResolvedLossRate());
+            BigDecimal curlLength = host.resolveCurlLength(task);
+            BigDecimal currentPlanQty = this.nvl(task.getPlanQty());
+            List<Map.Entry<Integer, BigDecimal>> pendingShifts = new ArrayList<>();
+            BigDecimal cumulativeDemand = BigDecimal.ZERO;
+            boolean startFound = false;
+            for (Map.Entry<Integer, BigDecimal> entry : realDemandByShift.entrySet()) {
+                cumulativeDemand = cumulativeDemand.add(entry.getValue());
+                if (!startFound) {
+                    BigDecimal cumulativeNetDemand = cumulativeDemand.subtract(rollingStock).max(BigDecimal.ZERO);
+                    BigDecimal newTargetCommitted = quantities.calculateAdvanceTargetCommittedQty(
+                            task, cumulativeNetDemand, lossRate, curlLength, calcScale);
+                    if (newTargetCommitted.compareTo(currentPlanQty) > 0) {
+                        startFound = true;
+                    }
+                }
+                if (startFound) {
+                    pendingShifts.add(new AbstractMap.SimpleImmutableEntry<>(entry.getKey(), cumulativeDemand));
+                }
+            }
+            if (!pendingShifts.isEmpty()) {
+                activeStates.add(new AdvanceCandidateState<>(
+                        task, machineCandidate, rollingStock, lossRate, curlLength, pendingShifts));
+            }
+        }
+        return activeStates;
+    }
+
+    private <C extends ScheduleContextModel<T, ?, R, ?, M>, T extends ScheduleTaskDraftModel,
+            R extends ScheduleRuleTrace, M extends ScheduleMachineCandidateModel> BigDecimal resolveRemainingCapacity(
+            Integer shiftOrder,
+            T task,
+            C context,
+            M candidate,
+            ExtrusionTwoPhaseCoordinator.TwoPhaseExpandOperations<C, T, M> host,
+            boolean fallbackRemainOnNull) {
+        BigDecimal speed = this.nvl(task.getMachineSpeed());
+        BigDecimal maxCapacity = fallbackRemainOnNull && candidate.getMaxCapacity() == null
+                ? this.nvl(candidate.getRemainCapacity())
+                : host.resolveEffectiveShiftMaxCapacity(task, context, candidate);
+        return maxCapacity
+                .subtract(host.resolveMaintenanceHours(task, candidate).multiply(speed))
+                .subtract(host.resolveAssignedPlanQty(context, task.getMachineCode(), shiftOrder))
+                .subtract(host.resolveExistingSwitchDeduct(context, task.getMachineCode(), shiftOrder))
+                .max(BigDecimal.ZERO);
+    }
+
+    private <C extends ScheduleContextModel<T, ?, R, ?, M>, T extends ScheduleTaskDraftModel,
+            R extends ScheduleRuleTrace, M extends ScheduleMachineCandidateModel> BigDecimal calculateRawAllowedExtra(
+            T task,
+            C context,
+            ExtrusionTwoPhaseCoordinator.TwoPhaseExpandOperations<C, T, M> host,
+            ScheduleTwoPhaseQuantityCalculator quantities,
+            BigDecimal targetExtraQty,
+            BigDecimal curlLength,
+            BigDecimal remainingCapacity,
+            BigDecimal quotaAvailable,
+            boolean useTaskOverload) {
+        BigDecimal toolBalance = host.resolveCurrentAvailableToolQty(context, task);
+        BigDecimal toolAllowed = toolBalance == null ? null : toolBalance.multiply(curlLength);
+        return useTaskOverload
+                ? quantities.calculateAllowedExtraForRow(task, task.getPlanQty(), targetExtraQty,
+                curlLength, remainingCapacity, toolAllowed, quotaAvailable)
+                : quantities.calculateAllowedExtraForRow(task.getPlanQty(), targetExtraQty,
+                curlLength, remainingCapacity, toolAllowed, quotaAvailable);
     }
 
     /**
@@ -344,6 +579,8 @@ public final class ExtrusionTwoPhaseCoordinator {
             diagnostic.setPlanQty(ownRemaining);
             diagnostic.setBaseAssignQty(BigDecimal.ZERO);
             diagnostic.setExtraAssignQty(BigDecimal.ZERO);
+            diagnostic.setExtraAdvanceQty(BigDecimal.ZERO);
+            diagnostic.setExtraAdvanceEndShift(null);
             diagnostic.setExtraPotentialQty(BigDecimal.ZERO);
             diagnostic.setExtraTargetQty(BigDecimal.ZERO);
             diagnostic.setExtraRemaining(BigDecimal.ZERO);
@@ -394,6 +631,7 @@ public final class ExtrusionTwoPhaseCoordinator {
                 }
             }
             this.appendBaseCarryIntents(shiftOrder, assignableTasks, context, carryoverActive, host);
+            this.evaluateUnassessedStaticFeasibility(context, assignableTasks, host::evaluateStaticMachineFeasibility);
             new ScheduleTwoPhaseTaskOrder().sortBaseTasks(assignableTasks);
             tasks.clear();
             tasks.addAll(retainedTasks);
@@ -401,6 +639,7 @@ public final class ExtrusionTwoPhaseCoordinator {
             return;
         }
         this.appendBaseCarryIntents(shiftOrder, tasks, context, carryoverActive, host);
+        this.evaluateUnassessedStaticFeasibility(context, tasks, host::evaluateStaticMachineFeasibility);
         new ScheduleTwoPhaseTaskOrder().sortBaseTasks(tasks);
     }
 
@@ -454,14 +693,110 @@ public final class ExtrusionTwoPhaseCoordinator {
                 }
                 preparer.prepare(task, host.isTailTask(task), host.resolveTailLimitQty(task));
                 host.reserveTailQuota(task, context);
-                this.appendTwoPhaseLog(context, task, "TWO_PHASE_REQUEST", i18nPrefix, traceSupplier);
                 assignableTasks.add(task);
+            }
+            host.evaluateStaticMachineFeasibility(context, assignableTasks);
+            for (T task : assignableTasks) {
+                this.appendTwoPhaseLog(context, task, "TWO_PHASE_REQUEST", i18nPrefix, traceSupplier);
             }
             new ScheduleTwoPhaseTaskOrder().sortBaseTasks(assignableTasks);
             shiftTaskList.clear();
             shiftTaskList.addAll(retainedTasks);
             shiftTaskList.addAll(assignableTasks);
         }
+    }
+
+    /**
+     * 仅对本班尚未评估静态可行压出机台的任务执行补评，避免同班多阶段重复评估与候选副本拷贝。
+     *
+     * @param context   排程上下文
+     * @param tasks     待检查任务列表
+     * @param evaluator 宿主静态评估回调
+     * @param <C>       上下文类型
+     * @param <T>       任务类型
+     */
+    private <C, T extends ScheduleTaskDraftModel> void evaluateUnassessedStaticFeasibility(
+            C context,
+            List<T> tasks,
+            BiConsumer<C, List<T>> evaluator) {
+        if (context == null || tasks == null || tasks.isEmpty() || evaluator == null) {
+            return;
+        }
+        List<T> unassessedTasks = tasks.stream()
+                .filter(Objects::nonNull)
+                .filter(task -> task.getSingleMachineRestricted() == null)
+                .collect(Collectors.toList());
+        if (!unassessedTasks.isEmpty()) {
+            evaluator.accept(context, unassessedTasks);
+        }
+    }
+
+    /**
+     * 专用已结算基础顺延任务复制器。
+     *
+     * @param quota           唯一原基础残量
+     * @param shiftOrder      新生产班
+     * @param allocationIndex 本班稳定分片序号
+     * @param context         排程上下文
+     * @param host            复制回调
+     * @param <C>             上下文类型
+     * @param <T>             任务类型
+     * @return 尚未承接的独立顺延意图
+     */
+    private <C extends ScheduleContextModel<T, ?, ?, ?, ?>, T extends ScheduleTaskDraftModel> T copyBaseCarryTask(
+            ScheduleBaseCarryQuota<T> quota,
+            Integer shiftOrder,
+            int allocationIndex,
+            C context,
+            BaseCarryTaskOperations<C, T> host) {
+        T source = quota.getSourceTask();
+        T carry = host.copyOverflowTask(source, shiftOrder, quota.getRemainingQty(),
+                quota.getSourceProductionShift(), allocationIndex, null);
+        source.copyTwoPhaseStateTo(carry);
+        carry.setDepthMachineCodeSet(source.getDepthMachineCodeSet() == null
+                ? null : new LinkedHashSet<>(source.getDepthMachineCodeSet()));
+        carry.setCopyPurpose(ScheduleCopyPurpose.BASE_CARRY);
+        carry.setSettlementMode(quota.isCommitted() ? ScheduleSettlementMode.POST_LOSS_CARRY
+                : source.getSettlementMode());
+        carry.setQuantityStage(quota.isCommitted() ? ScheduleQuantityStage.POST_LOSS_CARRY
+                : ScheduleQuantityStage.PRE_LOSS_REQUEST);
+        carry.setExtraPolicy(ScheduleExtraPolicy.FORBID_BASE_CARRY);
+        carry.setDispatchBlocked(false);
+        carry.setPlanQty(quota.getRemainingQty());
+        carry.setCarryRequestQty(quota.getRemainingQty());
+        if (!quota.isCommitted()) {
+            carry.setBaseRequestQty(quota.getRemainingQty());
+            carry.setTargetRequestQty(quota.getRemainingQty());
+            carry.setPreLossPlanQty(quota.getRemainingQty());
+            if (carry.getSettlementMode() == ScheduleSettlementMode.TAIL_DUAL_INPUT) {
+                carry.setBaseDemandQty(quota.getRemainingQty());
+                carry.setTailPlanBaseRequestQty(quota.getRemainingQty());
+            }
+        }
+        carry.setBaseCommittedQty(quota.getRemainingQty());
+        carry.setTargetCommittedQty(quota.getRemainingQty());
+        carry.setBaseRequired(quota.getRemainingQty());
+        carry.setBaseAssignQty(BigDecimal.ZERO);
+        carry.setBaseRemaining(quota.getRemainingQty());
+        carry.setExtraAssignQty(BigDecimal.ZERO);
+        carry.setExtraAdvanceQty(BigDecimal.ZERO);
+        carry.setExtraAdvanceEndShift(null);
+        // 静态可行压出机台强依赖班次开班、工作日历及共享错班，跨班顺延必须清零以在目标班次重新评估。
+        carry.setSingleMachineRestricted(null);
+        carry.setStaticFeasibleMachineCount(null);
+        carry.setSingleMachineRestrictReason(null);
+        carry.setSingleMachineRestrictMachineCode(null);
+        carry.setExtraPotentialQty(BigDecimal.ZERO);
+        carry.setExtraTargetQty(BigDecimal.ZERO);
+        carry.setExtraAllowedQty(BigDecimal.ZERO);
+        carry.setExtraActualQty(BigDecimal.ZERO);
+        carry.setExtraRemaining(BigDecimal.ZERO);
+        carry.setUnplannedReasonCode(null);
+        carry.setUnplannedReasonDesc(null);
+        carry.setRollingStockQty(context.getRemainingStockMap().getOrDefault(carry.getProcessCode(), BigDecimal.ZERO));
+        new ScheduleTwoPhaseRequestPreparer().relocateBaseCarry(carry, context.getScheduleDate(), shiftOrder,
+                source.getProductionAllocKey(), carry.getBusinessKey());
+        return carry;
     }
 
     /**
@@ -551,62 +886,43 @@ public final class ExtrusionTwoPhaseCoordinator {
     }
 
     /**
-     * 专用已结算基础顺延任务复制器。
+     * 已有行备库扩增回调契约。
      *
-     * @param quota           唯一原基础残量
-     * @param shiftOrder      新生产班
-     * @param allocationIndex 本班稳定分片序号
-     * @param context         排程上下文
-     * @param host            复制回调
-     * @param <C>             上下文类型
-     * @param <T>             任务类型
-     * @return 尚未承接的独立顺延意图
+     * @param <C> 上下文类型
+     * @param <T> 任务类型
+     * @param <M> 候选机台类型
      */
-    private <C extends ScheduleContextModel<T, ?, ?, ?, ?>, T extends ScheduleTaskDraftModel> T copyBaseCarryTask(
-            ScheduleBaseCarryQuota<T> quota,
-            Integer shiftOrder,
-            int allocationIndex,
-            C context,
-            BaseCarryTaskOperations<C, T> host) {
-        T source = quota.getSourceTask();
-        T carry = host.copyOverflowTask(source, shiftOrder, quota.getRemainingQty(),
-                quota.getSourceProductionShift(), allocationIndex, null);
-        source.copyTwoPhaseStateTo(carry);
-        carry.setCopyPurpose(ScheduleCopyPurpose.BASE_CARRY);
-        carry.setSettlementMode(quota.isCommitted() ? ScheduleSettlementMode.POST_LOSS_CARRY
-                : source.getSettlementMode());
-        carry.setQuantityStage(quota.isCommitted() ? ScheduleQuantityStage.POST_LOSS_CARRY
-                : ScheduleQuantityStage.PRE_LOSS_REQUEST);
-        carry.setExtraPolicy(ScheduleExtraPolicy.FORBID_BASE_CARRY);
-        carry.setDispatchBlocked(false);
-        carry.setPlanQty(quota.getRemainingQty());
-        carry.setCarryRequestQty(quota.getRemainingQty());
-        if (!quota.isCommitted()) {
-            carry.setBaseRequestQty(quota.getRemainingQty());
-            carry.setTargetRequestQty(quota.getRemainingQty());
-            carry.setPreLossPlanQty(quota.getRemainingQty());
-            if (carry.getSettlementMode() == ScheduleSettlementMode.TAIL_DUAL_INPUT) {
-                carry.setBaseDemandQty(quota.getRemainingQty());
-                carry.setTailPlanBaseRequestQty(quota.getRemainingQty());
-            }
+    public interface TwoPhaseExpandOperations<C, T, M> {
+        BigDecimal resolveEffectiveShiftMaxCapacity(T task, C context, M candidate);
+
+        BigDecimal resolveMaintenanceHours(T task, M candidate);
+
+        BigDecimal resolveAssignedPlanQty(C context, String machineCode, Integer shiftOrder);
+
+        BigDecimal resolveExistingSwitchDeduct(C context, String machineCode, Integer shiftOrder);
+
+        BigDecimal resolveCurlLength(T task);
+
+        BigDecimal resolveCurrentAvailableToolQty(C context, T task);
+
+        BigDecimal resolveTailQuotaAvailable(T task, C context);
+
+        void registerTailQuotaAssignment(T task, C context);
+
+        void applyCommittedToolState(T task, BigDecimal assignedQty, C context, String taskSource);
+
+        default int getCalcScale() {
+            return 2;
         }
-        carry.setBaseCommittedQty(quota.getRemainingQty());
-        carry.setTargetCommittedQty(quota.getRemainingQty());
-        carry.setBaseRequired(quota.getRemainingQty());
-        carry.setBaseAssignQty(BigDecimal.ZERO);
-        carry.setBaseRemaining(quota.getRemainingQty());
-        carry.setExtraAssignQty(BigDecimal.ZERO);
-        carry.setExtraPotentialQty(BigDecimal.ZERO);
-        carry.setExtraTargetQty(BigDecimal.ZERO);
-        carry.setExtraAllowedQty(BigDecimal.ZERO);
-        carry.setExtraActualQty(BigDecimal.ZERO);
-        carry.setExtraRemaining(BigDecimal.ZERO);
-        carry.setUnplannedReasonCode(null);
-        carry.setUnplannedReasonDesc(null);
-        carry.setRollingStockQty(context.getRemainingStockMap().getOrDefault(carry.getProcessCode(), BigDecimal.ZERO));
-        new ScheduleTwoPhaseRequestPreparer().relocateBaseCarry(carry, context.getScheduleDate(), shiftOrder,
-                source.getProductionAllocKey(), carry.getBusinessKey());
-        return carry;
+
+        /**
+         * 在阶段二/阶段三排序前预评估任务本班静态可行压出机台，默认无动作以兼容精简单测。
+         *
+         * @param context 排程上下文
+         * @param tasks   待评估任务列表
+         */
+        default void evaluateStaticMachineFeasibility(C context, List<T> tasks) {
+        }
     }
 
     /**
@@ -640,33 +956,6 @@ public final class ExtrusionTwoPhaseCoordinator {
     }
 
     /**
-     * 已有行备库扩增回调契约。
-     *
-     * @param <C> 上下文类型
-     * @param <T> 任务类型
-     * @param <M> 候选机台类型
-     */
-    public interface TwoPhaseExpandOperations<C, T, M> {
-        BigDecimal resolveEffectiveShiftMaxCapacity(T task, C context, M candidate);
-
-        BigDecimal resolveMaintenanceHours(T task, M candidate);
-
-        BigDecimal resolveAssignedPlanQty(C context, String machineCode, Integer shiftOrder);
-
-        BigDecimal resolveExistingSwitchDeduct(C context, String machineCode, Integer shiftOrder);
-
-        BigDecimal resolveCurlLength(T task);
-
-        BigDecimal resolveCurrentAvailableToolQty(C context, T task);
-
-        BigDecimal resolveTailQuotaAvailable(T task, C context);
-
-        void registerTailQuotaAssignment(T task, C context);
-
-        void applyCommittedToolState(T task, BigDecimal assignedQty, C context, String taskSource);
-    }
-
-    /**
      * 基础顺延任务复制回调契约。
      *
      * @param <C> 上下文类型
@@ -679,6 +968,38 @@ public final class ExtrusionTwoPhaseCoordinator {
         void refreshPostTailTargetDecision(C context, T task);
 
         void beforeRecalculateTaskPlanQty(C context, T task, BigDecimal openingStockQty);
+
+        /**
+         * 在基础顺延任务合入后预评估本班静态可行压出机台，默认无动作以兼容精简单测。
+         *
+         * @param context 排程上下文
+         * @param tasks   待评估任务列表
+         */
+        default void evaluateStaticMachineFeasibility(C context, List<T> tasks) {
+        }
+    }
+
+    /**
+     * 班次计划量重算回调契约。
+     *
+     * @param <C> 上下文类型
+     * @param <T> 任务类型
+     */
+    public interface ShiftRecalculateOperations<C, T> {
+        boolean isTailTask(T task);
+
+        BigDecimal resolveTailLimitQty(T task);
+
+        void reserveTailQuota(T task, C context);
+
+        /**
+         * 在基础轮排序前预评估任务本班静态可行压出机台，默认无动作以兼容精简单测。
+         *
+         * @param context 排程上下文
+         * @param tasks   待评估任务列表
+         */
+        default void evaluateStaticMachineFeasibility(C context, List<T> tasks) {
+        }
     }
 
     /**
@@ -702,17 +1023,23 @@ public final class ExtrusionTwoPhaseCoordinator {
         void addContextTask(C context, T task);
     }
 
-    /**
-     * 班次计划量重算回调契约。
-     *
-     * @param <C> 上下文类型
-     * @param <T> 任务类型
-     */
-    public interface ShiftRecalculateOperations<C, T> {
-        boolean isTailTask(T task);
+    private static final class AdvanceCandidateState<T extends ScheduleTaskDraftModel, M> {
+        private final T task;
+        private final M candidate;
+        private final BigDecimal rollingStock;
+        private final BigDecimal lossRate;
+        private final BigDecimal curlLength;
+        private final List<Map.Entry<Integer, BigDecimal>> pendingShifts;
 
-        BigDecimal resolveTailLimitQty(T task);
-
-        void reserveTailQuota(T task, C context);
+        private AdvanceCandidateState(T task, M candidate, BigDecimal rollingStock,
+                                      BigDecimal lossRate, BigDecimal curlLength,
+                                      List<Map.Entry<Integer, BigDecimal>> pendingShifts) {
+            this.task = task;
+            this.candidate = candidate;
+            this.rollingStock = rollingStock;
+            this.lossRate = lossRate;
+            this.curlLength = curlLength;
+            this.pendingShifts = pendingShifts;
+        }
     }
 }

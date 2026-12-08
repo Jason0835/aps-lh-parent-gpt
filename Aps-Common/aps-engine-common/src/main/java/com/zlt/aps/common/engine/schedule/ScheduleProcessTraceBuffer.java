@@ -16,8 +16,10 @@ import java.util.regex.Pattern;
  */
 public class ScheduleProcessTraceBuffer {
 
-    /** 过程日志中独立小数文本的匹配规则。 */
-    private static final Pattern DECIMAL_PATTERN = Pattern.compile("(?<![\\d.])(-?\\d+\\.\\d+)(?![\\d.])");
+    /**
+     * 过程日志中独立小数文本的匹配规则（排除千分位逗号后的数字片段）。
+     */
+    private static final Pattern DECIMAL_PATTERN = Pattern.compile("(?<![\\d.,])(-?\\d+\\.\\d+)(?![\\d.])");
 
     /** 按发生顺序保存的批次级摘要文本或完整事件。 */
     private final List<Object> entries = new ArrayList<>();
@@ -740,7 +742,7 @@ public class ScheduleProcessTraceBuffer {
     }
 
     /**
-     * 将 BigDecimal 参数转换为无科学计数法文本。
+     * 将数值参数转换为无千分位且无科学计数法文本。
      *
      * @param args 原始参数
      * @return 格式化参数
@@ -748,8 +750,21 @@ public class ScheduleProcessTraceBuffer {
     private Object[] toPlainArgs(Object[] args) {
         Object[] plainArgs = args == null ? new Object[0] : args.clone();
         for (int index = 0; index < plainArgs.length; index++) {
-            if (plainArgs[index] instanceof BigDecimal) {
-                plainArgs[index] = ((BigDecimal) plainArgs[index]).toPlainString();
+            Object arg = plainArgs[index];
+            if (arg instanceof BigDecimal) {
+                plainArgs[index] = ((BigDecimal) arg).toPlainString();
+            } else if (arg instanceof Integer || arg instanceof Long) {
+                plainArgs[index] = String.valueOf(arg);
+            } else if (arg instanceof Double) {
+                Double doubleValue = (Double) arg;
+                if (Double.isFinite(doubleValue)) {
+                    plainArgs[index] = BigDecimal.valueOf(doubleValue).toPlainString();
+                }
+            } else if (arg instanceof Float) {
+                Float floatValue = (Float) arg;
+                if (Float.isFinite(floatValue)) {
+                    plainArgs[index] = BigDecimal.valueOf(floatValue.doubleValue()).toPlainString();
+                }
             }
         }
         return plainArgs;

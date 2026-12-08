@@ -59,7 +59,7 @@ public final class SchedulePlanTailCalculator {
                 .flatMap(task -> task.getFormingTailSourceList().stream())
                 .forEach(source -> sourceMap.merge(resolveSourceIdentity(source), source,
                         SchedulePlanTailCalculator::mergeSourceSnapshot));
-        sourceMap.values().forEach(SchedulePlanTailCalculator::calculateSourceTail);
+        calculateSourceTailsByEmbryo(sourceMap.values());
 
         Map<String, List<ScheduleFormingTailSourceModel>> productSourceMap = sourceMap.values().stream()
                 .filter(source -> hasText(source.getProcessCode()))
@@ -249,6 +249,85 @@ public final class SchedulePlanTailCalculator {
         }
         source.setTailShiftKey(resolveFormingShiftKey(source.getSourceScheduleDate(), tailShiftOrder));
         source.setUnresolvedReason(null);
+    }
+
+    /**
+     * 按胎胚聚合去重后的来源曲线计算收尾班次；单来源或无胎胚时沿用单来源计算。
+     *
+     * @param sources 已按来源键去重的来源列表
+     */
+    private static void calculateSourceTailsByEmbryo(Collection<ScheduleFormingTailSourceModel> sources) {
+        if (sources == null || sources.isEmpty()) {
+            return;
+        }
+        Map<String, List<ScheduleFormingTailSourceModel>> embryoGroupMap = new LinkedHashMap<>();
+        for (ScheduleFormingTailSourceModel source : sources) {
+            if (source == null) {
+                continue;
+            }
+            if (!hasText(source.getProcessCode()) || !hasText(source.getEmbryoCode())) {
+                calculateSourceTail(source);
+                continue;
+            }
+            String groupKey = String.valueOf(source.getSourceScheduleDate()) + "|"
+                    + normalize(source.getProcessCode()) + "|" + normalize(source.getEmbryoCode());
+            embryoGroupMap.computeIfAbsent(groupKey, ignored -> new ArrayList<>()).add(source);
+        }
+        for (List<ScheduleFormingTailSourceModel> groupSources : embryoGroupMap.values()) {
+            if (groupSources.size() == 1) {
+                calculateSourceTail(groupSources.get(0));
+                continue;
+            }
+            boolean hasConflict = groupSources.stream()
+                    .anyMatch(source -> "SOURCE_SNAPSHOT_CONFLICT".equals(source.getUnresolvedReason()));
+            if (hasConflict) {
+                for (ScheduleFormingTailSourceModel source : groupSources) {
+                    source.setTailShiftKey(null);
+                    source.setUnresolvedReason("SOURCE_SNAPSHOT_CONFLICT");
+                }
+                continue;
+            }
+            Map<Integer, BigDecimal> mergedClassQtyMap = new LinkedHashMap<>();
+            BigDecimal maxRemainQty = null;
+            boolean hasNegativeRemain = false;
+            LocalDate scheduleDate = null;
+            for (ScheduleFormingTailSourceModel source : groupSources) {
+                if (scheduleDate == null && source.getSourceScheduleDate() != null) {
+                    scheduleDate = source.getSourceScheduleDate();
+                }
+                BigDecimal remainQty = source.getFormingTailRemainQty();
+                if (remainQty != null) {
+                    if (remainQty.compareTo(BigDecimal.ZERO) < 0) {
+                        hasNegativeRemain = true;
+                    } else {
+                        maxRemainQty = maxRemainQty == null ? remainQty : maxRemainQty.max(remainQty);
+                    }
+                }
+                if (source.getOriginalClassQtyMap() != null) {
+                    for (int shiftOrder = 1; shiftOrder <= FORMING_MAX_SHIFT_ORDER; shiftOrder++) {
+                        BigDecimal qty = source.getOriginalClassQtyMap().get(shiftOrder);
+                        if (qty != null && qty.compareTo(BigDecimal.ZERO) > 0) {
+                            mergedClassQtyMap.merge(shiftOrder, qty, BigDecimal::add);
+                        }
+                    }
+                }
+            }
+            Integer tailShiftOrder = hasNegativeRemain ? null : resolveSourceTailShift(mergedClassQtyMap, maxRemainQty);
+            if (tailShiftOrder == null) {
+                for (ScheduleFormingTailSourceModel source : groupSources) {
+                    source.setTailShiftKey(null);
+                    source.setUnresolvedReason(hasNegativeRemain
+                            ? "FORMING_TAIL_REMAIN_QTY_NEGATIVE"
+                            : resolveSourceUnresolvedReason(source));
+                }
+                continue;
+            }
+            ScheduleFormingShiftKey embryoTailShiftKey = resolveFormingShiftKey(scheduleDate, tailShiftOrder);
+            for (ScheduleFormingTailSourceModel source : groupSources) {
+                source.setTailShiftKey(embryoTailShiftKey);
+                source.setUnresolvedReason(null);
+            }
+        }
     }
 
     /**

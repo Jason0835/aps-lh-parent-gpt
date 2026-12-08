@@ -1,6 +1,6 @@
 package com.zlt.aps.common.engine.schedule.engine;
 
-import com.zlt.aps.common.core.utils.BigDecimalUtils;
+import cn.hutool.core.util.StrUtil;
 import com.zlt.aps.common.engine.quantity.PlanQuantityAllocationItem;
 import com.zlt.aps.common.engine.quantity.PlanQuantityAllocationUtils;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailQuotaCollectResult;
@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -358,10 +359,20 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
             List<T> groupSourceList = entry.getValue();
             T aggregateTask = groupSourceList.size() == 1
                     ? groupSourceList.get(0) : policy.copyDerivedTask(groupSourceList.get(0));
+            Set<String> mergedDepthMachineCodeSet = groupSourceList.stream()
+                    .map(ScheduleTaskDraftModel::getDepthMachineCodeSet)
+                    .filter(Objects::nonNull)
+                    .flatMap(Set::stream)
+                    .filter(StrUtil::isNotBlank)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            aggregateTask.setDepthMachineCodeSet(mergedDepthMachineCodeSet);
             SchedulePlanTailCalculator.mergeRuntimeMetadata(aggregateTask, groupSourceList);
             boolean formingShutdownCloseOut = groupSourceList.stream()
                     .allMatch(task -> Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag()));
+            boolean stockCoverageExemptBySpecialSpec = groupSourceList.stream()
+                    .allMatch(ScheduleDemandWindowSupport::isSpecialSpecSourceTask);
             aggregateTask.setFormingShutdownCloseOutFlag(formingShutdownCloseOut);
+            aggregateTask.setStockCoverageExemptBySpecialSpec(stockCoverageExemptBySpecialSpec);
             aggregateTask.setFormingShutdownCloseOutDemandQty(formingShutdownCloseOut
                     ? groupSourceList.stream().map(ScheduleTaskDraftModel::getFormingShutdownCloseOutDemandQty)
                     .map(this::nvl).reduce(BigDecimal.ZERO, BigDecimal::add)
@@ -380,12 +391,18 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
                     .map(this::resolveOriginalCurrentShiftDemandQty).reduce(BigDecimal.ZERO, BigDecimal::add);
             BigDecimal nextShiftDemandQty = this.sum(groupSourceList,
                     ScheduleTaskDraftModel::getNextShiftDemandQty);
-            boolean coverageWindowAvailable = groupSourceList.stream()
-                    .allMatch(sourceTask -> sourceTask.getStockCoverageDemandQty() != null);
-            BigDecimal stockCoverageDemandQty = coverageWindowAvailable
-                    ? this.sum(groupSourceList, ScheduleTaskDraftModel::getStockCoverageDemandQty) : null;
-            ScheduleStockCoverageWindowModel stockCoverageWindow = this.mergeStockCoverageWindow(groupSourceList,
-                    context.isTwoPhaseEnabled());
+            ScheduleStockCoverageWindowModel stockCoverageWindow = stockCoverageExemptBySpecialSpec
+                    ? null
+                    : this.mergeGroupWindow(groupSourceList, context.isTwoPhaseEnabled(),
+                    ScheduleDemandWindowSupport::resolveSourceCoverageWindow);
+            BigDecimal stockCoverageDemandQty = this.resolveGroupStockCoverageDemandQty(
+                    groupSourceList, stockCoverageExemptBySpecialSpec, stockCoverageWindow);
+            ScheduleStockCoverageWindowModel basePriorityWindow = this.mergeGroupWindow(
+                    groupSourceList, context.isTwoPhaseEnabled(), ScheduleTaskDraftModel::getBasePriorityWindow);
+            BigDecimal basePriorityDemandQty = this.resolveGroupBasePriorityDemandQty(
+                    groupSourceList, basePriorityWindow);
+            BigDecimal basePriorityShiftCount = this.resolveGroupBasePriorityShiftCount(
+                    groupSourceList, basePriorityWindow);
             BigDecimal guardDemandQty = this.resolveGroupGuardDemandQty(groupSourceList,
                     rawCurrentShiftDemandQty, guardWindowQtyMap);
             Integer formingLogicalShiftOrder = this.resolveGroupCurrentLogicalShiftOrder(groupSourceList,
@@ -404,8 +421,11 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
                 formingLogicalShiftOrder = groupSourceList.stream()
                         .map(ScheduleTaskDraftModel::getFormingLogicalShiftOrder).min(Integer::compareTo).orElse(null);
             }
-            if (context.isTwoPhaseEnabled() && !formingShutdownCloseOut) {
-                // 覆盖使用来源配置窗口；来源窗口缺失时明确回退两班，确保数值与窗口标签一致。
+            if (basePriorityDemandQty != null && basePriorityDemandQty.compareTo(currentShiftDemandQty) < 0) {
+                basePriorityDemandQty = currentShiftDemandQty;
+            }
+            if (context.isTwoPhaseEnabled() && !formingShutdownCloseOut && !stockCoverageExemptBySpecialSpec) {
+                // 覆盖使用来源配置窗口；非豁免组在来源窗口缺失时明确回退两班，确保数值与窗口标签一致。
                 stockCoverageDemandQty = stockCoverageWindow == null
                         ? currentShiftDemandQty.add(nextShiftDemandQty)
                         : this.sumStockCoverageWindow(stockCoverageWindow);
@@ -431,6 +451,9 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
             aggregateTask.setCurrentShiftDemandQty(currentShiftDemandQty);
             aggregateTask.setOriginalCurrentShiftDemandQty(originalCurrentShiftDemandQty);
             aggregateTask.setNextShiftDemandQty(nextShiftDemandQty);
+            aggregateTask.setBasePriorityShiftCount(basePriorityShiftCount);
+            aggregateTask.setBasePriorityWindow(basePriorityWindow);
+            aggregateTask.setBasePriorityDemandQty(basePriorityDemandQty);
             aggregateTask.setStockCoverageDemandQty(stockCoverageDemandQty);
             aggregateTask.setStockCoverageWindow(stockCoverageWindow);
             aggregateTask.setGuardDemandQty(guardDemandQty);
@@ -517,9 +540,7 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
                 || taskGroup.getSourceTaskList().isEmpty()) {
             return;
         }
-        boolean stockCoverageCovered = aggregateTask.getStockCoverageCovered() == null
-                ? Boolean.TRUE.equals(aggregateTask.getTwoShiftStockCovered())
-                : Boolean.TRUE.equals(aggregateTask.getStockCoverageCovered());
+        boolean stockCoverageCovered = ScheduleDemandWindowSupport.isEffectiveStockCoverageCovered(aggregateTask);
         Map<String, BigDecimal> sourceWeightMap = this.resolveSourceWeightMap(taskGroup.getSourceTaskList(),
                 aggregateTask, stockCoverageCovered);
         taskGroup.setSourceWeightMap(sourceWeightMap);
@@ -548,6 +569,10 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
             boolean sourceHasPostTailBlockedReason = SchedulePostTailTaskRuleApplier
                     .POST_TAIL_BLOCKED_REASON_CODE.equals(sourceTask.getUnplannedReasonCode());
             sourceTask.setSourceRequiredQty(sourceWeightMap.get(sourceBusinessKey));
+            sourceTask.setSixClockStockQty(aggregateTask.getSixClockStockQty());
+            sourceTask.setRollingStockQty(aggregateTask.getRollingStockQty());
+            sourceTask.setSupplyHours(aggregateTask.getSupplyHours());
+            sourceTask.setGuardShiftCount(aggregateTask.getGuardShiftCount());
             sourceTask.setStockDeductQty(stockDeductAllocationMap.get(sourceBusinessKey));
             sourceTask.setBaseDemandQty(baseDemandAllocationMap.get(sourceBusinessKey));
             sourceTask.setMinStartAdjustQty(minStartAllocationMap.get(sourceBusinessKey));
@@ -604,9 +629,7 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
     private void fillGroupFields(T task, G taskGroup) {
         task.setPlanGroupKey(taskGroup.getPlanGroupKey());
         task.setGroupSourceCount(taskGroup.getSourceTaskList().size());
-        boolean stockCoverageCovered = task.getStockCoverageCovered() == null
-                ? Boolean.TRUE.equals(task.getTwoShiftStockCovered())
-                : Boolean.TRUE.equals(task.getStockCoverageCovered());
+        boolean stockCoverageCovered = ScheduleDemandWindowSupport.isEffectiveStockCoverageCovered(task);
         BigDecimal groupRequiredQty = Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag())
                 ? this.nvl(task.getFormingShutdownCloseOutDemandQty())
                 : stockCoverageCovered
@@ -871,16 +894,9 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
                 || aggregateTask.getFormingGuardWindowQtyMap() == null
                 || aggregateTask.getFormingGuardWindowQtyMap().isEmpty()
                 || stockCoverageCovered) {
+            boolean shutdownCloseOut = Boolean.TRUE.equals(aggregateTask.getFormingShutdownCloseOutFlag());
             return sourceTaskList.stream().collect(Collectors.toMap(ScheduleTaskDraftModel::getBusinessKey,
-                    sourceTask -> Boolean.TRUE.equals(aggregateTask.getFormingShutdownCloseOutFlag())
-                            ? this.nvl(sourceTask.getFormingShutdownCloseOutDemandQty())
-                            : stockCoverageCovered
-                            ? this.nvl(sourceTask.getStockCoverageDemandQty() == null
-                            ? this.nvl(sourceTask.getCurrentShiftDemandQty()).add(
-                            this.nvl(sourceTask.getNextShiftDemandQty()))
-                            : sourceTask.getStockCoverageDemandQty())
-                            : this.nvl(sourceTask.getCurrentShiftDemandQty()).add(this.nvl(
-                            sourceTask.getGuardDemandQty())),
+                    sourceTask -> this.resolveSourceWeight(sourceTask, shutdownCloseOut, stockCoverageCovered),
                     BigDecimal::add, LinkedHashMap::new));
         }
         Map<String, BigDecimal> sourceWeightMap = sourceTaskList.stream()
@@ -905,141 +921,332 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
         return sourceWeightMap;
     }
 
+    private BigDecimal resolveSourceWeight(T sourceTask, boolean shutdownCloseOut, boolean stockCoverageCovered) {
+        if (shutdownCloseOut) {
+            return this.nvl(sourceTask.getFormingShutdownCloseOutDemandQty());
+        }
+        if (stockCoverageCovered) {
+            BigDecimal coverageDemand = this.resolveSourceCoverageWindowDemand(sourceTask);
+            if (coverageDemand != null) {
+                return this.nvl(coverageDemand);
+            }
+            return this.nvl(sourceTask.getCurrentShiftDemandQty()).add(this.nvl(sourceTask.getNextShiftDemandQty()));
+        }
+        return this.nvl(sourceTask.getCurrentShiftDemandQty()).add(this.nvl(sourceTask.getGuardDemandQty()));
+    }
+
+    private BigDecimal resolveGroupStockCoverageDemandQty(List<T> groupSourceList,
+                                                          boolean stockCoverageExemptBySpecialSpec,
+                                                          ScheduleStockCoverageWindowModel stockCoverageWindow) {
+        if (stockCoverageExemptBySpecialSpec) {
+            return null;
+        }
+        if (stockCoverageWindow != null) {
+            return this.sumStockCoverageWindow(stockCoverageWindow);
+        }
+        boolean allSourcesHaveCoverage = groupSourceList.stream()
+                .allMatch(sourceTask -> this.resolveSourceCoverageWindowDemand(sourceTask) != null);
+        if (!allSourcesHaveCoverage) {
+            return null;
+        }
+        return groupSourceList.stream()
+                .map(this::resolveSourceCoverageWindowDemand)
+                .map(this::nvl)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    private BigDecimal resolveGroupBasePriorityDemandQty(List<T> groupSourceList,
+                                                         ScheduleStockCoverageWindowModel basePriorityWindow) {
+        if (basePriorityWindow != null) {
+            return this.sumStockCoverageWindow(basePriorityWindow);
+        }
+        boolean anySourceHasPriorityDemand = groupSourceList.stream()
+                .anyMatch(source -> source.getBasePriorityDemandQty() != null);
+        if (!anySourceHasPriorityDemand) {
+            return null;
+        }
+        return groupSourceList.stream()
+                .map(source -> source.getBasePriorityDemandQty() != null
+                        ? this.nvl(source.getBasePriorityDemandQty())
+                        : this.nvl(source.getCurrentShiftDemandQty()).add(this.nvl(source.getNextShiftDemandQty())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    private BigDecimal resolveGroupBasePriorityShiftCount(List<T> groupSourceList,
+                                                          ScheduleStockCoverageWindowModel basePriorityWindow) {
+        if (basePriorityWindow != null) {
+            return basePriorityWindow.getShiftCount();
+        }
+        return groupSourceList.stream()
+                .map(ScheduleTaskDraftModel::getBasePriorityShiftCount)
+                .filter(Objects::nonNull)
+                .max(BigDecimal::compareTo)
+                .orElse(null);
+    }
+
+    private BigDecimal resolveSourceCoverageWindowDemand(T task) {
+        if (task == null) {
+            return null;
+        }
+        if (task.getStockCoverageDemandQty() != null) {
+            return task.getStockCoverageDemandQty();
+        }
+        ScheduleStockCoverageWindowModel internalWindow = task.getInternalStockCoverageWindow();
+        return internalWindow == null ? null : this.sumStockCoverageWindow(internalWindow);
+    }
+
     /**
-     * 合并计划组来源任务的库存覆盖窗口。
+     * 按两阶段或旧兼容口径合并同组来源任务的需求窗口（支持覆盖窗口与阶段 1 优先分配窗口）。
      *
-     * @param sourceTaskList 来源任务快照
-     * @param deduplicateSourceWindows 是否按来源和原消费班合并两阶段窗口
-     * @return 合并后的库存覆盖窗口；来源缺少窗口时返回 null
+     * @param sourceTaskList           来源任务快照
+     * @param deduplicateSourceWindows 是否按来源和原消费班合并两阶段异构窗口
+     * @param windowExtractor          来源窗口提取器
+     * @return 合并后的窗口；全部来源均缺少窗口时返回 {@code null}
      */
-    private ScheduleStockCoverageWindowModel mergeStockCoverageWindow(List<T> sourceTaskList,
-                                                                      boolean deduplicateSourceWindows) {
-        if (sourceTaskList == null || sourceTaskList.isEmpty()
-                || sourceTaskList.stream().anyMatch(task -> task.getStockCoverageWindow() == null)) {
+    private ScheduleStockCoverageWindowModel mergeGroupWindow(
+            List<T> sourceTaskList,
+            boolean deduplicateSourceWindows,
+            Function<T, ScheduleStockCoverageWindowModel> windowExtractor) {
+        if (sourceTaskList == null || sourceTaskList.isEmpty()) {
             return null;
         }
         if (!deduplicateSourceWindows) {
-            return this.mergeLegacyStockCoverageWindow(sourceTaskList);
+            if (sourceTaskList.stream().anyMatch(task -> windowExtractor.apply(task) == null)) {
+                return null;
+            }
+            return this.mergeLegacyWindow(sourceTaskList, windowExtractor);
         }
-        return this.mergeTwoPhaseStockCoverageWindows(sourceTaskList);
+        return this.mergeTwoPhaseHeterogeneousWindows(sourceTaskList, windowExtractor);
     }
 
     /**
-     * 保留非两阶段入口既有的库存覆盖窗口聚合口径。
+     * 保留非两阶段入口既有的窗口聚合口径。
      *
-     * @param sourceTaskList 来源任务
+     * @param sourceTaskList  来源任务
+     * @param windowExtractor 窗口提取器
      * @return 按旧兼容规则合并的窗口
      */
-    private ScheduleStockCoverageWindowModel mergeLegacyStockCoverageWindow(List<T> sourceTaskList) {
-        ScheduleStockCoverageWindowModel first = sourceTaskList.get(0).getStockCoverageWindow();
+    private ScheduleStockCoverageWindowModel mergeLegacyWindow(
+            List<T> sourceTaskList, Function<T, ScheduleStockCoverageWindowModel> windowExtractor) {
+        ScheduleStockCoverageWindowModel first = windowExtractor.apply(sourceTaskList.get(0));
         ScheduleStockCoverageWindowModel target = first.copy();
+        BigDecimal maxShiftCount = BigDecimal.ONE;
+        long finitePrefix = 0L;
+        for (T sourceTask : sourceTaskList) {
+            ScheduleStockCoverageWindowModel window = windowExtractor.apply(sourceTask);
+            BigDecimal sourceShiftCount = window.getShiftCount() == null
+                    ? BigDecimal.ONE : window.getShiftCount().max(BigDecimal.ONE);
+            maxShiftCount = maxShiftCount.max(sourceShiftCount);
+        }
+        int maxSlotCount = maxShiftCount.setScale(0, RoundingMode.CEILING).intValue();
+        for (T sourceTask : sourceTaskList) {
+            ScheduleStockCoverageWindowModel window = windowExtractor.apply(sourceTask);
+            int sourceSlotCount = Math.max(window.resolveSlotCount(), 1);
+            if (window.getDemandQtyByOffset() != null) {
+                for (Integer offset : window.getDemandQtyByOffset().keySet()) {
+                    if (offset != null && offset >= 0 && offset < sourceSlotCount) {
+                        finitePrefix = Math.max(finitePrefix, offset + 1L);
+                    }
+                }
+            }
+            Integer extStart = window.getExtrapolatedStartOffset();
+            BigDecimal extCount = window.getExtrapolatedShiftCount();
+            if (extStart != null && extCount != null && extCount.signum() > 0) {
+                int extSlotCount = extCount.setScale(0, RoundingMode.CEILING).intValue();
+                long end = (long) extStart + Math.min(extSlotCount, Math.max(0, sourceSlotCount - extStart));
+                finitePrefix = Math.max(finitePrefix, extStart);
+                if (end < maxSlotCount || extCount.stripTrailingZeros().scale() > 0) {
+                    finitePrefix = Math.max(finitePrefix, end);
+                }
+            } else if (sourceSlotCount < maxSlotCount) {
+                finitePrefix = Math.max(finitePrefix, sourceSlotCount);
+            }
+        }
+        int finiteLength = (int) Math.min(maxSlotCount, Math.max(0L, finitePrefix));
         Map<Integer, BigDecimal> demandMap = new LinkedHashMap<>();
-        sourceTaskList.forEach(sourceTask -> sourceTask.getStockCoverageWindow().getDemandQtyByOffset()
-                .forEach((offset, quantity) -> demandMap.merge(offset, this.nvl(quantity), BigDecimal::add)));
+        for (int offset = 0; offset < finiteLength; offset++) {
+            BigDecimal sum = BigDecimal.ZERO;
+            for (T sourceTask : sourceTaskList) {
+                ScheduleStockCoverageWindowModel window = windowExtractor.apply(sourceTask);
+                int sourceSlotCount = Math.max(window.resolveSlotCount(), 1);
+                if (offset < sourceSlotCount) {
+                    sum = sum.add(this.resolveStockCoverageDemandAtOffset(window, offset));
+                }
+            }
+            demandMap.put(offset, sum);
+        }
+        target.setShiftCount(maxShiftCount);
         target.setDemandQtyByOffset(demandMap);
-        BigDecimal totalDemandQty = demandMap.values().stream().map(this::nvl)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        Integer extrapolatedShiftCount = first.getExtrapolatedShiftCount();
-        if (extrapolatedShiftCount != null && extrapolatedShiftCount > 0) {
-            BigDecimal extrapolatedDemandQty = sourceTaskList.stream()
-                    .map(task -> task.getStockCoverageWindow().getExtrapolatedDemandQtyPerShift())
-                    .map(this::nvl).reduce(BigDecimal.ZERO, BigDecimal::add);
-            target.setExtrapolatedStartOffset(first.getExtrapolatedStartOffset());
+        BigDecimal extrapolatedShiftCount = maxShiftCount.subtract(BigDecimal.valueOf(finiteLength)).max(BigDecimal.ZERO);
+        BigDecimal extrapolatedDemandQty = BigDecimal.ZERO;
+        if (extrapolatedShiftCount.signum() > 0) {
+            for (T sourceTask : sourceTaskList) {
+                ScheduleStockCoverageWindowModel window = windowExtractor.apply(sourceTask);
+                int sourceSlotCount = Math.max(window.resolveSlotCount(), 1);
+                if (finiteLength < sourceSlotCount) {
+                    extrapolatedDemandQty = extrapolatedDemandQty.add(
+                            this.resolveStockCoverageDemandAtOffset(window, finiteLength));
+                }
+            }
+        }
+        if (extrapolatedShiftCount.signum() > 0 && extrapolatedDemandQty.signum() > 0) {
+            target.setExtrapolatedStartOffset(finiteLength);
             target.setExtrapolatedShiftCount(extrapolatedShiftCount);
             target.setExtrapolatedDemandQtyPerShift(extrapolatedDemandQty);
-            totalDemandQty = totalDemandQty.add(extrapolatedDemandQty.multiply(
-                    BigDecimalUtils.valueOf(extrapolatedShiftCount)));
+        } else {
+            target.setExtrapolatedStartOffset(null);
+            target.setExtrapolatedShiftCount(null);
+            target.setExtrapolatedDemandQtyPerShift(null);
         }
-        target.setTotalDemandQty(totalDemandQty);
+        target.setTotalDemandQty(ScheduleDemandWindowSupport.calculateWindowTotalDemand(target));
         return target;
     }
 
     /**
-     * 将来源窗口按原消费班对齐，同一来源同一消费班只保留一次。
+     * 将同组来源窗口按原成型逻辑班对齐并做异构并集合并（同来源同逻辑班取最大、跨来源相加）。
+     * 支持来源间 shiftCount 不一致以及有限封顶段与活跃外推段混排，合并后更新窗口 shiftCount 为并集实际跨度。
      *
-     * @param sourceTaskList 同一生产计划组的来源任务
-     * @return 合并后的完整窗口；班数不一致时返回空值
+     * @param sourceTaskList  同一生产计划组的来源任务
+     * @param windowExtractor 窗口提取器
+     * @return 合并后的完整窗口；全部来源均无窗口时返回 null
      */
-    private ScheduleStockCoverageWindowModel mergeTwoPhaseStockCoverageWindows(List<T> sourceTaskList) {
-        ScheduleStockCoverageWindowModel first = sourceTaskList.get(0).getStockCoverageWindow();
-        Integer shiftCount = first.getShiftCount();
-        if (shiftCount == null || shiftCount < 1 || sourceTaskList.stream()
-                .anyMatch(task -> !Objects.equals(shiftCount, task.getStockCoverageWindow().getShiftCount()))) {
+    private ScheduleStockCoverageWindowModel mergeTwoPhaseHeterogeneousWindows(
+            List<T> sourceTaskList, Function<T, ScheduleStockCoverageWindowModel> windowExtractor) {
+        ScheduleStockCoverageWindowModel template = null;
+        Map<T, ScheduleStockCoverageWindowModel> resolvedWindows = new IdentityHashMap<>();
+        for (T task : sourceTaskList) {
+            ScheduleStockCoverageWindowModel window = windowExtractor.apply(task);
+            if (window != null && window.getShiftCount() != null
+                    && window.getShiftCount().compareTo(BigDecimal.ONE) >= 0) {
+                if (template == null) {
+                    template = window;
+                }
+                resolvedWindows.put(task, window);
+            }
+        }
+        if (template == null) {
             return null;
         }
         if (sourceTaskList.size() == 1) {
-            return first.copy();
+            return template.copy();
+        }
+        // 个别缺失窗口的混排来源按其当班需求构造成单班兜底窗参与并集，避免整组退回 null。
+        for (T task : sourceTaskList) {
+            resolvedWindows.computeIfAbsent(task, this::buildFallbackSingleShiftWindow);
         }
         int firstShift = sourceTaskList.stream().map(this::resolveStockCoverageWindowStartShift)
                 .min(Integer::compareTo).orElse(0);
-        ScheduleStockCoverageWindowModel target = first.copy();
+        BigDecimal unionEndOffset = BigDecimal.ZERO;
+        for (T task : sourceTaskList) {
+            long startOffset = (long) this.resolveStockCoverageWindowStartShift(task) - firstShift;
+            ScheduleStockCoverageWindowModel window = resolvedWindows.get(task);
+            unionEndOffset = unionEndOffset.max(BigDecimal.valueOf(startOffset).add(window.getShiftCount()));
+        }
+        BigDecimal totalShiftCount = unionEndOffset.max(BigDecimal.ONE);
+        int totalSlotCount = totalShiftCount.setScale(0, RoundingMode.CEILING).intValue();
+        ScheduleStockCoverageWindowModel target = template.copy();
+        target.setShiftCount(totalShiftCount);
         Map<Integer, BigDecimal> demandMap = new LinkedHashMap<>();
-        int finiteLength = this.resolveStockCoverageFinitePrefixLength(sourceTaskList, firstShift, shiftCount);
+        int finiteLength = this.resolveHeterogeneousFinitePrefixLength(
+                sourceTaskList, resolvedWindows, firstShift, totalSlotCount);
         for (int offset = 0; offset < finiteLength; offset++) {
-            demandMap.put(offset, this.mergeStockCoverageDemandAtOffset(sourceTaskList, firstShift, offset));
+            demandMap.put(offset, this.mergeWindowDemandAtOffset(sourceTaskList, resolvedWindows, firstShift, offset));
         }
         target.setDemandQtyByOffset(demandMap);
-        int extrapolatedCount = shiftCount - finiteLength;
-        BigDecimal extrapolatedDemand = extrapolatedCount == 0 ? BigDecimal.ZERO
-                : this.mergeStockCoverageDemandAtOffset(sourceTaskList, firstShift, finiteLength);
-        // 连续外推段保持紧凑表示，避免配置班数较大时逐班创建大量对象。
-        target.setExtrapolatedStartOffset(extrapolatedCount == 0 ? null : finiteLength);
-        target.setExtrapolatedShiftCount(extrapolatedCount == 0 ? null : extrapolatedCount);
-        target.setExtrapolatedDemandQtyPerShift(extrapolatedCount == 0 ? null : extrapolatedDemand);
+        BigDecimal extrapolatedCount = totalShiftCount.subtract(BigDecimal.valueOf(finiteLength)).max(BigDecimal.ZERO);
+        BigDecimal extrapolatedDemand = extrapolatedCount.signum() == 0 ? BigDecimal.ZERO
+                : this.mergeWindowDemandAtOffset(sourceTaskList, resolvedWindows, firstShift, finiteLength);
+        if (extrapolatedCount.signum() > 0 && extrapolatedDemand.signum() > 0) {
+            target.setExtrapolatedStartOffset(finiteLength);
+            target.setExtrapolatedShiftCount(extrapolatedCount);
+            target.setExtrapolatedDemandQtyPerShift(extrapolatedDemand);
+        } else {
+            target.setExtrapolatedStartOffset(null);
+            target.setExtrapolatedShiftCount(null);
+            target.setExtrapolatedDemandQtyPerShift(null);
+            extrapolatedCount = BigDecimal.ZERO;
+            extrapolatedDemand = BigDecimal.ZERO;
+        }
         BigDecimal total = demandMap.values().stream().map(this::nvl).reduce(BigDecimal.ZERO, BigDecimal::add);
-        target.setTotalDemandQty(total.add(extrapolatedDemand.multiply(BigDecimalUtils.valueOf(extrapolatedCount))));
+        target.setTotalDemandQty(total.add(extrapolatedDemand.multiply(extrapolatedCount)));
         return target;
     }
 
+    private ScheduleStockCoverageWindowModel buildFallbackSingleShiftWindow(T task) {
+        ScheduleStockCoverageWindowModel fallback = new ScheduleStockCoverageWindowModel();
+        fallback.setShiftCount(BigDecimal.ONE);
+        BigDecimal currentQty = this.nvl(task.getCurrentShiftDemandQty());
+        Map<Integer, BigDecimal> singleOffset = new LinkedHashMap<>();
+        singleOffset.put(0, currentQty);
+        fallback.setDemandQtyByOffset(singleOffset);
+        fallback.setTotalDemandQty(currentQty);
+        return fallback;
+    }
+
     /**
-     * 确定合并窗口中需逐班表示的前缀，后续需求为稳定外推值。
+     * 计算异构并集窗口需逐班展开的有限前缀长度；此后所有仍活跃来源均处于稳定外推段且终点对齐总跨度。
      *
-     * @param tasks      来源任务
-     * @param firstShift 组内最早来源班次
-     * @param shiftCount 配置覆盖班数
+     * @param tasks          来源任务
+     * @param resolvedWindows 来源已解析窗口映射
+     * @param firstShift     组内最早起始逻辑班
+     * @param totalSlotCount 并集总跨度槽位数
      * @return 逐班明细长度
      */
-    private int resolveStockCoverageFinitePrefixLength(List<T> tasks, int firstShift, int shiftCount) {
-        long finiteLength = 0;
+    private int resolveHeterogeneousFinitePrefixLength(List<T> tasks,
+                                                       Map<T, ScheduleStockCoverageWindowModel> resolvedWindows,
+                                                       int firstShift, int totalSlotCount) {
+        long finiteLength = 0L;
         for (T task : tasks) {
             long startOffset = (long) this.resolveStockCoverageWindowStartShift(task) - firstShift;
-            ScheduleStockCoverageWindowModel window = task.getStockCoverageWindow();
+            ScheduleStockCoverageWindowModel window = resolvedWindows.get(task);
+            int sourceSlotCount = Math.max(window.resolveSlotCount(), 1);
             if (window.getDemandQtyByOffset() != null) {
                 for (Integer offset : window.getDemandQtyByOffset().keySet()) {
-                    if (offset != null && offset >= 0 && offset < shiftCount) {
+                    if (offset != null && offset >= 0 && offset < sourceSlotCount) {
                         finiteLength = Math.max(finiteLength, startOffset + offset + 1);
                     }
                 }
             }
             Integer extrapolatedStart = window.getExtrapolatedStartOffset();
-            Integer extrapolatedCount = window.getExtrapolatedShiftCount();
-            if (extrapolatedStart != null && extrapolatedCount != null && extrapolatedCount > 0) {
+            BigDecimal extrapolatedCount = window.getExtrapolatedShiftCount();
+            if (extrapolatedStart != null && extrapolatedCount != null && extrapolatedCount.signum() > 0) {
+                int extSlotCount = extrapolatedCount.setScale(0, RoundingMode.CEILING).intValue();
                 long start = startOffset + extrapolatedStart;
-                long end = start + extrapolatedCount;
+                long end = start + Math.min(extSlotCount, Math.max(0, sourceSlotCount - extrapolatedStart));
                 finiteLength = Math.max(finiteLength, start);
-                if (end < shiftCount) {
+                if (end < totalSlotCount || extrapolatedCount.stripTrailingZeros().scale() > 0) {
                     finiteLength = Math.max(finiteLength, end);
+                }
+            } else {
+                long sourceEnd = startOffset + sourceSlotCount;
+                if (sourceEnd < totalSlotCount || (window.getShiftCount() != null
+                        && window.getShiftCount().stripTrailingZeros().scale() > 0)) {
+                    finiteLength = Math.max(finiteLength, sourceEnd);
                 }
             }
         }
-        return (int) Math.min(shiftCount, Math.max(0, finiteLength));
+        return (int) Math.min(totalSlotCount, Math.max(0L, finiteLength));
     }
 
     /**
-     * 对齐指定班次并合并需求，同来源取最大值，不同来源相加。
+     * 对齐指定逻辑班偏移并合并需求，同来源取最大值，不同来源相加。
      *
-     * @param tasks       来源任务
-     * @param firstShift  组内最早来源班次
-     * @param groupOffset 组窗口内的班次偏移
+     * @param tasks           来源任务
+     * @param resolvedWindows 来源已解析窗口映射
+     * @param firstShift      组内最早起始逻辑班
+     * @param groupOffset     组窗口内的相对班次偏移
      * @return 该班次的去重需求
      */
-    private BigDecimal mergeStockCoverageDemandAtOffset(List<T> tasks, int firstShift, int groupOffset) {
+    private BigDecimal mergeWindowDemandAtOffset(List<T> tasks,
+                                                 Map<T, ScheduleStockCoverageWindowModel> resolvedWindows,
+                                                 int firstShift, int groupOffset) {
         Map<String, BigDecimal> demandBySource = new LinkedHashMap<>();
         tasks.forEach(task -> {
+            ScheduleStockCoverageWindowModel window = resolvedWindows.get(task);
             int sourceOffset = groupOffset - (this.resolveStockCoverageWindowStartShift(task) - firstShift);
-            if (sourceOffset >= 0 && sourceOffset < task.getStockCoverageWindow().getShiftCount()) {
+            if (sourceOffset >= 0 && sourceOffset < Math.max(window.resolveSlotCount(), 1)) {
                 demandBySource.merge(this.resolveStockCoverageSourceWindowKey(task),
-                        this.resolveStockCoverageDemandAtOffset(task.getStockCoverageWindow(), sourceOffset),
+                        this.resolveStockCoverageDemandAtOffset(window, sourceOffset),
                         BigDecimal::max);
             }
         });
@@ -1058,13 +1265,12 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
         if (demandMap != null && demandMap.containsKey(offset)) {
             return this.nvl(demandMap.get(offset));
         }
-        Integer extrapolatedStartOffset = window.getExtrapolatedStartOffset();
-        Integer extrapolatedShiftCount = window.getExtrapolatedShiftCount();
-        if (extrapolatedStartOffset != null && extrapolatedShiftCount != null
-                && offset >= extrapolatedStartOffset && offset < extrapolatedStartOffset + extrapolatedShiftCount) {
-            return this.nvl(window.getExtrapolatedDemandQtyPerShift());
+        BigDecimal factor = window.resolveExtrapolatedShiftFactor(offset);
+        if (factor.signum() <= 0) {
+            return BigDecimal.ZERO;
         }
-        return BigDecimal.ZERO;
+        BigDecimal perShift = this.nvl(window.getExtrapolatedDemandQtyPerShift());
+        return factor.compareTo(BigDecimal.ONE) >= 0 ? perShift : perShift.multiply(factor);
     }
 
     /**
@@ -1106,10 +1312,10 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
         }
         BigDecimal totalDemandQty = window.getDemandQtyByOffset().values().stream().map(this::nvl)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        Integer extrapolatedShiftCount = window.getExtrapolatedShiftCount();
-        if (extrapolatedShiftCount != null && extrapolatedShiftCount > 0) {
+        BigDecimal extrapolatedShiftCount = window.getExtrapolatedShiftCount();
+        if (extrapolatedShiftCount != null && extrapolatedShiftCount.signum() > 0) {
             totalDemandQty = totalDemandQty.add(this.nvl(window.getExtrapolatedDemandQtyPerShift())
-                    .multiply(BigDecimalUtils.valueOf(extrapolatedShiftCount)));
+                    .multiply(extrapolatedShiftCount));
         }
         return totalDemandQty;
     }
@@ -1226,19 +1432,21 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
 
     public Map<String, Object> buildTwoShiftCoverageEvidence(T task) {
         Map<String, Object> evidence = new LinkedHashMap<>();
-        boolean newSpecBypass = task.getInputSnapshotKey() == null
+        boolean specialSpecExempt = ScheduleDemandWindowSupport.isSpecialSpecCoverageExempt(task);
+        boolean newSpecBypass = specialSpecExempt
                 && task.getCommonNewSpecInfo() != null && task.getCommonNewSpecInfo().isNewSpecHit();
-        boolean experimentBypass = task.getInputSnapshotKey() == null
+        boolean experimentBypass = specialSpecExempt && !newSpecBypass
                 && task.getCommonExperimentSpecInfo() != null
                 && task.getCommonExperimentSpecInfo().isExperimentSpecHit();
         boolean formingShutdownCloseOut = Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag());
-        evidence.put("applicable", !newSpecBypass && !experimentBypass && !formingShutdownCloseOut
+        evidence.put("applicable", !specialSpecExempt && !formingShutdownCloseOut
                 && task.getPlanQty() != null);
-        evidence.put("bypassReason", newSpecBypass ? "NEW_SPEC_ADVANCE"
-                : experimentBypass ? "EXPERIMENT_SPEC_ADVANCE_WINDOW"
-                : formingShutdownCloseOut ? "FORMING_SHUTDOWN_CLOSE_OUT" : null);
+        evidence.put("bypassReason", this.resolveCoverageBypassReason(
+                newSpecBypass, experimentBypass, specialSpecExempt, formingShutdownCloseOut));
         evidence.put("currentShiftDemandQty", task.getCurrentShiftDemandQty());
         evidence.put("nextShiftDemandQty", task.getNextShiftDemandQty());
+        evidence.put("basePriorityShiftCount", task.getBasePriorityShiftCount());
+        evidence.put("basePriorityDemandQty", task.getBasePriorityDemandQty());
         evidence.put("rollingStockQty", task.getRollingStockQty());
         evidence.put("twoShiftDemandQty", task.getTwoShiftDemandQty());
         evidence.put("twoShiftStockGapQty", task.getTwoShiftStockGapQty());
@@ -1255,6 +1463,23 @@ public final class PlanCalculationEngine<C extends PlanCalculationContext<T, F, 
         evidence.put("twoShiftLeadTask", task.getTwoShiftLeadTask());
         evidence.put("finalPlanQty", task.getPlanQty());
         return evidence;
+    }
+
+    private String resolveCoverageBypassReason(boolean newSpecBypass, boolean experimentBypass,
+                                               boolean specialSpecExempt, boolean formingShutdownCloseOut) {
+        if (newSpecBypass) {
+            return "NEW_SPEC_ADVANCE";
+        }
+        if (experimentBypass) {
+            return "EXPERIMENT_SPEC_ADVANCE_WINDOW";
+        }
+        if (specialSpecExempt) {
+            return "SPECIAL_SPEC_EXEMPT";
+        }
+        if (formingShutdownCloseOut) {
+            return "FORMING_SHUTDOWN_CLOSE_OUT";
+        }
+        return null;
     }
 
     /**

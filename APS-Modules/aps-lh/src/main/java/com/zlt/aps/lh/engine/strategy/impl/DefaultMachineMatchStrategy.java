@@ -3805,7 +3805,7 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
      * 按正式选机统一口径计算单台候选的全部可变软排序指标。
      *
      * <p>模壳比较不再使用 SKU 全部关联模具的模壳并集，而是先无副作用预分配当前候选
-     * 实际会使用的具体目标模具，再与选机前机台真实绑定模具比较。这样同一 SKU 关联的
+     * 实际会使用的具体目标模具，再与机台切换前实际生产模具比较。这样同一 SKU 关联的
      * 其它模具即使恰好与机台同模壳，也不能把当前候选误判为同模壳。</p>
      *
      * @param context 排程上下文
@@ -3819,11 +3819,24 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
             MachineScheduleDTO machine) {
         Set<String> targetMouldCodeSet = this.resolveCandidateTargetMouldCodeSet(
                 context, sku, machine);
-        Set<String> machineBoundMouldCodeSet = Objects.isNull(context)
-                || Objects.isNull(machine) || StringUtils.isEmpty(machine.getMachineCode())
-                ? Collections.<String>emptySet()
-                : resolveMouldResourceContext(context)
-                .resolveMachineBoundMouldCodes(machine.getMachineCode());
+        Set<String> previousMouldCodes = context == null || machine == null || StringUtils.isEmpty(machine.getMachineCode())
+                ? Collections.emptySet() : MouldSelectionPolicy.actualMoulds(context, machine.getMachineCode());
+        return this.evaluateMouldMatch(context, sku, machine, targetMouldCodeSet, previousMouldCodes);
+    }
+
+    /**
+     * 按同一前料和具体模具计算候选的完整适配指标，供新增和置换共用。
+     *
+     * @param context 本轮资源
+     * @param sku 候选物料
+     * @param machine 记录切换前物料和规格的机台
+     * @param targetMouldCodeSet 候选目标模具
+     * @param machineBoundMouldCodeSet 切换前实际生产的模具
+     * @return 冻结的完整适配指标
+     */
+    @Override
+    public MachinePriorityMetricSnapshot evaluateMouldMatch(LhScheduleContext context, SkuScheduleDTO sku,
+            MachineScheduleDTO machine, Set<String> targetMouldCodeSet, Set<String> machineBoundMouldCodeSet) {
         Set<String> targetMouldShellStandardSet =
                 this.resolveMouldShellStandardSet(context, targetMouldCodeSet);
         Set<String> machineBoundMouldShellStandardSet =
@@ -4445,7 +4458,7 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
      * 解析当前候选具体目标模具与机台当前在机模具的实际同模壳命中值。
      * <p>目标侧先复用正式模具分配器无副作用预分配，得到当前候选实际会使用的具体模具，
      * 再按“具体目标模具 -> 模具台账 -> 模壳型号”解析；候选机台侧严格按
-     * “选机前运行态绑定模具号 -> 模具台账 -> 模壳型号”解析。SKU 其它关联模具和机台模套
+     * “切换前实际生产模具号 -> 模具台账 -> 模壳型号”解析。SKU 其它关联模具和机台模套
      * 均不得作为同模壳依据。</p>
      *
      * @param context 排程上下文
@@ -4464,8 +4477,7 @@ public class DefaultMachineMatchStrategy implements IMachineMatchStrategy {
                 context, sku, machine);
         Set<String> targetMouldShellStandardSet =
                 this.resolveMouldShellStandardSet(context, targetMouldCodeSet);
-        Set<String> machineBoundMouldCodeSet = resolveMouldResourceContext(context)
-                .resolveMachineBoundMouldCodes(machine.getMachineCode());
+        Set<String> machineBoundMouldCodeSet = MouldSelectionPolicy.actualMoulds(context, machine.getMachineCode());
         Set<String> machineBoundMouldShellStandardSet =
                 this.resolveMouldShellStandardSet(context, machineBoundMouldCodeSet);
         if (CollectionUtils.isEmpty(targetMouldShellStandardSet)

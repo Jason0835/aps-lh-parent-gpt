@@ -69,12 +69,33 @@ public final class SchedulePostTailPlanQtyCalculator {
         BigDecimal currentDemandQty = nvl(task.getCurrentShiftDemandQty());
         BigDecimal guardDemandQty = nvl(task.getGuardDemandQty());
         BigDecimal stockQty = nvl(task.getRollingStockQty());
-        // 两阶段基础请求独立于备库窗口，禁排缺口须覆盖两者较大值。
-        BigDecimal demandAfterCurrent = twoPhase ? guardDemandQty.max(nvl(task.getNextShiftDemandQty()))
-                : guardDemandQty;
-        BigDecimal grossDemandQty = currentDemandQty.add(demandAfterCurrent);
-        BigDecimal blockedQty = grossDemandQty.subtract(stockQty).max(BigDecimal.ZERO);
-        BigDecimal stockDeductQty = stockQty.min(grossDemandQty).max(BigDecimal.ZERO);
+        boolean coverageCovered = ScheduleDemandWindowSupport.isEffectiveStockCoverageCovered(task);
+        BigDecimal blockedQty;
+        BigDecimal stockDeductQty;
+        if (coverageCovered) {
+            // 库存覆盖起排硬门禁优先于收尾间隔禁排：已覆盖时本班不起排，不再产生禁排缺口。
+            blockedQty = BigDecimal.ZERO;
+            BigDecimal coverageDemandQty = task.getStockCoverageDemandQty() != null
+                    ? nvl(task.getStockCoverageDemandQty())
+                    : currentDemandQty.add(nvl(task.getNextShiftDemandQty()));
+            stockDeductQty = stockQty.min(coverageDemandQty).max(BigDecimal.ZERO);
+        } else {
+            BigDecimal demandAfterCurrent;
+            if (ScheduleDemandOnlyQuantityPolicy.enabled(task)) {
+                // 纯试制/量试按需生产仅覆盖当班，不以备库或跨班优先需求放大禁排缺口。
+                demandAfterCurrent = BigDecimal.ZERO;
+            } else {
+                // 两阶段基础请求按参数化优先分配窗口计算，禁排缺口须覆盖优先分配与备库窗口两者较大值。
+                BigDecimal priorityAfterCurrent = task.getBasePriorityDemandQty() != null
+                        ? nvl(task.getBasePriorityDemandQty()).subtract(currentDemandQty).max(BigDecimal.ZERO)
+                        : nvl(task.getNextShiftDemandQty());
+                demandAfterCurrent = twoPhase ? guardDemandQty.max(priorityAfterCurrent)
+                        : guardDemandQty;
+            }
+            BigDecimal grossDemandQty = currentDemandQty.add(demandAfterCurrent);
+            blockedQty = grossDemandQty.subtract(stockQty).max(BigDecimal.ZERO);
+            stockDeductQty = stockQty.min(grossDemandQty).max(BigDecimal.ZERO);
+        }
         task.setPostTailBlockedQty(blockedQty);
         task.setStockDeductQty(stockDeductQty);
         // 禁排不代表生产，班末库存仍须扣除本班实际消耗，避免把班初库存冻结到下一班。
@@ -89,7 +110,7 @@ public final class SchedulePostTailPlanQtyCalculator {
         task.setPreLossPlanQty(blockedQty);
         task.setPlanQtyBeforeToolLimit(blockedQty);
         task.setPlanQty(blockedQty);
-        task.setCalcFormulaDesc("收尾后起排班次限制");
+        task.setCalcFormulaDesc(coverageCovered ? "配置库存覆盖窗口已覆盖，本班不起排" : "收尾后起排班次限制");
 
         result.setBaseDemandQty(blockedQty);
         result.setLossAddQty(BigDecimal.ZERO);

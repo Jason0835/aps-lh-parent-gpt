@@ -1,6 +1,7 @@
 package com.zlt.aps.lh.service.impl;
 
 import com.zlt.aps.lh.util.HistoricalMouldCleaningTransferSupport;
+import com.zlt.aps.lh.util.SandBlastChangeoverSupport;
 import com.zlt.aps.lh.api.constant.*;
 import com.zlt.aps.lh.api.domain.dto.*;
 import com.zlt.aps.lh.api.domain.entity.*;
@@ -758,8 +759,6 @@ public class LhCleaningPlanFinalizer {
                 HistoricalMouldCleaningTransferSupport.sources(context)
                         .filter(source -> HistoricalMouldCleaningTransferSupport.isDetached(context, source)))
                 .filter(Objects::nonNull)
-                .filter(event -> Objects.nonNull(event.getCleanEndTime())
-                        && !plan.getPlanDate().before(event.getCleanEndTime()))
                 .filter(event -> StringUtils.equals(
                         event.getContinuationMaterialCode(), plan.getAfterMaterialCode()))
                 .filter(event -> StringUtils.equals(
@@ -769,6 +768,10 @@ public class LhCleaningPlanFinalizer {
                 .filter(event -> StringUtils.isNotEmpty(event.getMouldCode())
                         && LhMouldCodeUtil.splitMouldCode(event.getMouldCode())
                         .equals(LhMouldCodeUtil.splitMouldCode(plan.getMouldCode())))
+                .filter(event -> event.getCleanEndTime() != null && (!plan.getPlanDate().before(event.getCleanEndTime())
+                        || context.getMachineAssignmentMap().getOrDefault(plan.getLhMachineCode(), Collections.emptyList())
+                        .stream().anyMatch(result -> plan.getPlanDate().equals(result.getMouldChangeStartTime())
+                                && SandBlastChangeoverSupport.isCommittedReceiver(context, result, event))))
                 .min(Comparator.comparing(MachineCleaningWindowDTO::getCleanEndTime))
                 .orElse(null);
     }

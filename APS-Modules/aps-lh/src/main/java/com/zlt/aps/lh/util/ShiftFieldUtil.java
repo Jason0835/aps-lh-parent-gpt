@@ -279,6 +279,16 @@ public final class ShiftFieldUtil {
     }
 
     /**
+     * 判断班次排产状态是否为试制或量试。
+     *
+     * @param shiftIsEnd 班次排产状态标记
+     * @return 试制或量试班次返回 true
+     */
+    public static boolean isTrialShift(String shiftIsEnd) {
+        return SHIFT_END_TRIAL.equals(shiftIsEnd) || SHIFT_END_MASS_TRIAL.equals(shiftIsEnd);
+    }
+
+    /**
      * 获取班次收尾标记。
      *
      * @param result 排程结果

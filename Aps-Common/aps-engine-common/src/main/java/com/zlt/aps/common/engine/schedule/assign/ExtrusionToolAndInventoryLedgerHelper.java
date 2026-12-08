@@ -9,31 +9,11 @@ import com.zlt.aps.common.engine.schedule.constraint.AbstractToolLedgerCalculato
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleConstraintCalculator;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleToolLedgerResult;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleToolLedgerSnapshot;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentEngine;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleContextModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleDemandOnlyQuantityPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleParamValueModel;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailCloseOutEvaluator;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleProcessLogFormatter;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTrace;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSettlementMode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleShiftToolDemand;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseQuantityCalculator;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseSourceWindows;
+import com.zlt.aps.common.engine.schedule.engine.*;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.text.MessageFormat;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -328,6 +308,15 @@ public final class ExtrusionToolAndInventoryLedgerHelper {
             if (tailQuotaCapped) {
                 BigDecimal quotaCappedQty = this.constraintCalculator.capByTailQuota(
                         normalizedRequestedQty, tailQuotaAvailable);
+                ScheduleTaskNode<T> existingNode = context.getTaskNode(processLogTaskBusinessKey);
+                BigDecimal existingQty = existingNode == null ? BigDecimal.ZERO : this.nvl(existingNode.getPlanQty());
+                BigDecimal tailMinPlanQty = this.constraintCalculator.resolveEffectiveTailMinPlanQty(
+                        task.getTailMinPlanQty());
+                BigDecimal remainingTailMinFloor = tailMinPlanQty.subtract(existingQty).max(BigDecimal.ZERO);
+                if (quotaCappedQty.signum() > 0 && remainingTailMinFloor.signum() > 0
+                        && quotaCappedQty.compareTo(remainingTailMinFloor) < 0) {
+                    quotaCappedQty = remainingTailMinFloor.min(normalizedRequestedQty);
+                }
                 BigDecimal toolCeilingQty = limitResult.getAllowedPlanQty().setScale(0, RoundingMode.CEILING);
                 actualAssignedQty = quotaCappedQty.min(toolCeilingQty).max(BigDecimal.ZERO);
                 overdrawnRecorder.record(task, actualAssignedQty, limitResult.getAllowedPlanQty());
@@ -427,6 +416,9 @@ public final class ExtrusionToolAndInventoryLedgerHelper {
             ScheduleContextModel<T, ?, ?, ?, ?> context,
             String vehicleRateParamCode,
             int calcScale) {
+        BigDecimal stockConsumptionDemandQty = Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag())
+                ? this.nvl(task.getFormingShutdownCloseOutDemandQty()) : this.nvl(task.getCurrentShiftDemandQty());
+        task.setPlanStockQty(this.nvl(task.getRollingStockQty()).subtract(stockConsumptionDemandQty).max(BigDecimal.ZERO));
         BigDecimal currentAvailableToolQty = this.resolveCurrentAvailableToolQty(context, task);
         if (currentAvailableToolQty == null) {
             task.setToolLedgerOrder(context.nextToolLedgerOrder());
@@ -552,9 +544,9 @@ public final class ExtrusionToolAndInventoryLedgerHelper {
                 evidence.put("closing", runtimeStockMap.getOrDefault(product, BigDecimal.ZERO));
                 evidence.put("shortage", context.getProductShiftShortageMap().get(product + "|" + shiftOrder));
                 context.getTwoPhaseShiftCloseEvidence().add(evidence);
-                context.appendDeferredShiftProcessLog(shiftOrder, "{0}", MessageFormat.format(
-                        I18nUtil.getMessage(shiftCloseI18n), product,
-                        evidence.get("opening"), assigned, consumed, evidence.get("closing"), evidence.get("shortage")));
+                context.appendDeferredShiftProcessLog(shiftOrder, I18nUtil.getMessage(shiftCloseI18n),
+                        product, evidence.get("opening"), assigned, consumed,
+                        evidence.get("closing"), evidence.get("shortage"));
             });
         }
         SchedulePostTailCloseOutEvaluator.confirmAfterInventoryClose(context.getTaskDraftList(),

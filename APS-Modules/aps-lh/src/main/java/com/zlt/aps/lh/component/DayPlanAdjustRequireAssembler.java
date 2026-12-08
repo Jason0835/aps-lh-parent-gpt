@@ -415,7 +415,6 @@ public class DayPlanAdjustRequireAssembler {
             if (StringUtils.isEmpty(dto.getSpecCode())) {
                 dto.setSpecCode(constructionRef.getSpecCode());
             }
-            dto.setEmbryoNo(constructionRef.getEmbryoNo());
         }
     }
 
@@ -491,12 +490,8 @@ public class DayPlanAdjustRequireAssembler {
     /**
      * 从月计划定稿回填日计划调整SKU缺失的月计划来源字段。
      *
-     * <p>日计划调整物料在月计划定稿中存在原始总量为0的记录，其施工阶段、结构类型、寸口、
-     * 品牌、主材描述、需求计划版本和试制量试需求量应与正常月计划SKU同源取值。仅在DTO字段
-     * 为空（或试制需求量为初始0）时回填，不覆盖组装器已从调整记录或主数据取得的值；
-     * 月计划定稿记录未命中时保持现状，不引入默认值兜底。查找复用
-     * {@link MonthPlanDateResolver#resolvePlan} 中心规则，以调整记录的年月为需求身份，
-     * 与 {@code hasPositiveMonthPlan} 的匹配键保持一致。</p>
+     * <p>按调整年月、物料及产品状态优先使用常规定稿。窗口外补查的定稿只提供
+     * 施工状态和胎胚描述，不能把正常月计划量带入独立调整需求。</p>
      *
      * @param context  排程上下文
      * @param dto      日计划调整 SKU DTO
@@ -513,20 +508,46 @@ public class DayPlanAdjustRequireAssembler {
         LocalDate planMonthDate = LocalDate.of(adjustVo.getYear(), adjustVo.getMonth(), 1);
         FactoryMonthPlanProductionFinalResult monthPlan = MonthPlanDateResolver.resolvePlan(
                 context, adjustVo.getMaterialCode(), adjustVo.getProductStatus(), planMonthDate);
-        if (Objects.isNull(monthPlan)) {
-            log.warn("硫化日计划调整物料未命中月计划定稿, 月计划来源字段保持为空, factoryCode: {}, materialCode: {}, "
-                            + "productStatus: {}, year: {}, month: {}",
-                    context.getFactoryCode(), adjustVo.getMaterialCode(), adjustVo.getProductStatus(),
+        // 中心解析器兼容无年月记录及未指定状态的调用，日调整只接受精确身份。
+        if (monthPlan != null && (!Objects.equals(monthPlan.getYear(), adjustVo.getYear())
+                || !Objects.equals(monthPlan.getMonth(), adjustVo.getMonth())
+                || !StringUtils.equals(StringUtils.trimToEmpty(monthPlan.getProductStatus()),
+                        StringUtils.trimToEmpty(adjustVo.getProductStatus())))) {
+            monthPlan = null;
+        }
+        FactoryMonthPlanProductionFinalResult fieldSource = monthPlan;
+        if (fieldSource == null) {
+            String key = MonthPlanDateResolver.buildMaterialMonthKey(
+                    MonthPlanDateResolver.buildMaterialStatusKey(adjustVo.getMaterialCode(), adjustVo.getProductStatus()),
                     adjustVo.getYear(), adjustVo.getMonth());
+            fieldSource = context.getDayAdjustFinalFieldsMap().get(key);
+        }
+        if (fieldSource != null && StringUtils.isBlank(dto.getConstructionStage())) {
+            String stage = fieldSource.getConstructionStage();
+            dto.setConstructionStage(stage);
+            dto.setTrial(StringUtils.equals(ConstructionStageEnum.TRIAL.getCode(), stage)
+                    || StringUtils.equals(ConstructionStageEnum.MASS_TRIAL.getCode(), stage));
+        }
+        if (StringUtils.isBlank(dto.getMainMaterialDesc())) {
+            String description = fieldSource == null ? null : fieldSource.getMainMaterialDesc();
+            if (StringUtils.isBlank(description) && StringUtils.isNotBlank(dto.getEmbryoCode())
+                    && !CollectionUtils.isEmpty(context.getMaterialInfoMap())) {
+                MdmMaterialInfo material = context.getMaterialInfoMap().get(adjustVo.getMaterialCode());
+                if (material != null && StringUtils.equals(dto.getEmbryoCode(), material.getEmbryoCode())) {
+                    description = material.getEmbryoDesc();
+                }
+            }
+            dto.setMainMaterialDesc(description);
+        }
+        if (monthPlan == null) {
+            log.info("日调整窗口外属性回填, 工厂: {}, 批次: {}, 物料: {}, 状态: {}, 调整月份: {}, "
+                            + "命中定稿: {}, 施工状态: {}, 胎胚描述: {}",
+                    context.getFactoryCode(), context.getBatchNo(), adjustVo.getMaterialCode(),
+                    adjustVo.getProductStatus(), planMonthDate, fieldSource != null,
+                    dto.getConstructionStage(), dto.getMainMaterialDesc());
             return;
         }
-        String constructionStage = monthPlan.getConstructionStage();
-        if (StringUtils.isBlank(dto.getConstructionStage())) {
-            dto.setConstructionStage(constructionStage);
-            // 试制/量试识别与施工阶段同源派生，与正常月计划SKU口径一致
-            dto.setTrial(StringUtils.equals(ConstructionStageEnum.TRIAL.getCode(), constructionStage)
-                    || StringUtils.equals(ConstructionStageEnum.MASS_TRIAL.getCode(), constructionStage));
-        }
+        dto.setEmbryoNo(monthPlan.getEmbryoNo());
         if (StringUtils.isBlank(dto.getStructureType())) {
             dto.setStructureType(monthPlan.getStructureType());
         }
@@ -535,9 +556,6 @@ public class DayPlanAdjustRequireAssembler {
         }
         if (StringUtils.isBlank(dto.getBrand())) {
             dto.setBrand(monthPlan.getBrand());
-        }
-        if (StringUtils.isBlank(dto.getMainMaterialDesc())) {
-            dto.setMainMaterialDesc(monthPlan.getMainMaterialDesc());
         }
         if (StringUtils.isBlank(dto.getMonthPlanVersion())) {
             dto.setMonthPlanVersion(monthPlan.getMonthPlanVersion());

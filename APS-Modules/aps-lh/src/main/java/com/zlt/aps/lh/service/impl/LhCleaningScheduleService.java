@@ -6,7 +6,9 @@ import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.*;
 import com.zlt.aps.lh.service.impl.LhCleaningPlanFinalizer.PlanOutputSupport;
 import com.zlt.aps.lh.util.CleaningScheduleRuleUtil;
+import com.zlt.aps.lh.util.HistoricalMouldCleaningTransferSupport;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
+import com.zlt.aps.lh.util.MachineCleaningOverlapUtil;
 import org.springframework.stereotype.Component;
 import javax.annotation.Resource;
 import java.util.*;
@@ -95,6 +97,27 @@ public class LhCleaningScheduleService {
                 this.resolveMachineCleaningWindowList(context, machineCode).stream()
                         .map(window -> LhCleaningRepairOverlapPolicy.projectContinuationWindow(context, window))
                         .collect(java.util.stream.Collectors.toList()));
+    }
+    /**
+     * 获取同物料原机原模状态切换期间仍须执行的清洗窗口。
+     *
+     * @param context 排程上下文
+     * @param result 当前参与分配的产品状态结果
+     * @return 当前运行侧的有效清洗和置换准备窗口
+     */
+    public List<MachineCleaningWindowDTO> resolveSameMaterialStatusWindows(
+            LhScheduleContext context, LhScheduleResult result) {
+        String machineCode = result.getLhMachineCode();
+        // 先按实际来源解析处置，保留既有维修组合与已提交的取消决定。
+        List<MachineCleaningWindowDTO> windows = overlapResolver.resolveForScheduling(
+                context, machineCode, null, null, false).getEffectiveWindows();
+        boolean nearEnding = CleaningScheduleRuleUtil.shouldSkipCleaningByResultEnding(result);
+        // 原机喷砂随模具占用走；其他清洗仍按当前状态判断三天内收尾。
+        windows.removeIf(window -> window.isOffMachineCleaning()
+                || HistoricalMouldCleaningTransferSupport.isDetached(context, window)
+                || (nearEnding && !MachineCleaningOverlapUtil.isSandBlastCleaning(window)));
+        return overlapResolver.appendReplacementCapacityWindow(context, machineCode,
+                result.getMaterialCode(), result.getProductStatus(), windows);
     }
     /**
      * 只读解析结果场景，容量窗口过滤与事件处置独立。

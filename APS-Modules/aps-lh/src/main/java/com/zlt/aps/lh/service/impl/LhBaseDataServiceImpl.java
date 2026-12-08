@@ -36,6 +36,7 @@ import com.zlt.aps.lh.handler.LhSkuSurplusDataLoadHandler;
 import com.zlt.aps.lh.handler.ScheduleAdjustHandler;
 import com.zlt.aps.lh.handler.SkuMonthPlanCalculator;
 import com.zlt.aps.lh.mapper.*;
+import com.zlt.aps.lh.api.domain.vo.LhSkuSurplusVO;
 import com.zlt.aps.lh.service.ILhBaseDataService;
 import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
 import com.zlt.aps.lh.service.ILhDayPlanAdjustRequireService;
@@ -686,6 +687,48 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
         log.info("基础数据加载完成, 工厂: {}, 目标日: {}, T日: {}",
                 factoryCode, LhScheduleTimeUtil.formatDate(targetDate), LhScheduleTimeUtil.formatDate(scheduleDate));
         log.info("[DataInit] 全部初始化完成：totalCost={}ms", System.currentTimeMillis() - totalStartTime);
+    }
+
+    /**
+     * 批量计算硫化日计划导出所需的前日物料余量，共用正式排程的计划选择、首计划日和计算方法。
+     *
+     * @param context 已按前日目标日期初始化的只读上下文
+     * @param requestedSkus 待核对的物料及产品状态键
+     * @return 按物料及产品状态索引的公共余量，缺少来源的键不返回
+     */
+    @Override
+    public Map<String, Integer> loadExportSkuSurplus(LhScheduleContext context, Set<String> requestedSkus) {
+        String factory = context.getFactoryCode();
+        LocalDate target = toLocalDate(context.getScheduleTargetDate());
+        Date earlyEnd = context.getEarlyProductionMaxDate();
+        // 月初或月末的归集行可能属于相邻月份，按正式排程的月计划前后看范围加载。
+        int lookAroundDays = context.getScheduleConfig().getContinuousMouldOfflineCheckDays();
+        int lookAheadDays = Math.max(lookAroundDays, LhScheduleConstant.REQUIRED_MACHINE_CROSS_WINDOW_EXTRA_DAYS);
+        Date lookupEnd = LhScheduleTimeUtil.addDays(context.getWindowEndDate(), lookAheadDays);
+        Date lastPlanDay = lookupEnd.after(earlyEnd) ? lookupEnd : earlyEnd;
+        Map<String, LocalDate> months = resolveMonthPlanRequiredMonthMap(context.getScheduleDate(),
+                LhScheduleTimeUtil.addDays(lastPlanDay, 1), lookAroundDays);
+        loadFinalProductionVersions(context, factory, months, target.getYear(), target.getMonthValue());
+        if (context.isInterrupted()) {
+            return Collections.emptyMap();
+        }
+        // 与正式排程共用定稿行选择及窗口外首计划日，只加载核对栏消费的基础数据。
+        loadMonthPlan(context, factory, months, context.getWindowEndDate(), earlyEnd);
+        loadLhSurplusDataInfo(context, factory);
+        if (context.getLhSkuSurplusDataInfo() == null) {
+            return Collections.emptyMap();
+        }
+        Map<String, Integer> quantities = new HashMap<>(requestedSkus.size());
+        for (FactoryMonthPlanProductionFinalResult plan : context.getMonthPlanList()) {
+            String key = MonthPlanDateResolver.buildMaterialStatusKey(plan.getMaterialCode(), plan.getProductStatus());
+            if (requestedSkus.contains(key)) {
+                LhSkuSurplusVO value = scheduleAdjustHandler.resolveSurplusAndFinishedQty(context, plan);
+                if (value != null && value.getSurplusQty() != null) {
+                    quantities.put(key, value.getSurplusQty());
+                }
+            }
+        }
+        return quantities;
     }
 
     /**
@@ -1868,12 +1911,59 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                 allYearMonthLhDayPlanAdjustList.addAll(lastYearMonthResult);
             }
         }
-        if (!CollectionUtils.isEmpty(allYearMonthLhDayPlanAdjustList)) {
-            context.setAllLhDayPlanAdjustList(allYearMonthLhDayPlanAdjustList);
-        } else {
-            context.setAllLhDayPlanAdjustList(Collections.emptyList());
+        context.setAllLhDayPlanAdjustList(allYearMonthLhDayPlanAdjustList);
+        context.setDayAdjustFinalFieldsMap(loadDayAdjustFinalFields(context, factoryCode, allYearMonthLhDayPlanAdjustList));
+        log.info("硫化日计划加载完成, factoryCode: {}, batchNo: {}, 补查定稿属性数: {}",
+                factoryCode, context.getBatchNo(), context.getDayAdjustFinalFieldsMap().size());
+    }
+
+    /**
+     * 按调整年月批量加载常规月计划索引未覆盖的定稿属性。
+     *
+     * @param context 已加载常规月计划和定稿版本的排程上下文
+     * @param factoryCode 当前排程工厂
+     * @param adjustments 按抓取日选出的日调整记录
+     * @return 按物料、产品状态和年月区分的日调整专用属性索引
+     */
+    private Map<String, FactoryMonthPlanProductionFinalResult> loadDayAdjustFinalFields(
+            LhScheduleContext context, String factoryCode, List<LhDayPlanAdjustVo> adjustments) {
+        Map<YearMonth, Set<String>> missingMaterials = new LinkedHashMap<>();
+        for (LhDayPlanAdjustVo adjust : adjustments) {
+            if (adjust == null || adjust.getYear() == null || adjust.getMonth() == null
+                    || StringUtils.isBlank(adjust.getMaterialCode())) {
+                continue;
+            }
+            String key = MonthPlanDateResolver.buildMaterialMonthKey(
+                    MonthPlanDateResolver.buildMaterialStatusKey(adjust.getMaterialCode(), adjust.getProductStatus()),
+                    adjust.getYear(), adjust.getMonth());
+            if (!context.getMonthPlanByMaterialMonthMap().containsKey(key)) {
+                missingMaterials.computeIfAbsent(adjust.getYearMonth(), month -> new LinkedHashSet<>())
+                        .add(adjust.getMaterialCode());
+            }
         }
-        log.info("硫化日计划加载完成....");
+        List<FactoryMonthPlanProductionFinalResult> fields = new ArrayList<>();
+        for (Map.Entry<YearMonth, Set<String>> entry : missingMaterials.entrySet()) {
+            int year = entry.getKey().getYear();
+            int month = entry.getKey().getMonthValue();
+            String version = context.getProductionVersionByYearMonthMap().get(
+                    MonthPlanDateResolver.buildYearMonthKey(year, month));
+            if (StringUtils.isBlank(version)) {
+                version = resolveSupplementalProductionVersion(factoryCode, year, month, "日计划调整");
+            }
+            if (StringUtils.isNotBlank(version)) {
+                // 同料不同状态在专用索引中分别匹配，仅投影身份与属性，日计划量不进入正式需求。
+                fields.addAll(monthPlanMapper.selectList(monthPlanVersionQuery(factoryCode, year, month, version)
+                        .in(FactoryMonthPlanProductionFinalResult::getMaterialCode, entry.getValue())
+                        .select(FactoryMonthPlanProductionFinalResult::getYear,
+                                FactoryMonthPlanProductionFinalResult::getMonth,
+                                FactoryMonthPlanProductionFinalResult::getMaterialCode,
+                                FactoryMonthPlanProductionFinalResult::getProductStatus,
+                                FactoryMonthPlanProductionFinalResult::getConstructionStage,
+                                FactoryMonthPlanProductionFinalResult::getMainMaterialDesc)
+                        .orderByAsc(FactoryMonthPlanProductionFinalResult::getId)));
+            }
+        }
+        return MonthPlanDateResolver.buildMaterialMonthPlanMap(fields);
     }
 
     /**
@@ -1992,8 +2082,8 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                         .forEach(plans::add);
             } else {
                 if (StringUtils.isBlank(version)) {
-                    version = this.resolveContinuationReduceDimensionProductionVersion(
-                            factoryCode, month.getYear(), month.getMonthValue());
+                    version = this.resolveSupplementalProductionVersion(
+                            factoryCode, month.getYear(), month.getMonthValue(), "喷砂置换保护");
                 }
                 if (StringUtils.isNotBlank(version)) {
                     plans.addAll(this.queryMonthPlanByProductionVersion(
@@ -2045,8 +2135,8 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
                 int month = monthStartDate.getMonthValue();
                 String productionVersion = this.resolveProductionVersion(context, year, month);
                 if (StringUtils.isEmpty(productionVersion)) {
-                    productionVersion = this.resolveContinuationReduceDimensionProductionVersion(
-                            factoryCode, year, month);
+                    productionVersion = this.resolveSupplementalProductionVersion(
+                            factoryCode, year, month, "续作降模尺寸排序");
                 }
                 if (StringUtils.isEmpty(productionVersion)) {
                     continue;
@@ -2065,37 +2155,36 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
     }
 
     /**
-     * 解析续作降模尺寸排序专用月份的定稿排产版本。
+     * 解析专项加载月份的有效定稿排产版本。
      * <p>该观察范围不属于通用排程月计划加载范围，缺少有效定稿版本时仅表示该月无有效未来计划，
      * 不写入通用版本Map，也不得中断其他排程逻辑。</p>
      *
      * @param factoryCode 工厂编码
      * @param year        年份
      * @param month       月份
+     * @param purpose 专项加载用途
      * @return 定稿排产版本；不存在有效版本时返回null
      */
-    private String resolveContinuationReduceDimensionProductionVersion(
-            String factoryCode,
-            int year,
-            int month) {
+    private String resolveSupplementalProductionVersion(
+            String factoryCode, int year, int month, String purpose) {
         List<MpFactoryProductionVersion> versionList = mpFactoryProductionVersionMapper.selectList(
                 this.wrapFinalProductionVersion(factoryCode, year, month)
                         .orderByDesc(MpFactoryProductionVersion::getUpdateTime)
                         .orderByDesc(MpFactoryProductionVersion::getId)
                         .last(FINAL_PRODUCTION_VERSION_LIMIT_TWO));
         if (CollectionUtils.isEmpty(versionList)) {
-            log.warn("续作降模尺寸排序未来月计划跳过加载，定稿版本无数据, factoryCode: {}, year: {}, month: {}",
-                    factoryCode, year, month);
+            log.warn("{}月计划跳过加载，定稿版本无数据, factoryCode: {}, year: {}, month: {}",
+                    purpose, factoryCode, year, month);
             return null;
         }
         if (versionList.size() > 1) {
-            log.warn("续作降模尺寸排序定稿版本存在多条，已按更新时间最新取值, factoryCode: {}, year: {}, month: {}",
-                    factoryCode, year, month);
+            log.warn("{}定稿版本存在多条，已按更新时间最新取值, factoryCode: {}, year: {}, month: {}",
+                    purpose, factoryCode, year, month);
         }
         String productionVersion = versionList.get(0).getProductionVersion();
         if (StringUtils.isEmpty(productionVersion)) {
-            log.warn("续作降模尺寸排序未来月计划跳过加载，定稿排产版本号为空, factoryCode: {}, year: {}, month: {}",
-                    factoryCode, year, month);
+            log.warn("{}月计划跳过加载，定稿排产版本号为空, factoryCode: {}, year: {}, month: {}",
+                    purpose, factoryCode, year, month);
             return null;
         }
         return productionVersion;
@@ -2149,18 +2238,33 @@ public class LhBaseDataServiceImpl implements ILhBaseDataService {
             int year,
             int month,
             String productionVersion) {
-        // 同一排产版本下可能同时存在原始需求版本和调整需求版本，不能用 MONTH_PLAN_VERSION 过滤。
-        LambdaQueryWrapper<FactoryMonthPlanProductionFinalResult> wrapper = new LambdaQueryWrapper<FactoryMonthPlanProductionFinalResult>()
-                .eq(FactoryMonthPlanProductionFinalResult::getFactoryCode, factoryCode)
-                .eq(FactoryMonthPlanProductionFinalResult::getYear, year)
-                .eq(FactoryMonthPlanProductionFinalResult::getMonth, month)
-                .eq(FactoryMonthPlanProductionFinalResult::getProductionVersion, productionVersion)
-                .eq(FactoryMonthPlanProductionFinalResult::getIsDelete, DeleteFlagEnum.NORMAL.getCode());
+        LambdaQueryWrapper<FactoryMonthPlanProductionFinalResult> wrapper =
+                monthPlanVersionQuery(factoryCode, year, month, productionVersion);
         List<FactoryMonthPlanProductionFinalResult> monthPlanList = monthPlanMapper.selectList(wrapper);
         List<FactoryMonthPlanProductionFinalResult> resultList = monthPlanList != null
                 ? monthPlanList : new ArrayList<FactoryMonthPlanProductionFinalResult>(0);
         traceMonthPlanQuerySummary(factoryCode, year, month, productionVersion, resultList);
         return resultList;
+    }
+
+    /**
+     * 构造同工厂同年月的定稿明细查询，常规计划和日调整属性共用版本口径。
+     *
+     * @param factoryCode 工厂编码
+     * @param year 定稿年份
+     * @param month 定稿月份
+     * @param productionVersion 该月定稿排产版本
+     * @return 约束到该排产版本的月计划查询
+     */
+    private LambdaQueryWrapper<FactoryMonthPlanProductionFinalResult> monthPlanVersionQuery(
+            String factoryCode, int year, int month, String productionVersion) {
+        // 同一排产版本下可能同时存在原始需求版本和调整需求版本，不能用 MONTH_PLAN_VERSION 过滤。
+        return new LambdaQueryWrapper<FactoryMonthPlanProductionFinalResult>()
+                .eq(FactoryMonthPlanProductionFinalResult::getFactoryCode, factoryCode)
+                .eq(FactoryMonthPlanProductionFinalResult::getYear, year)
+                .eq(FactoryMonthPlanProductionFinalResult::getMonth, month)
+                .eq(FactoryMonthPlanProductionFinalResult::getProductionVersion, productionVersion)
+                .eq(FactoryMonthPlanProductionFinalResult::getIsDelete, DeleteFlagEnum.NORMAL.getCode());
     }
 
     /**

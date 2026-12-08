@@ -45,8 +45,8 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
         task.setTwoShiftStockGapQty(twoShiftStockGap);
         boolean twoPhase = context instanceof TwoPhaseScheduleContext
                 && ((TwoPhaseScheduleContext) context).isTwoPhaseEnabled();
-        // 两阶段仍按配置窗口判断库存覆盖，基础请求另由两阶段请求计算器按当前班和下一班计算。
-        boolean stockCoverageApplicable = twoPhase || this.isTwoShiftStockCoverageApplicable(task);
+        // 库存覆盖窗口按组级门禁判定生效，两阶段命中覆盖后直接归零不起排。
+        boolean stockCoverageApplicable = this.isTwoShiftStockCoverageApplicable(task);
         if (stockCoverageApplicable) {
             BigDecimal coverageDemand = task.getStockCoverageDemandQty() == null
                     ? twoShiftDemand : this.nvl(task.getStockCoverageDemandQty());
@@ -58,8 +58,7 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
                 task.setStockCoverageCovered(Boolean.TRUE);
                 R coveredResult = this.buildStockCoverageCoveredResult(task, currentDemand, coverageDemand, stock);
                 if (twoPhase) {
-                    coveredResult.setCalcFormulaDesc(
-                            "配置库存覆盖窗口已覆盖，两阶段基础请求和备库目标分别按各自需求窗口计算");
+                    coveredResult.setCalcFormulaDesc("配置库存覆盖窗口已覆盖，本班不起排");
                 }
                 return coveredResult;
             }
@@ -163,6 +162,9 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
     protected boolean isTwoShiftStockCoverageApplicable(T task) {
         if (task == null) {
             return false;
+        }
+        if (task.getStockCoverageExemptBySpecialSpec() != null) {
+            return !Boolean.TRUE.equals(task.getStockCoverageExemptBySpecialSpec());
         }
         boolean newSpecAdvanceTask = task.getNewSpecInfo() != null
                 && task.getNewSpecInfo().isNewSpecHit();
@@ -311,11 +313,11 @@ public abstract class AbstractDefaultPlanQtyStrategy<C, T extends ScheduleTaskDr
         result.setPreLossPlanQty(zero);
         result.setPlanQtyBeforeToolLimit(zero);
         result.setFinalPlanQty(zero);
-        Integer coverageShiftCount = task.getStockCoverageWindow() == null
+        BigDecimal coverageShiftCount = task.getStockCoverageWindow() == null
                 ? null : task.getStockCoverageWindow().getShiftCount();
         String coverageDescription = coverageShiftCount == null
                 ? "库存覆盖需求已由班初滚动库存覆盖，当班无需排产"
-                : coverageShiftCount + "班需求已由班初滚动库存覆盖，当班无需排产";
+                : coverageShiftCount.stripTrailingZeros().toPlainString() + "班需求已由班初滚动库存覆盖，当班无需排产";
         result.setCalcFormulaDesc(coverageDescription);
         return result;
     }

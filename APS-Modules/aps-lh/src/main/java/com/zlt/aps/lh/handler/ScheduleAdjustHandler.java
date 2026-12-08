@@ -1700,7 +1700,7 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
     private SkuScheduleDTO buildSkuScheduleDTO(LhScheduleContext context,
                                                FactoryMonthPlanProductionFinalResult plan,
                                                SurplusCalculation surplus) {
-        FactoryMonthPlanProductionFinalResult targetMonthPlan = resolveTargetMonthPlan(context, plan);
+        FactoryMonthPlanProductionFinalResult targetMonthPlan = this.resolveTargetMonthPlan(context, plan);
         SkuScheduleDTO dto = new SkuScheduleDTO();
         dto.setMaterialCode(plan.getMaterialCode());
         dto.setMaterialDesc(plan.getMaterialDesc());
@@ -1880,15 +1880,13 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
      * @param plan    SKU归集基础月计划
      * @return 目标月月计划，缺失时回退基础计划
      */
-    private FactoryMonthPlanProductionFinalResult resolveTargetMonthPlan(LhScheduleContext context,
-                                                                         FactoryMonthPlanProductionFinalResult plan) {
-        if (Objects.isNull(context) || Objects.isNull(plan) || StringUtils.isEmpty(plan.getMaterialCode())) {
+    public FactoryMonthPlanProductionFinalResult resolveTargetMonthPlan(LhScheduleContext context,
+                                                                        FactoryMonthPlanProductionFinalResult plan) {
+        if (Objects.isNull(context) || Objects.isNull(plan) || StringUtils.isEmpty(plan.getMaterialCode())
+                || Objects.isNull(context.getScheduleTargetDate())) {
             return plan;
         }
         LocalDate targetDate = toLocalDate(context.getScheduleTargetDate());
-        if (Objects.isNull(targetDate)) {
-            return plan;
-        }
         // 目标月份选择涉及提前生产 futurePlanDate，统一委托专用数量计算器保持跨月口径一致。
         return EarlyProductionQuantityCalculator.resolveTargetMonthPlan(
                 context, plan, targetDate);

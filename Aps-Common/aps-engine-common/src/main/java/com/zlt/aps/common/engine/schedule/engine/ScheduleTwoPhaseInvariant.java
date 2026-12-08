@@ -211,21 +211,23 @@ public final class ScheduleTwoPhaseInvariant {
     }
 
     /**
-     * 校验非保留任务的独立备库归属、非负性、分量守恒与整数米约束。
+     * 校验非保留任务的独立备库归属、非负性、三段分量守恒与整数米约束。
      */
     private boolean isValidNormalTaskQuantity(ScheduleTaskDraftModel task) {
         BigDecimal quantity = BigDecimalUtils.valueOf(task.getPlanQty());
         BigDecimal base = BigDecimalUtils.valueOf(task.getBaseAssignQty());
         BigDecimal extra = BigDecimalUtils.valueOf(task.getExtraAssignQty());
-        // 独立备库行不能混入基础额度，来源归属不依赖物理结果表新增列。
+        BigDecimal advance = BigDecimalUtils.valueOf(task.getExtraAdvanceQty());
+        // 独立备库行不能混入基础额度，阶段3原地提前合并记入 extraAdvanceQty。
         if (Boolean.TRUE.equals(task.getExtraCreateTask())
-                && (base.signum() != 0 || extra.compareTo(quantity) != 0
+                && (base.signum() != 0 || extra.signum() < 0 || advance.signum() < 0
                 || !Boolean.TRUE.equals(task.getExtraEligibleTask())
-                || extra.compareTo(BigDecimalUtils.valueOf(task.getExtraTargetQty())) > 0)) {
+                || extra.compareTo(BigDecimalUtils.valueOf(task.getExtraTargetQty())) > 0
+                || extra.add(advance).compareTo(quantity) != 0)) {
             return false;
         }
-        return quantity.signum() >= 0 && base.signum() >= 0 && extra.signum() >= 0
-                && base.add(extra).compareTo(quantity) == 0
+        return quantity.signum() >= 0 && base.signum() >= 0 && extra.signum() >= 0 && advance.signum() >= 0
+                && base.add(extra).add(advance).compareTo(quantity) == 0
                 && quantity.stripTrailingZeros().scale() <= 0;
     }
 

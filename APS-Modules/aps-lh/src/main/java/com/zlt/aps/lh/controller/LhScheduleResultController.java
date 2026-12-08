@@ -1256,10 +1256,8 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
 
         // 窗口首日无夜班，中间表1班(夜)不赋值
 
-        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
-        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
-        String class2ExampleType = this.resolveExampleType(source.getClass1LhType(), source.getConstructionStage(), source.getMaterialCode());
-        String class3ExampleType = this.resolveExampleType(source.getClass2LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class2ExampleType = this.resolveExampleType(source, source.getClass1IsEnd(), source.getClass1LhType());
+        String class3ExampleType = this.resolveExampleType(source, source.getClass2IsEnd(), source.getClass2LhType());
 
         // 中间表2班 = 早班（对应APS 1班）
         target.setClass2PlanQtySeq(2);
@@ -1322,12 +1320,10 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         int day2DailyPlanQty = safeAdd(source.getClass3PlanQty(), source.getClass4PlanQty(), source.getClass5PlanQty());
         target.setDailyPlanQty(day2DailyPlanQty);
 
-        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
-        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
         // 中间表1班 = 夜班（对应APS 3班）
-        String class1ExampleType = this.resolveExampleType(source.getClass3LhType(), source.getConstructionStage(), source.getMaterialCode());
-        String class2ExampleType = this.resolveExampleType(source.getClass4LhType(), source.getConstructionStage(), source.getMaterialCode());
-        String class3ExampleType = this.resolveExampleType(source.getClass5LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class1ExampleType = this.resolveExampleType(source, source.getClass3IsEnd(), source.getClass3LhType());
+        String class2ExampleType = this.resolveExampleType(source, source.getClass4IsEnd(), source.getClass4LhType());
+        String class3ExampleType = this.resolveExampleType(source, source.getClass5IsEnd(), source.getClass5LhType());
 
         target.setClass1PlanQtySeq(1);
         target.setClass1AnalysisInput(null);
@@ -1398,12 +1394,10 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
         int day3DailyPlanQty = safeAdd(source.getClass6PlanQty(), source.getClass7PlanQty(), source.getClass8PlanQty());
         target.setDailyPlanQty(day3DailyPlanQty);
 
-        // 示方类型：优先取班次维度的硫化示方类型(S/T/X)，无值或非法值时回退按施工阶段编码转换，
-        // 施工阶段为空/无施工('00')/非法脏值时不下发示方类型，避免MES收到'00'
         // 中间表1班 = 夜班（对应APS 6班）
-        String class1ExampleType = this.resolveExampleType(source.getClass6LhType(), source.getConstructionStage(), source.getMaterialCode());
-        String class2ExampleType = this.resolveExampleType(source.getClass7LhType(), source.getConstructionStage(), source.getMaterialCode());
-        String class3ExampleType = this.resolveExampleType(source.getClass8LhType(), source.getConstructionStage(), source.getMaterialCode());
+        String class1ExampleType = this.resolveExampleType(source, source.getClass6IsEnd(), source.getClass6LhType());
+        String class2ExampleType = this.resolveExampleType(source, source.getClass7IsEnd(), source.getClass7LhType());
+        String class3ExampleType = this.resolveExampleType(source, source.getClass8IsEnd(), source.getClass8LhType());
 
         target.setClass1PlanQtySeq(1);
         target.setClass1AnalysisInput(null);
@@ -1444,32 +1438,28 @@ public class LhScheduleResultController extends AbstractDocBizController<LhSched
     }
 
     /**
-     * 解析下发MES的班次示方类型
-     * 1. 优先取班次维度的硫化示方类型（classXLhType，值域S-正规/T-量试/X-试制），该值即MES字典值，可直接下发
-     * 2. 班次示方类型为空或非法值时，回退按施工阶段编码转换：01(试制)→X、02(量试)→T、03(正式)→S
-     * 3. 施工阶段为空、无施工('00')或非法脏值（如历史导入数据写入的'T'、'收尾'）时返回null，
-     *    避免兜底逻辑将NO_CONSTRUCTION的标记'00'下发MES（修复CLASSx_EXAMPLE_TYPE传'00'的问题）
+     * 解析下发 MES 的班次示方类型。试制、量试取排程结果的施工阶段，其他班次优先取本班示方类型。
      *
-     * @param classLhType       班次维度的硫化示方类型（S/T/X）
-     * @param constructionStage 排程结果施工阶段编码（00/01/02/03，历史数据可能存在脏值）
-     * @param materialCode      物料编码，仅用于异常日志定位
-     * @return MES示方类型（S/T/X），无法解析时返回null
+     * @param source 硫化排程结果，提供施工阶段和日志所需的物料编码
+     * @param shiftIsEnd 本班排产状态标记
+     * @param classLhType 本班硫化示方类型
+     * @return MES 示方类型 X、T 或 S，无法解析时返回 null
      */
-    private String resolveExampleType(String classLhType, String constructionStage, String materialCode) {
-        // 优先使用班次维度的硫化示方类型，非法值（如导入脏数据）告警后回退施工阶段转换
-        if (StringUtils.isNotBlank(classLhType)) {
+    private String resolveExampleType(LhScheduleResult source, String shiftIsEnd, String classLhType) {
+        if (!ShiftFieldUtil.isTrialShift(shiftIsEnd) && StringUtils.isNotBlank(classLhType)) {
             if (ConstructionStageEnum.isValidMarkFlag(classLhType)) {
                 return classLhType.toUpperCase();
             }
-            log.warn("物料{}班次示方类型为非法值[{}]，回退按施工阶段转换，请检查排程数据", materialCode, classLhType);
+            log.warn("物料{}班次示方类型为非法值[{}]，回退按施工阶段转换，请检查排程数据", source.getMaterialCode(), classLhType);
         }
         // 施工阶段为空或非法值时getInstance会兜底返回NO_CONSTRUCTION，其标记为'00'，禁止下发
+        String constructionStage = source.getConstructionStage();
         ConstructionStageEnum stageEnum = ConstructionStageEnum.getInstance(constructionStage);
         if (ConstructionStageEnum.NO_CONSTRUCTION == stageEnum) {
             // 施工阶段为非空的非法脏值时告警，便于排查数据问题；空值/'00'属正常场景不打日志
             if (StringUtils.isNotBlank(constructionStage)
                     && !ConstructionStageEnum.NO_CONSTRUCTION.getStage().equals(constructionStage)) {
-                log.warn("物料{}施工阶段为非法值[{}]，示方类型不下发，请检查排程数据", materialCode, constructionStage);
+                log.warn("物料{}施工阶段为非法值[{}]，示方类型不下发，请检查排程数据", source.getMaterialCode(), constructionStage);
             }
             return null;
         }

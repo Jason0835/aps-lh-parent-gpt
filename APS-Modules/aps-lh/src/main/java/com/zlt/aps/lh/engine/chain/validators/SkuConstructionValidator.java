@@ -23,8 +23,9 @@ import org.springframework.util.CollectionUtils;
 import javax.annotation.Resource;
 import java.util.Calendar;
 import java.util.Date;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -32,7 +33,7 @@ import java.util.stream.Collectors;
 
 /**
  * SKU与示方书关系校验器
- * <p>按物料编码 + 产品状态查找示方书关系（支持降级匹配），校验 lhNo 和 lhType 是否为空。</p>
+ * <p>按物料编码 + 产品状态查找示方书关系（支持降级匹配），校验硫化号、硫化类型及独立解析的制造号。</p>
  * <p>降级规则：正规(S)→量试(T)→试制(X)；量试(T)→试制(X)；试制(X)不降级。</p>
  *
  * <p>跳过校验规则（不进入排产的物料无需示方书，避免示方书缺失误阻断整批排程）：</p>
@@ -79,12 +80,6 @@ public class SkuConstructionValidator implements IDataValidator {
             return true;
         }
         Map<String, MdmSkuConstructionRef> compositeKeyMap = context.getSkuConstructionRefCompositeKeyMap();
-        if (CollectionUtils.isEmpty(compositeKeyMap)) {
-            log.warn("SKU与示方书关系数据为空, 工厂: {}", context.getFactoryCode());
-            context.addValidationError("[" + getValidatorName() + "] "
-                    + String.format(I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.skuConstructionEmpty"), context.getFactoryDisplayName()));
-            return false;
-        }
         // MES在机物料集合：在机续作物料仍会产出结果行（结果LH_NO依赖示方书），零库存/零余量跳过对其豁免
         Set<String> onMachineMaterialCodeSet = context.getMachineOnlineInfoMap().values().stream()
                 .filter(Objects::nonNull)
@@ -92,7 +87,7 @@ public class SkuConstructionValidator implements IDataValidator {
                 .filter(StringUtils::isNotEmpty)
                 .collect(Collectors.toSet());
         // 遍历月计划物料，按物料编码+产品状态降级查找并校验 lhNo/lhType
-        Map<String, String> missingFieldMap = new LinkedHashMap<>();
+        Set<String> missingDetails = new LinkedHashSet<>();
         for (FactoryMonthPlanProductionFinalResult plan : monthPlanList) {
             // 月计划排产量为空或为0的物料跳过校验
             if (plan.getTotalQty() == null || plan.getTotalQty() == 0) {
@@ -124,39 +119,69 @@ public class SkuConstructionValidator implements IDataValidator {
             if (!hasWindowPlanQty(context, plan) && !TrialStatusEnum.isTrialStatus(productStatus)) {
                 continue;
             }
-            String statusDesc = SkuConstructionRefResolverUtil.resolveProductStatusDesc(productStatus);
-            // 使用降级匹配公共方法，与排程结果赋值逻辑保持一致
             MdmSkuConstructionRef ref = SkuConstructionRefResolverUtil.resolveCuringRecipeRef(
                     materialCode, productStatus, compositeKeyMap);
-            if (Objects.isNull(ref)) {
-                missingFieldMap.put(materialCode, I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.constructionNotFound"));
-                continue;
-            }
-            // 校验 lhNo / lhType 是否为空
-            if (StringUtils.isEmpty(ref.getLhNo()) && StringUtils.isEmpty(ref.getLhType())) {
-                missingFieldMap.put(materialCode, I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.lhNoAndTypeEmpty"));
-            } else if (StringUtils.isEmpty(ref.getLhNo())) {
-                missingFieldMap.put(materialCode, I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.lhNoEmpty"));
+            if (ref == null) {
+                missingDetails.add(formatIssue(materialCode, productStatus,
+                        I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.constructionNotFound")));
             } else if (StringUtils.isEmpty(ref.getLhType())) {
-                missingFieldMap.put(materialCode, I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.lhTypeEmpty"));
+                // 硫化匹配器仅返回已配置硫化号的关系。
+                missingDetails.add(formatIssue(materialCode, productStatus,
+                        I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.lhTypeEmpty")));
+            }
+            String monthPlanNo = null;
+            if (TrialStatusEnum.isTrialStatus(productStatus)) {
+                monthPlanNo = scheduleAdjustHandler.resolveTargetMonthPlan(context, plan).getEmbryoNo();
+            }
+            if (SkuConstructionRefResolverUtil.resolveManufacturingNo(
+                    materialCode, productStatus, monthPlanNo, compositeKeyMap) == null) {
+                missingDetails.add(missingManufacturingNo(materialCode, productStatus));
             }
         }
-        if (!missingFieldMap.isEmpty()) {
-            StringBuilder errorMsg = new StringBuilder("[").append(getValidatorName()).append("] ");
-            errorMsg.append(I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.skuConstructionIncomplete")).append(" ");
-            for (Map.Entry<String, String> missingEntry : missingFieldMap.entrySet()) {
-                errorMsg.append("[").append(I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.materialCode"))
-                        .append(":").append(missingEntry.getKey())
-                        .append(", ").append(missingEntry.getValue()).append("]; ");
-            }
-            String errorText = errorMsg.toString();
-            log.warn("SKU与示方书关系校验失败, 工厂: {}, 异常物料数: {}, 详情: {}",
-                    context.getFactoryCode(), missingFieldMap.size(), errorText);
+        if (!missingDetails.isEmpty()) {
+            String errorText = "[" + getValidatorName() + "] " + String.join("; ", missingDetails);
+            log.warn("SKU与示方书关系校验失败, 工厂: {}, 详情: {}", context.getFactoryCode(), errorText);
             context.addValidationError(errorText);
+            return false;
+        }
+        if (CollectionUtils.isEmpty(compositeKeyMap)) {
+            log.warn("SKU与示方书关系数据为空, 工厂: {}", context.getFactoryCode());
+            context.addValidationError("[" + getValidatorName() + "] "
+                    + String.format(I18nUtil.getMessage("ui.data.column.lhScheduleResult.validator.skuConstructionEmpty"), context.getFactoryDisplayName()));
             return false;
         }
         log.info("SKU与示方书关系校验通过, 月计划物料数: {}", monthPlanList.size());
         return true;
+    }
+
+    /**
+     * 生成制造示方书缺失明细，供初始化和最终保存共用。
+     *
+     * @param materialCode 原始物料编码
+     * @param productStatus 原始产品状态
+     * @return 带物料和状态的缺失提示
+     */
+    public static String missingManufacturingNo(String materialCode, String productStatus) {
+        Locale locale = I18nUtil.getLocaleFromRedis();
+        String separator = Locale.CHINESE.getLanguage().equals(locale.getLanguage()) ? "" : " ";
+        String detail = I18nUtil.getMessage("ui.data.column.lhScheduleResult.embryoNo", locale)
+                + separator + I18nUtil.getMessage("ui.notNull", locale);
+        return formatIssue(materialCode, productStatus, detail);
+    }
+
+    /**
+     * 按原始物料和降级前的产品状态名称展示示方书问题。
+     *
+     * @param materialCode 物料编码
+     * @param productStatus 降级前的产品状态
+     * @param detail 缺失字段或关系说明
+     * @return 可展示的错误明细
+     */
+    private static String formatIssue(String materialCode, String productStatus, String detail) {
+        return "[" + I18nUtil.getMessage("ui.data.column.lhMachineOnlineInfo.materialCode") + ": " + materialCode
+                + ", " + I18nUtil.getMessage("ui.data.column.lhMachineOnlineInfo.productStatus") + ": "
+                + StringUtils.defaultString(SkuConstructionRefResolverUtil.resolveProductStatusDesc(productStatus))
+                + ", " + detail + "]";
     }
 
     @Override

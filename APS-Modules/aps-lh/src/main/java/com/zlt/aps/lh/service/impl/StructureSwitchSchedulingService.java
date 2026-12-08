@@ -7,6 +7,7 @@ import com.zlt.aps.lh.engine.strategy.support.StructureEndingContinuationPolicy;
 
 import com.zlt.aps.cx.entity.config.CxEmbryoLhTime;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
+import com.zlt.aps.lh.api.enums.ScheduleStepEnum;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
@@ -30,6 +31,11 @@ import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternatePlanReleaseEvent;
 import com.zlt.aps.lh.engine.strategy.support.PreviousAlternateStructureLimitExemptionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchCandidateScope;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchRuntimeState;
+import com.zlt.aps.lh.engine.strategy.support.StructureSwitchPlan;
+import com.zlt.aps.lh.engine.strategy.support.EarlyProductionChecker;
+import com.zlt.aps.lh.engine.strategy.support.NewSpecEmbryoAvailableTimeResolver;
+import com.zlt.aps.lh.engine.strategy.support.FormalNewSurplusRule;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchPriorityPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchSecondShiftSelectionPolicy;
 import com.zlt.aps.lh.engine.strategy.support.StructureSwitchSchedulingPolicy;
@@ -56,6 +62,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -69,6 +76,11 @@ import java.util.stream.Stream;
 @Slf4j
 @Service
 public class StructureSwitchSchedulingService {
+    /**
+     * 当前资源版本内，仅供末位空机复核的等待失败组合。
+     */
+    private static final String WAIT_REJECTED = "STRUCTURE_WAIT|";
+
     /**
      * 共用的时间轴、分量和原机续排执行内核。
      */
@@ -501,9 +513,10 @@ public class StructureSwitchSchedulingService {
             context.getStructureSwitchFailureReasonMap().remove(StructureSwitchCandidateScope.skuKey(sku));
             cache.clearAfterStateChanged();
             failed.clear();
-            String detail = String.format("批次=%s，班次=%s，结构=%s，物料=%s，状态=%s，机台=%s，优先级=%s，供胚时间=%s",
+            String detail = String.format("批次=%s，班次=%s，结构=%s，物料=%s，状态=%s，机台=%s，优先级=%s，末位空机复核=%s，供胚时间=%s",
                     context.getBatchNo(), shift.getShiftIndex(), sku.getStructureName(), sku.getMaterialCode(),
                     sku.getProductStatus(), selected.machineCode, selected.rank + 1,
+                    selected.assignment.getCandidate().isIdleWaitReview(),
                     context.getStructureSwitchCandidateSourceMap().get(StructureSwitchCandidateScope.skuKey(sku))
                         .getEarliestLhTime());
             PriorityTraceLogHelper.appendProcessLog(context, "结构切换逐轮提交", detail);
@@ -529,7 +542,170 @@ public class StructureSwitchSchedulingService {
     private Selection selectNext(LhScheduleContext context, DayScheduleContext day, LhShiftConfigVO shift,
             Map<String, List<SkuScheduleDTO>> groups, List<String> machineCodes,
             Map<String, List<LhMouldChangePlan>> history, Set<String> failed, NewSpecProposalRoundCache cache) {
-        return this.selectNext(context, day, shift, groups, machineCodes, history, failed, cache, new LinkedHashMap<>());
+        Map<String, DailyNewSpecCandidate> candidates = new LinkedHashMap<>();
+        Selection regular = this.selectNext(context, day, shift, groups, machineCodes, history, failed, cache, candidates);
+        if (regular != null) {
+            LhShiftConfigVO formalShift = regular.assignment.getAvailabilityPlan().getFormalTargetShift();
+            if (regular.rank != StructureSwitchPriorityPolicy.ORDINARY
+                    || this.hasFormalCycle(regular.assignment, formalShift == null ? shift : formalShift)) {
+                return regular;
+            }
+        }
+        if (failed.stream().noneMatch(key -> key.startsWith(WAIT_REJECTED))) {
+            return regular;
+        }
+        // 候选按本班实际访问顺序登记，只复核正常选机确实评估过的提前物料。
+        Set<String> machinesWithAlternatives = new LinkedHashSet<>();
+        for (DailyNewSpecCandidate candidate : candidates.values()) {
+            if (regular != null && regular.assignment.getCandidate() != candidate) {
+                continue;
+            }
+            SkuScheduleDTO sku = candidate.getSku();
+            if (!candidate.hasReason(DailyCandidateReason.EARLY_PRODUCTION)
+                    || candidate.getRemainingMachineCount() != 1
+                    || !this.hasLastStructureSlot(context, day, shift, candidate)) {
+                continue;
+            }
+            // 保留原提案的严格提交资格，复核候选只共享业务物料及数量账本。
+            boolean wholeMachine = LhSingleControlMachineUtil.isWholeMachineGranularitySku(context, sku);
+            List<String> waitingMachines = machineCodes.stream().filter(code -> {
+                String resource = wholeMachine
+                        ? LhSingleControlMachineUtil.resolvePhysicalMachineCode(code) : code;
+                String key = NewSpecMachineAssignmentPlan.buildAssignmentKey(resource, sku, shift.getShiftIndex())
+                        + "|NORMAL";
+                return !machinesWithAlternatives.contains(code) && failed.contains(WAIT_REJECTED + key) && !failed.contains(key);
+            }).collect(Collectors.toList());
+            if (waitingMachines.isEmpty()) {
+                continue;
+            }
+            DailyNewSpecCandidate review = materialEligibilityService.resolveCandidate(context, sku, day.getScheduleDate());
+            candidatePoolBuilder.refreshRemainingMachineCount(context, day.getScheduleDate(), review);
+            review.setIdleWaitReview(true);
+            Selection alternative;
+            while ((alternative = this.selectMachine(context, day, shift, sku, waitingMachines,
+                    Collections.emptyList(), review, StructureSwitchPriorityPolicy.ORDINARY, failed, cache)) != null) {
+                // 首个严格提案可能提前结束了当前轮扫描。在放宽等待前核对这台空机的其他合法选择。
+                if (!this.hasStrictAlternative(context, day, shift, alternative.machineCode, groups, history,
+                        failed, regular != null)) {
+                    return alternative;
+                }
+                machinesWithAlternatives.add(alternative.machineCode);
+                failed.add(alternative.failureKey);
+            }
+        }
+        return regular;
+    }
+
+    /**
+     * 在入围空机上查找仍能以原规则排入本班的组合，命中首个合法提案即停止。
+     *
+     * @param context 本批共享资源
+     * @param day 当前业务日
+     * @param shift 本次目标班次
+     * @param machineCode 拟放宽等待条件的机台
+     * @param groups 本批冻结后结构候选
+     * @param history 有效历史指定关系
+     * @param failed 本资源版本已经拒绝的组合
+     * @param checkSwitch 普通结构轮是否因已有提案提前结束
+     * @return 该机仍有严格合法的其他物料时为真
+     */
+    private boolean hasStrictAlternative(LhScheduleContext context, DayScheduleContext day, LhShiftConfigVO shift,
+            String machineCode, Map<String, List<SkuScheduleDTO>> groups, Map<String, List<LhMouldChangePlan>> history,
+            Set<String> failed, boolean checkSwitch) {
+        DailySchedulePhase previousPhase = day.getCurrentPhase();
+        boolean previousScope = context.isStructureSwitchScheduling();
+        String previousStep = context.getCurrentStep();
+        NewSpecProposalRoundCache probe = new NewSpecProposalRoundCache(1);
+        Map<String, String> previousFailures = new LinkedHashMap<>(context.getStructureSwitchFailureReasonMap());
+        try {
+            if (checkSwitch && this.selectNext(context, day, shift, groups, Collections.singletonList(machineCode),
+                    history, new LinkedHashSet<>(failed), probe, new LinkedHashMap<>()) != null) {
+                return true;
+            }
+            context.setStructureSwitchScheduling(false);
+            context.setCurrentStep(ScheduleStepEnum.S4_5_NEW_PRODUCTION.getCode());
+            MachineScheduleDTO machine = context.getMachineScheduleMap().get(machineCode);
+            for (SkuScheduleDTO other : context.getNewSpecSkuList()) {
+                if (StructureSwitchCandidateScope.owns(context, other) || FormalNewSurplusRule.blockedSurplus(context, other) != null
+                        || ContinuationSandBlastRecoveryService.isRecoveryCandidate(other)) {
+                    continue;
+                }
+                DailyNewSpecCandidate candidate = materialEligibilityService.resolveCandidate(context, other, day.getScheduleDate());
+                if (candidate.getReasons().isEmpty() || candidate.isMachineCompetitionBlocked()) {
+                    continue;
+                }
+                candidatePoolBuilder.refreshRemainingMachineCount(context, day.getScheduleDate(), candidate);
+                if (candidate.getRemainingMachineCount() <= 0) {
+                    continue;
+                }
+                day.setCurrentPhase(candidate.hasReason(DailyCandidateReason.EARLY_PRODUCTION)
+                        ? DailySchedulePhase.EARLY_PRODUCTION : DailySchedulePhase.NORMAL_RESOURCE_COMPETITION);
+                NewSpecMachineAssignmentPlan plan = productionStrategy.previewMachineAssignment(context, day, candidate,
+                        machine, strategyFactory.getMachineMatchStrategy(), strategyFactory.getMouldChangeBalanceStrategy(),
+                        strategyFactory.getFirstInspectionBalanceStrategy(), strategyFactory.getCapacityCalculateStrategy(),
+                        shift.getShiftStartDateTime(), false, probe);
+                Date occupation = plan == null ? null : plan.getAvailabilityPlan().getProductionOccupationStartTime();
+                if (occupation != null && !occupation.before(shift.getShiftStartDateTime())
+                        && occupation.before(shift.getShiftEndDateTime())
+                        && StringUtils.isEmpty(NewSpecEmbryoAvailableTimeResolver.resolveMachineSelectionTimeFailure(
+                                context, other, plan.getAvailabilityPlan().getSkuSelectionStartTime(), machineCode))) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            context.setStructureSwitchScheduling(previousScope);
+            context.setCurrentStep(previousStep);
+            day.setCurrentPhase(previousPhase);
+            context.getStructureSwitchFailureReasonMap().clear();
+            context.getStructureSwitchFailureReasonMap().putAll(previousFailures);
+        }
+    }
+
+    /**
+     * 按已提交的同来源后结构及当前班的物理机占用核对最后一个名额。
+     *
+     * @param context 本批结构切换运行态
+     * @param day 当前业务日
+     * @param shift 正在竞争的真实班次
+     * @param candidate 已通过提前生产准入的候选
+     * @return 首班已过且结构尚有一个新增机台机会
+     */
+    private boolean hasLastStructureSlot(LhScheduleContext context, DayScheduleContext day, LhShiftConfigVO shift,
+            DailyNewSpecCandidate candidate) {
+        SkuScheduleDTO sku = candidate.getSku();
+        String structure = sku.getStructureName();
+        StructureSwitchRuntimeState state = context.getStructureSwitchRuntimeMap().get(structure);
+        CxEmbryoLhTime source = context.getStructureSwitchCandidateSourceMap().get(candidate.getSkuKey());
+        if (state == null || source == null || !Objects.equals(state.getSourceId(), source.getId())
+                || state.getActualFirstShiftStart() == null
+                || !shift.getShiftStartDateTime().after(state.getActualFirstShiftStart())) {
+            return false;
+        }
+        boolean second = state.getSecondShift() != null
+                && shift.getShiftStartDateTime().equals(state.getSecondShift().getShiftStartDateTime());
+        int limit = StructureSwitchSchedulingPolicy.shiftLimit(context, source.getIsWaitNotify(), second ? 1 : 2);
+        if (limit == Integer.MAX_VALUE) {
+            limit = EarlyProductionChecker.resolveEffectiveStructurePlanMachineCount(context, sku,
+                    day.getScheduleDate(), candidate.getTargetPlanDate());
+        }
+        return limit > 0 && StructureSwitchSchedulingPolicy.resolveOccupiedPhysicalMachines(context, structure,
+                shift).size() == limit - 1;
+    }
+
+    /**
+     * 检查冻结生产起点至本班结束是否容得下一个完整硫化周期。
+     *
+     * @param assignment 已通过其余门禁的冻结提案
+     * @param shift 本次比较的班次
+     * @return 有完整正常生产周期时为真，净产量由正式提交核验
+     */
+    private boolean hasFormalCycle(NewSpecMachineAssignmentPlan assignment, LhShiftConfigVO shift) {
+        StructureSwitchPlan plan = assignment.getAvailabilityPlan().getStructureSwitchPlan();
+        int cycleSeconds = assignment.getCandidate().getSku().getLhTimeSeconds();
+        return plan != null && plan.getProductionStart() != null && cycleSeconds > 0
+                && shift.getShiftEndDateTime().getTime() - plan.getProductionStart().getTime()
+                >= TimeUnit.SECONDS.toMillis(cycleSeconds);
     }
 
     /**
@@ -684,10 +860,16 @@ public class StructureSwitchSchedulingService {
             String key = NewSpecMachineAssignmentPlan.buildAssignmentKey(resourceCode, sku, shift.getShiftIndex())
                     + "|" + actionKey;
             selection.failureKey = key;
-            if (failed.contains(key)) {
+            String waitKey = WAIT_REJECTED + key;
+            if (failed.contains(key) || (!ordinary.isIdleWaitReview() && failed.contains(waitKey))) {
+                continue;
+            }
+            if (ordinary.isIdleWaitReview() && machine.getEstimatedEndTime() != null
+                    && machine.getEstimatedEndTime().after(shift.getShiftStartDateTime())) {
                 continue;
             }
             cache.recordEvaluatedPair();
+            ordinary.setStructureWaitRejected(false);
             selection.assignment = this.withHistoricalScope(context, sku, selection.machineCode,
                     selection.history, () -> {
                         DailyNewSpecCandidate candidate = ordinary;
@@ -729,7 +911,11 @@ public class StructureSwitchSchedulingService {
                         return assignment.forStructureSwitch(shift);
                     });
             if (Objects.isNull(selection.assignment)) {
+                failed.add(!ordinary.isIdleWaitReview() && ordinary.isStructureWaitRejected() && selection.history == null
+                        && combinationRank == StructureSwitchPriorityPolicy.ORDINARY ? waitKey : key);
+            } else if (ordinary.isIdleWaitReview() && !this.hasFormalCycle(selection.assignment, shift)) {
                 failed.add(key);
+                selection.assignment = null;
             } else if (Objects.isNull(best) || selection.assignment.getAvailabilityPlan()
                 .getProductionOccupationStartTime()
                     .before(best.assignment.getAvailabilityPlan().getProductionOccupationStartTime())) {

@@ -24,9 +24,12 @@ import com.zlt.aps.lh.engine.strategy.support.DailyUnscheduledSkuSubstitutionPol
 import com.zlt.aps.lh.engine.strategy.support.DayDrivenScheduleState;
 import com.zlt.aps.lh.engine.strategy.support.DayScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.DeferredScheduleTask;
+import com.zlt.aps.lh.engine.strategy.support.MachinePriorityMetricSnapshot;
 import com.zlt.aps.lh.engine.strategy.support.MachineSkuMatchResult;
 import com.zlt.aps.lh.engine.strategy.support.MouldResourceContext;
 import com.zlt.aps.lh.engine.strategy.support.ScheduleSubstitutionDirective;
+import com.zlt.aps.lh.service.ILhDailyMouldCalcService;
+import com.zlt.aps.lh.util.LhMouldCodeUtil;
 import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
 import com.zlt.aps.lh.util.LhScheduleTimeUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
@@ -75,6 +78,12 @@ public class NewSpecResultSubstitutionCoordinator {
      */
     private static final String REPLACED_NEW_SPEC_DEFER_REASON =
             "新增排产机台被当日未上机SKU置换，恢复待排并顺延后续业务日";
+
+    /**
+     * 按当日月计划核对续作新增应保留的物理机台数。
+     */
+    @Resource
+    private ILhDailyMouldCalcService dailyMouldCalcService;
 
     @Resource
     private ScheduleStrategyFactory strategyFactory;
@@ -272,6 +281,9 @@ public class NewSpecResultSubstitutionCoordinator {
                     || Objects.isNull(matchResult.getMatchLevel())) {
                 continue;
             }
+            if (this.shouldKeepExpansion(context, dayContext, binding, matchResult, machineMatchStrategy)) {
+                continue;
+            }
             int matchPriority = matchResult.getMatchLevel().getPriority();
             int victimRank = this.resolveVictimSortRank(binding);
             if (Objects.isNull(bestBinding)
@@ -285,6 +297,90 @@ public class NewSpecResultSubstitutionCoordinator {
             }
         }
         return bestBinding;
+    }
+
+    /**
+     * 比较当日必要增台和未上机物料相对同一前料的适配程度。
+     *
+     * @param context 当日结果及机台索引
+     * @param day 当前业务日
+     * @param binding 已提交的普通新增绑定
+     * @param challenger 已通过硬过滤的置换提案
+     * @param strategy 机台适配策略
+     * @return 撤销会失去必要机台且原物料更适配时返回真
+     */
+    private boolean shouldKeepExpansion(LhScheduleContext context, DayScheduleContext day,
+            ActiveMachineBinding binding, MachineSkuMatchResult challenger, IMachineMatchStrategy strategy) {
+        SkuScheduleDTO incumbent = binding.getSku();
+        if (!incumbent.isContinuousCompensationSku() || challenger.getPriorityMetricSnapshot() == null) {
+            return false;
+        }
+        LocalDate date = day.getScheduleDate();
+        String code = binding.getMachineCode();
+        String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(code);
+        int target = dailyMouldCalcService.getRequiredMachineCount(context, incumbent.getMaterialCode(),
+                incumbent.getProductStatus(), date);
+        if (target <= 0) {
+            return false;
+        }
+        int otherMachines = context.getSkuScheduledMachineCountExcluding(date, incumbent.getMaterialCode(),
+                incumbent.getProductStatus(), Collections.singleton(physical));
+        if (target <= otherMachines || this.hasOtherProductionOnMachine(context, day, binding)) {
+            return false;
+        }
+        // 候选循环只看本机排程；前料、原绑定和挑战者均使用具体模具，避免拿在机后料与自己比较。
+        List<LhScheduleResult> assignments = context.getMachineAssignmentMap()
+                .getOrDefault(code, Collections.emptyList());
+        Date switchTime = this.resolveBindingSwitchStartTime(day, binding);
+        LhScheduleResult previous = this.latestProductionBefore(assignments, code, switchTime);
+        if (previous == null) {
+            return false;
+        }
+        MachineScheduleDTO reference = new MachineScheduleDTO();
+        reference.setMachineCode(code);
+        reference.setPreviousMaterialCode(previous.getMaterialCode());
+        reference.setPreviousSpecCode(previous.getSpecCode());
+        SkuScheduleDTO source = context.getScheduleResultSourceSkuMap().get(previous);
+        if (source != null) {
+            reference.setPreviousProSize(source.getProSize());
+        } else if (context.getMaterialInfoMap().containsKey(previous.getMaterialCode())) {
+            reference.setPreviousProSize(context.getMaterialInfoMap().get(previous.getMaterialCode()).getProSize());
+        }
+        Set<String> previousMoulds = LhMouldCodeUtil.splitMouldCode(previous.getMouldCode());
+        MachinePriorityMetricSnapshot original = strategy.evaluateMouldMatch(context, incumbent, reference,
+                LhMouldCodeUtil.splitMouldCode(binding.getScheduleResult().getMouldCode()), previousMoulds);
+        String targetMoulds = challenger.getPriorityMetricSnapshot().getTargetMouldCodes();
+        MachinePriorityMetricSnapshot incoming = strategy.evaluateMouldMatch(context, challenger.getSku(), reference,
+                LhMouldCodeUtil.splitMouldCode(targetMoulds), previousMoulds);
+        if (MachinePriorityMetricSnapshot.compareSoftMatch(original, incoming) >= 0) {
+            return false;
+        }
+        log.info("当日未上机置换保留续作增台, factoryCode={}, batchNo={}, date={}, machine={}, before={}, "
+                        + "incumbent={}, challenger={}, status={}, required={}, otherMachines={}, dimension={}",
+                context.getFactoryCode(), context.getBatchNo(), date, code, previous.getMaterialCode(),
+                incumbent.getMaterialCode(), challenger.getSku().getMaterialCode(), incumbent.getProductStatus(),
+                target, otherMachines, original.resolveSoftMatchDecisionDimension(incoming));
+        return true;
+    }
+
+    /**
+     * 核对同一物理机台上撤销后仍保留的同料同状态正量，包括单控另一侧。
+     *
+     * @param context 按运行侧组织的已提交结果
+     * @param day 当前业务日
+     * @param binding 拟撤销的主侧和配对侧
+     * @return 同机仍承担当天该物料时返回真
+     */
+    private boolean hasOtherProductionOnMachine(LhScheduleContext context, DayScheduleContext day,
+            ActiveMachineBinding binding) {
+        String machine = binding.getMachineCode();
+        return Arrays.asList(machine, LhSingleControlMachineUtil.resolvePairMachineCode(machine)).stream()
+                .filter(Objects::nonNull)
+                .flatMap(code -> context.getMachineAssignmentMap().getOrDefault(code, Collections.emptyList()).stream())
+                .anyMatch(row -> row != null && row != binding.getScheduleResult() && row != binding.getPairScheduleResult()
+                        && Objects.equals(row.getMaterialCode(), binding.getSku().getMaterialCode())
+                        && Objects.equals(row.getProductStatus(), binding.getSku().getProductStatus())
+                        && DailyUnscheduledSkuSubstitutionPolicy.hasPositiveDayQty(day, row));
     }
 
     private int compareMachineCode(ActiveMachineBinding left,
@@ -796,8 +892,8 @@ public class NewSpecResultSubstitutionCoordinator {
             if (Objects.isNull(machine)) {
                 continue;
             }
-            LhScheduleResult previousResult = this.resolvePreviousMachineResult(
-                    context, machineCode, switchReadyTime);
+            LhScheduleResult previousResult = this.latestProductionBefore(
+                    context.getScheduleResultList(), machineCode, switchReadyTime);
             SkuScheduleDTO previousSku = Objects.isNull(previousResult)
                     ? null : context.getScheduleResultSourceSkuMap().get(previousResult);
             MachineScheduleDTO initialMachine = context.getInitialMachineScheduleMap().get(machineCode);
@@ -826,12 +922,20 @@ public class NewSpecResultSubstitutionCoordinator {
         }
     }
 
-    private LhScheduleResult resolvePreviousMachineResult(
-            LhScheduleContext context,
+    /**
+     * 查找截止切换时刻该运行侧最后一条已生产的前料。
+     *
+     * @param results 待核对的生产结果
+     * @param machineCode 机台运行侧
+     * @param switchReadyTime 切换开始时刻
+     * @return 最近的前序正量结果，缺失时为空
+     */
+    private LhScheduleResult latestProductionBefore(
+            List<LhScheduleResult> results,
             String machineCode,
             Date switchReadyTime) {
         LhScheduleResult previousResult = null;
-        for (LhScheduleResult result : context.getScheduleResultList()) {
+        for (LhScheduleResult result : results) {
             if (Objects.isNull(result) || Objects.isNull(result.getSpecEndTime())
                     || !StringUtils.equals(machineCode, result.getLhMachineCode())
                     || result.getSpecEndTime().after(switchReadyTime)

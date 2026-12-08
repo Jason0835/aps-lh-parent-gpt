@@ -2,11 +2,12 @@ package com.zlt.aps.lh.engine.strategy.support;
 
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
+import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.api.domain.vo.LhShiftConfigVO;
 import com.zlt.aps.lh.component.StructureEarlyProductionAdmission;
-import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
 import com.zlt.aps.lh.component.StructureMinMachineRetentionService;
 import com.zlt.aps.lh.context.LhScheduleContext;
+import com.zlt.aps.lh.util.FirstInspectionQtyUtil;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -26,7 +27,7 @@ import java.util.Set;
  * 新增结构物理机台上限统一准入计算器。
  *
  * <p>普通新增、续作加机台和普通结构提前生产统一按生产占用班次所属业务日读取结构机台上限，
- * 普通结构提前生产按实际在机数判断，其他候选沿用有效配额。精确历史交替后料、试制和量试豁免普通结构上限，
+ * 准备新增物理机台时按实际在机数判断。精确历史交替后料、试制和量试豁免普通结构上限，
  * 仍按真实占用计入在机统计；豁免不改变资源、首检及结构切换专用名额。结构切换在提前生产和后续正常资源
  * 竞争阶段由切换策略在首两班执行专用名额、后续班复核实际日结构上限；结构收尾提前生产沿用专用准入。计算过程只读，不修改结构索引、排程结果、候选运行态或资源账本。</p>
  *
@@ -45,7 +46,7 @@ public class StructureMachineLimitAdmissionService {
     private StructureMinMachineRetentionService structureMinMachineRetentionService;
 
     /**
-     * 按最终有效结构配额判断全空班新增一台物理机是否会超限，供班次展示使用。
+     * 按最终实际结构占用判断全空班新增一台物理机是否会超限，供班次展示使用。
      *
      * @param context 最终排程上下文及结构在机索引
      * @param sku 实际普通新增后料
@@ -59,8 +60,7 @@ public class StructureMachineLimitAdmissionService {
                 || sku == null || StringUtils.isBlank(sku.getStructureName())
                 || PendingSkuUnscheduledRule.isTrialOrMassTrialSku(sku)
                 || StructureSwitchSchedulingPolicy.shouldSkipNormalStructureShiftLimit(
-                        context, sku, DailySchedulePhase.NORMAL_RESOURCE_COMPETITION, null)
-                || isEmbryoEndingExempt(context, sku, shift)) {
+                        context, sku, DailySchedulePhase.NORMAL_RESOURCE_COMPETITION, null)) {
             return false;
         }
         LocalDate businessDate = shift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
@@ -68,9 +68,9 @@ public class StructureMachineLimitAdmissionService {
         if (limit <= 0) {
             return false;
         }
-        Set<String> effectiveMachines = context.getStructureShiftInMachineIndex()
-                .resolveInMachinePhysicalCodes(sku.getStructureName(), shift.getShiftIndex());
-        return !effectiveMachines.contains(physicalMachineCode) && effectiveMachines.size() >= limit;
+        Set<String> occupiedMachines = context.getStructureShiftInMachineIndex()
+                .resolveRawInMachinePhysicalCodes(sku.getStructureName(), shift.getShiftIndex());
+        return !occupiedMachines.contains(physicalMachineCode) && occupiedMachines.size() >= limit;
     }
 
     /**
@@ -103,8 +103,8 @@ public class StructureMachineLimitAdmissionService {
 
     /**
      * 按首检或正式生产实际占用时刻计算结构机台上限准入结果。
-     * 精确历史交替后料、试制量试和成型收尾后的匹配SKU按各自规则豁免数量上限，
-     * 普通结构内提前生产按实际物理机台去重，成型收尾机台仍计入其他候选的占用数。
+     * 精确历史交替后料、试制量试按各自规则豁免数量上限，
+     * 普通新开机台按实际物理机台去重，成型收尾仍在机的物料占用名额。
      * 历史交替只免数量比较，必要班次、机台及统计索引仍须完整。
      *
      * @param context 排程上下文
@@ -174,23 +174,6 @@ public class StructureMachineLimitAdmissionService {
                     sku, originalPoolDate, null, structureMachineLimit,
                     "试制量试豁免普通结构硫化机台数上限，仍计入实际在机统计");
         }
-        if (isEmbryoEndingExempt(context, sku, formalTargetShift)) {
-            StructureEarlyProductionAdmission exemptStatistics = structureMinMachineRetentionService
-                    .resolveEffectiveStructureMachineStatistics(context, sku.getStructureName(), formalTargetShift);
-            if (log.isInfoEnabled()) {
-                log.info("成型收尾SKU结构配额准入豁免, factoryCode: {}, batchNo: {}, businessDate: {}, shiftIndex: {}, "
-                                + "structureName: {}, productStatus: {}, embryoCode: {}, materialCode: {}, "
-                                + "machineCode: {}, endingShifts: {}",
-                        context.getFactoryCode(), context.getBatchNo(), businessDate, formalTargetShift.getShiftIndex(),
-                        sku.getStructureName(), sku.getProductStatus(),
-                        sku.getEmbryoCode(), sku.getMaterialCode(), machineCode,
-                        EmbryoEndingStructureMachineExemptionPolicy.resolveEndingShifts(
-                                context, sku.getEmbryoCode()));
-            }
-            // 只豁免数量门禁，既有结构资格、实际资源、首检和生产时间轴仍由原链路校验。
-            return this.buildDecision(true, true, phase, businessDate, formalTargetShift, machineCode,
-                    sku, originalPoolDate, exemptStatistics, structureMachineLimit, "成型胎胚收尾后同胎胚同结构不占机台配额");
-        }
         LhMouldChangePlan previousAlternatePlan = PreviousAlternateStructureLimitExemptionPolicy
                 .resolvePlan(context, sku, machineCode);
         if (structureMachineLimit <= 0 && Objects.isNull(previousAlternatePlan)) {
@@ -219,28 +202,20 @@ public class StructureMachineLimitAdmissionService {
         }
         Set<String> rawMachines = statistics.getRawScheduledPhysicalMachineCodes();
         Set<String> effectiveMachines = statistics.getScheduledPhysicalMachineCodes();
-        // 成型收尾只豁免候选自身，普通提前生产按目标班实际占用核对新增整机。
-        boolean normalEarlyProduction = phase == DailySchedulePhase.EARLY_PRODUCTION
-                && (earlyProductionDecision == null
-                || EarlyProductionDecision.SCENE_NORMAL.equals(earlyProductionDecision.getSceneType()));
-        Set<String> countedMachines = normalEarlyProduction ? rawMachines : effectiveMachines;
         String physicalMachineCode = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
-        int newMachineDelta = countedMachines.contains(physicalMachineCode) ? 0 : 1;
-        int machineCount = countedMachines.size();
+        int newMachineDelta = rawMachines.contains(physicalMachineCode) ? 0 : 1;
+        int machineCount = rawMachines.size();
         // 历史交替仅跳过本次上限比较，真实集合和新增增量继续供提交累计及后续普通候选使用。
         boolean previousAlternateExempt = Objects.nonNull(previousAlternatePlan);
         boolean allowed = previousAlternateExempt
-                || machineCount + newMachineDelta <= structureMachineLimit;
+                || newMachineDelta == 0 || machineCount < structureMachineLimit;
         String reason;
         if (previousAlternateExempt) {
             reason = "前日交替计划后物料豁免普通结构机台上限，仍按原规则累计在机数";
         } else if (allowed) {
-            reason = normalEarlyProduction ? "普通提前生产实际在机数与候选增量未超过上限"
-                    : "结构有效在机数与候选新增增量未超过实际开产日上限";
+            reason = newMachineDelta == 0 ? "复用本班已占用的物理机台" : "实际在机数加候选增量未超过结构上限";
         } else {
-            reason = new StringBuilder(normalEarlyProduction
-                    ? "普通提前生产目标班次实际在机数加候选增量超过上限，"
-                    : "目标班次结构有效物理机台数加候选增量超过实际开产日上限，")
+            reason = new StringBuilder("目标班次结构实际物理机台数加候选增量超过实际开产日上限，")
                     .append(machineCount).append("+")
                     .append(newMachineDelta).append(">")
                     .append(structureMachineLimit).toString();
@@ -281,16 +256,45 @@ public class StructureMachineLimitAdmissionService {
     }
 
     /**
-     * 统一判断后料在目标班次是否因成型胎胚收尾而豁免普通结构配额。
+     * 在结果与机台索引提交前逐班核对最终排量及实际首检占用。
      *
-     * @param context 含成型收尾班次的排程上下文
-     * @param sku 待核对的后料
-     * @param shift 待核对的班次
-     * @return 同胎胚同结构在匹配收尾班之后时返回 true
+     * @param context 本批次排程上下文
+     * @param sku 新增候选物料
+     * @param phase 当前排产阶段
+     * @param earlyDecision 本次提前生产决定
+     * @param result 待提交结果
+     * @param pairResult 同物理机台另一侧结果
+     * @return 首个占用冲突原因，全部通过时为空串
      */
-    private static boolean isEmbryoEndingExempt(LhScheduleContext context, SkuScheduleDTO sku, LhShiftConfigVO shift) {
-        return EmbryoEndingStructureMachineExemptionPolicy.isExempt(context, sku.getStructureName(),
-                sku.getEmbryoCode(), sku.getStructureName(), shift);
+    public String validateNewMachineResult(LhScheduleContext context, SkuScheduleDTO sku,
+            DailySchedulePhase phase, EarlyProductionDecision earlyDecision,
+            LhScheduleResult result, LhScheduleResult pairResult) {
+        String structure = sku.getStructureName();
+        String physicalMachine = LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode());
+        for (LhShiftConfigVO shift : context.getScheduleWindowShifts()) {
+            int index = shift.getShiftIndex();
+            if (!FirstInspectionQtyUtil.hasProductionOccupation(context, result, index)
+                    && (pairResult == null || !FirstInspectionQtyUtil.hasProductionOccupation(context, pairResult, index))) {
+                continue;
+            }
+            // 有明确空位时直接查实时索引；仅潜在冲突或数据缺失才构造完整诊断并核对特殊准入。
+            if (context.getStructureShiftInMachineIndex() != null && shift.getWorkDate() != null) {
+                LocalDate date = shift.getWorkDate().toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+                int limit = context.getStructurePlanMachineCount(date, structure);
+                Set<String> occupied = context.getStructureShiftInMachineIndex().resolveRawInMachinePhysicalCodes(
+                        structure, index);
+                if (limit > 0 && (occupied.size() < limit || occupied.contains(physicalMachine))) {
+                    continue;
+                }
+            }
+            StructureMachineLimitDecision decision = this.evaluate(context, phase, sku, earlyDecision, shift,
+                    result.getLhMachineCode(), null, null);
+            if (!decision.isAllowed()) {
+                this.logDecision("RESULT_COMMIT_RECHECK", decision, null, false);
+                return "class" + index + "：" + decision.getReason();
+            }
+        }
+        return StringUtils.EMPTY;
     }
 
     /**

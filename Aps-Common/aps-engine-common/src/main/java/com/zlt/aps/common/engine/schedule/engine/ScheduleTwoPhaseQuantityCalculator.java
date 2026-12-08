@@ -28,13 +28,24 @@ public final class ScheduleTwoPhaseQuantityCalculator {
         task.setExtraCreateTask(Boolean.FALSE);
         BigDecimal stock = this.nonNegative(task.getRollingStockQty());
         BigDecimal currentDemand = this.nonNegative(task.getCurrentShiftDemandQty());
-        BigDecimal nextDemand = this.nonNegative(task.getNextShiftDemandQty());
         BigDecimal guardDemand = this.nonNegative(task.getGuardDemandQty());
         boolean covered = coverageApplicable && Boolean.TRUE.equals(task.getStockCoverageCovered());
-        // 配置窗口可短于两班；覆盖结论不能替代当前班与下一班的基础保供计算。
-        BigDecimal baseRequest = currentDemand.add(nextDemand).subtract(stock).max(BigDecimal.ZERO);
-        // 基础库存已覆盖不代表完整备库窗口已覆盖，目标请求必须独立计算。
-        BigDecimal targetRequest = currentDemand.add(guardDemand).subtract(stock).max(BigDecimal.ZERO);
+        boolean demandOnly = ScheduleDemandOnlyQuantityPolicy.enabled(task);
+        BigDecimal baseRequest;
+        BigDecimal targetRequest;
+        if (covered) {
+            // 覆盖起排窗口命中即本班不起排，阶段 1 基础与阶段 2 备库目标统一归零。
+            baseRequest = BigDecimal.ZERO;
+            targetRequest = BigDecimal.ZERO;
+        } else if (demandOnly) {
+            // 纯试制/量试按需控量：阶段 1 仅按当班 1 班需求计算，且阶段 2 同步不放大备库目标。
+            baseRequest = currentDemand.subtract(stock).max(BigDecimal.ZERO);
+            targetRequest = baseRequest;
+        } else {
+            BigDecimal priorityDemand = ScheduleDemandWindowSupport.resolveBasePriorityDemandQty(task);
+            baseRequest = priorityDemand.subtract(stock).max(BigDecimal.ZERO);
+            targetRequest = currentDemand.add(guardDemand).subtract(stock).max(BigDecimal.ZERO);
+        }
         task.setBaseRequestQty(baseRequest);
         task.setTargetRequestQty(targetRequest);
         task.setQuantityStage(ScheduleQuantityStage.PRE_LOSS_REQUEST);
@@ -44,6 +55,8 @@ public final class ScheduleTwoPhaseQuantityCalculator {
         task.setPlanQty(baseRequest);
         task.setBaseAssignQty(BigDecimal.ZERO);
         task.setExtraAssignQty(BigDecimal.ZERO);
+        task.setExtraAdvanceQty(BigDecimal.ZERO);
+        task.setExtraAdvanceEndShift(null);
         if (baseRequest.signum() == 0) {
             task.setBaseCommittedQty(BigDecimal.ZERO);
             task.setBaseRequired(BigDecimal.ZERO);
@@ -89,6 +102,22 @@ public final class ScheduleTwoPhaseQuantityCalculator {
     }
 
     /**
+     * 阶段 3 按累计真实成型净需求计算含损耗/起排/整卷补齐后的累计目标量（与 targetCommittedQty 同源）。
+     */
+    public BigDecimal calculateAdvanceTargetCommittedQty(ScheduleTaskDraftModel task,
+                                                         BigDecimal cumulativeNetDemand,
+                                                         BigDecimal lossRatePercent,
+                                                         BigDecimal curlLength,
+                                                         int calculationScale) {
+        if (task == null || cumulativeNetDemand == null || cumulativeNetDemand.signum() <= 0) {
+            return BigDecimal.ZERO;
+        }
+        SchedulePlanQtyAdjustmentResult result = this.adjustRequest(task, cumulativeNetDemand,
+                lossRatePercent, task.getMinStartQty(), curlLength, calculationScale);
+        return result.getFinalPlanQty().setScale(0, RoundingMode.CEILING);
+    }
+
+    /**
      * 接受领域特殊结算路径已经完成的合法候选，禁止本类再次计算损耗。
      *
      * @param task            专用收尾、预置、兼容提前等任务
@@ -119,6 +148,8 @@ public final class ScheduleTwoPhaseQuantityCalculator {
         task.setBaseRequired(required);
         task.setBaseAssignQty(actual);
         task.setExtraAssignQty(BigDecimal.ZERO);
+        task.setExtraAdvanceQty(BigDecimal.ZERO);
+        task.setExtraAdvanceEndShift(null);
         task.setBaseRemaining(required.subtract(actual));
         task.setPlanQty(actual);
         task.setQuantityStage(ScheduleQuantityStage.ASSIGNED);
@@ -179,6 +210,8 @@ public final class ScheduleTwoPhaseQuantityCalculator {
         task.setBaseAssignQty(BigDecimal.ZERO);
         task.setBaseRemaining(BigDecimal.ZERO);
         task.setExtraAssignQty(BigDecimal.ZERO);
+        task.setExtraAdvanceQty(BigDecimal.ZERO);
+        task.setExtraAdvanceEndShift(null);
         task.setExtraActualQty(BigDecimal.ZERO);
         task.setExtraAllowedQty(BigDecimal.ZERO);
         task.setExtraTargetQty(BigDecimal.ZERO);
@@ -414,6 +447,31 @@ public final class ScheduleTwoPhaseQuantityCalculator {
         task.setPlanQty(this.nonNegative(task.getBaseAssignQty()).add(task.getExtraAssignQty()));
         task.setExtraRemaining(this.nonNegative(task.getExtraTargetQty()).subtract(task.getExtraAssignQty())
                 .max(BigDecimal.ZERO));
+    }
+
+    /**
+     * 阶段 3 原地提前合并独立记账：累加 extraAdvanceQty 与 planQty，更新最远覆盖成型逻辑班；
+     * 严禁触发 extraRemaining 上限校验。
+     *
+     * @param task               当前合法行
+     * @param advanceActual      本次阶段 3 增量
+     * @param targetFormingShift 本次覆盖到的目标成型逻辑班
+     */
+    public void recordExtraAdvanceAssignment(ScheduleTaskDraftModel task,
+                                             BigDecimal advanceActual,
+                                             Integer targetFormingShift) {
+        BigDecimal actual = this.nonNegative(advanceActual);
+        if (task == null || actual.signum() <= 0) {
+            return;
+        }
+        task.setExtraAdvanceQty(this.nonNegative(task.getExtraAdvanceQty()).add(actual));
+        task.setPlanQty(this.nonNegative(task.getBaseAssignQty())
+                .add(this.nonNegative(task.getExtraAssignQty()))
+                .add(task.getExtraAdvanceQty()));
+        if (targetFormingShift != null
+                && (task.getExtraAdvanceEndShift() == null || targetFormingShift > task.getExtraAdvanceEndShift())) {
+            task.setExtraAdvanceEndShift(targetFormingShift);
+        }
     }
 
     /**

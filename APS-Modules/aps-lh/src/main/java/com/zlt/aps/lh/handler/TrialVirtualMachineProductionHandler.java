@@ -426,11 +426,10 @@ public class TrialVirtualMachineProductionHandler extends AbsScheduleStepHandler
                                          LhScheduleResult result) {
         MdmSkuConstructionRef constructionRef = context.findSkuConstructionRef(
                 sku.getMaterialCode(), sku.getProductStatus());
-        String embryoNo = Objects.nonNull(constructionRef) ? constructionRef.getEmbryoNo() : null;
         String textNo = Objects.nonNull(constructionRef) ? constructionRef.getTextNo() : null;
         String lhNo = Objects.nonNull(constructionRef) ? constructionRef.getLhNo() : null;
         String lhType = Objects.nonNull(constructionRef) ? constructionRef.getLhType() : null;
-        result.setEmbryoNo(embryoNo);
+        result.setEmbryoNo(context.resolveManufacturingNo(sku));
         result.setTextNo(textNo);
         result.setLhNo(lhNo);
         result.setChangedTrialStatus(lhType);

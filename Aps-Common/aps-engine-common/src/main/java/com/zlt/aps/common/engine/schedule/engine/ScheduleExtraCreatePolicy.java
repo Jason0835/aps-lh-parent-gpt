@@ -1,6 +1,8 @@
 package com.zlt.aps.common.engine.schedule.engine;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * 独立备库新行的领域端口。资源、链和来源都必须属于同一个隔离工作区。
@@ -31,6 +33,18 @@ public interface ScheduleExtraCreatePolicy<C, T extends ScheduleTaskDraftModel> 
     }
 
     /**
+     * 按候选过滤谓词判断本班是否必须建立隔离工作区。
+     *
+     * @param context         主上下文
+     * @param shiftOrder      当前班次
+     * @param candidateFilter 候选过滤谓词（null 表示不过滤）
+     * @return true 表示需要创建工作区
+     */
+    default boolean requiresWorkspace(C context, int shiftOrder, Predicate<T> candidateFilter) {
+        return this.requiresWorkspace(context, shiftOrder);
+    }
+
+    /**
      * @param context 主上下文 @param shiftOrder 班次 @return 无可变对象共享的隔离工作区
      */
     C openWorkspace(C context, int shiftOrder);
@@ -39,6 +53,23 @@ public interface ScheduleExtraCreatePolicy<C, T extends ScheduleTaskDraftModel> 
      * @param workspace 工作区 @param shiftOrder 班次 @return 已补齐来源并去重的候选
      */
     List<T> candidates(C workspace, int shiftOrder);
+
+    /**
+     * 按候选过滤谓词获取已补齐来源并去重的候选。
+     */
+    default List<T> candidates(C workspace, int shiftOrder, Predicate<T> candidateFilter) {
+        List<T> all = this.candidates(workspace, shiftOrder);
+        if (candidateFilter == null || all == null || all.isEmpty()) {
+            return all;
+        }
+        List<T> filtered = new ArrayList<>();
+        for (T task : all) {
+            if (task != null && candidateFilter.test(task)) {
+                filtered.add(task);
+            }
+        }
+        return filtered;
+    }
 
     /**
      * @param task 候选 @return 稳定物料/工艺/来源组键，禁止随机键

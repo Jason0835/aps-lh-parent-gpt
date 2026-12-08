@@ -2,32 +2,13 @@ package com.zlt.aps.common.engine.schedule.assign;
 
 import cn.hutool.core.util.StrUtil;
 import com.ruoyi.common.i18n.utils.I18nUtil;
-import com.zlt.aps.common.engine.schedule.constraint.ScheduleConstraintCalculator;
-import com.zlt.aps.common.engine.schedule.constraint.SchedulePlanQtyAdjustmentResult;
-import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailPlanQtyAdjustmentResult;
-import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailQuotaLedger;
-import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailQuotaSourceCollector;
-import com.zlt.aps.common.engine.schedule.constraint.ScheduleToolLedgerResult;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentEngine;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleContextModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleCopyPurpose;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleDemandOnlyQuantityPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleLossRuleMatchResult;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleLossRuleModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleParamValueModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTrace;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSettlementMode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseQuantityCalculator;
+import com.zlt.aps.common.engine.schedule.constraint.*;
+import com.zlt.aps.common.engine.schedule.engine.*;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.text.MessageFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.function.BiFunction;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -176,16 +157,17 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
         BigDecimal planQtyBeforeToolLimit = planQtyBeforeQuotaCap;
         if (this.resolveNormalTaskCapEnabled(task, context, host)) {
             BigDecimal tailQuotaAvailable = this.resolveTailQuotaAvailable(task, context, host);
-            BigDecimal cappedPlanQty = this.constraintCalculator.capByTailQuota(
-                    planQtyBeforeQuotaCap, tailQuotaAvailable);
+            BigDecimal cappedPlanQty = this.capByTailQuotaWithMinFloor(
+                    task, planQtyBeforeQuotaCap, tailQuotaAvailable);
             boolean quotaCapped = tailQuotaAvailable != null
                     && planQtyBeforeQuotaCap.compareTo(tailQuotaAvailable) > 0;
+            boolean quotaReduced = quotaCapped && cappedPlanQty.compareTo(planQtyBeforeQuotaCap) < 0;
             planQtyBeforeToolLimit = cappedPlanQty;
             task.setTailQuotaCappedFlag(quotaCapped);
-            task.setTailQuotaCappedDiffQty(quotaCapped
+            task.setTailQuotaCappedDiffQty(quotaReduced
                     ? planQtyBeforeQuotaCap.subtract(cappedPlanQty).max(BigDecimal.ZERO)
                     : BigDecimal.ZERO);
-            if (quotaCapped) {
+            if (quotaReduced) {
                 this.appendTailQuotaCapEvidence(logContext, task, tailQuotaAvailable, planQtyBeforeQuotaCap,
                         cappedPlanQty, host.resolveTailQuotaLedger(task, context), traceSupplier);
             }
@@ -200,18 +182,18 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
                 planQtyBeforeToolLimit = phaseQuantities.normalizeTailIntegerQty(task, planQtyBeforeToolLimit);
                 targetLegal = targetLegal.setScale(0, RoundingMode.CEILING);
                 if (!demandOnlyEnabled && this.nvl(task.getIntegerRoundingAddedQty()).signum() > 0) {
-                    logContext.appendDeferredShiftProcessLog(task.getShiftOrder(), "{0}", MessageFormat.format(
+                    logContext.appendDeferredShiftProcessLog(task.getShiftOrder(),
                             I18nUtil.getMessage(twoPhaseI18nPrefix + ".integerCeiling"),
                             task.getProcessCode(), task.getIntegerRoundingBeforeQty(),
-                            planQtyBeforeToolLimit, task.getIntegerRoundingAddedQty()));
+                            planQtyBeforeToolLimit, task.getIntegerRoundingAddedQty());
                 }
             }
             if (!tailTask && !postLossInput) {
                 if (!demandOnlyEnabled && this.nvl(task.getIntegerRoundingAddedQty()).signum() > 0) {
-                    logContext.appendDeferredShiftProcessLog(task.getShiftOrder(), "{0}", MessageFormat.format(
+                    logContext.appendDeferredShiftProcessLog(task.getShiftOrder(),
                             I18nUtil.getMessage(twoPhaseI18nPrefix + ".normalIntegerCeiling"),
                             task.getProcessCode(), task.getIntegerRoundingBeforeQty(),
-                            planQtyAfterStandardRules, task.getIntegerRoundingAddedQty()));
+                            planQtyAfterStandardRules, task.getIntegerRoundingAddedQty());
                 }
                 if (!Boolean.TRUE.equals(task.getTailQuotaCappedFlag())) {
                     if (host.useTaskOverloadInTwoPhase()) {
@@ -224,8 +206,9 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
                         targetLegal = phaseQuantities.calculateAllowedPlanQty(targetLegal, curlLength);
                     }
                 } else {
-                    targetLegal = this.constraintCalculator.capByTailQuota(targetLegal,
-                            this.resolveTailQuotaAvailable(task, context, host)).min(planQtyBeforeToolLimit);
+                    BigDecimal cappedTargetLegal = this.capByTailQuotaWithMinFloor(
+                            task, targetLegal, this.resolveTailQuotaAvailable(task, context, host));
+                    targetLegal = cappedTargetLegal.min(planQtyBeforeToolLimit);
                 }
             }
             phaseQuantities.acceptCommittedCandidates(task, planQtyBeforeToolLimit, targetLegal);
@@ -234,8 +217,8 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
                     && context.getTwoPhaseCarryLedger().isRequestQuota(task)) {
                 planQtyBeforeToolLimit = context.getTwoPhaseCarryLedger().resolveRequestRequired(task);
                 if (Boolean.TRUE.equals(task.getTailQuotaCappedFlag())) {
-                    planQtyBeforeToolLimit = this.constraintCalculator.capByTailQuota(planQtyBeforeToolLimit,
-                            this.resolveTailQuotaAvailable(task, context, host));
+                    planQtyBeforeToolLimit = this.capByTailQuotaWithMinFloor(
+                            task, planQtyBeforeToolLimit, this.resolveTailQuotaAvailable(task, context, host));
                 }
                 phaseQuantities.acceptCommittedCandidates(task, planQtyBeforeToolLimit, planQtyBeforeToolLimit);
                 phaseQuantities.resolveBaseRequired(task);
@@ -313,10 +296,10 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
                 task.getDemandOnlyEvidence().put("minimumAddedQty", planQtyAdjustmentResult.getMinStartAdjustQty());
                 task.getDemandOnlyEvidence().put("integerAddedQty", task.getIntegerRoundingAddedQty());
                 task.getDemandOnlyEvidence().put("finalPlanQty", finalPlanQty);
-                logContext.appendDeferredTaskProcessLog(task.getBusinessKey(), task.getShiftOrder(), "{0}",
-                        MessageFormat.format(I18nUtil.getMessage("ui.tm.schedule.trialDemand.quantity"),
-                                task.getProcessCode(), preLossPlanQty, resolvedLossRate,
-                                planQtyAdjustmentResult.getMinStartAdjustQty(), finalPlanQty));
+                logContext.appendDeferredTaskProcessLog(task.getBusinessKey(), task.getShiftOrder(),
+                        I18nUtil.getMessage("ui.tm.schedule.trialDemand.quantity"),
+                        task.getProcessCode(), preLossPlanQty, resolvedLossRate,
+                        planQtyAdjustmentResult.getMinStartAdjustQty(), finalPlanQty);
             }
             ExtrusionAssignTraceSupport.traceOf(logContext, task, traceSupplier).addRuleHit(
                     "TRIAL_DEMAND_ONLY", demandOnlyEnabled ? "PASS" : "SKIP", task.getDemandOnlyEvidence());
@@ -602,6 +585,10 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
         }
         task.setTailQuotaCappedDiffQty(BigDecimal.ZERO);
         task.setPlanQty(quotaGapQty);
+        BigDecimal stockConsumptionDemandQty = Boolean.TRUE.equals(task.getFormingShutdownCloseOutFlag())
+                ? this.nvl(task.getFormingShutdownCloseOutDemandQty()) : this.nvl(task.getCurrentShiftDemandQty());
+        task.setPlanStockQty(this.nvl(task.getRollingStockQty())
+                .subtract(stockConsumptionDemandQty).max(BigDecimal.ZERO));
         host.markQuotaExhaustedUnplanned(task);
         this.registerTailQuotaAssignment(task, context, BigDecimal.ZERO, host);
         Map<String, Object> evidence = new LinkedHashMap<>();
@@ -765,7 +752,7 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
         if (tailQuotaAvailable == null || this.nvl(toolLimitedQty).compareTo(tailQuotaAvailable) <= 0) {
             return toolLimitedQty;
         }
-        BigDecimal quotaCappedQty = this.constraintCalculator.capByTailQuota(toolLimitedQty, tailQuotaAvailable);
+        BigDecimal quotaCappedQty = this.capByTailQuotaWithMinFloor(task, toolLimitedQty, tailQuotaAvailable);
         BigDecimal toolAllowedQty = this.resolveToolAllowedPlanQty(task, context, requestedQty, host, toolHelper);
         BigDecimal clampedQty = toolAllowedQty == null ? quotaCappedQty
                 : quotaCappedQty.min(toolAllowedQty.setScale(0, RoundingMode.CEILING));
@@ -831,6 +818,30 @@ public final class ExtrusionPlanFinalizeAndQuotaHelper {
 
     private String displayQty(BigDecimal value) {
         return value == null ? "-" : value.stripTrailingZeros().toPlainString();
+    }
+
+    /**
+     * 按成型余量额度截断，并在非零截断时按生效的收尾最小计划量保底（不超过原请求量）。
+     *
+     * @param task               当前任务
+     * @param requestedQty       截断前请求量
+     * @param tailQuotaAvailable 可用成型余量额度
+     * @return 截断并保底后的计划量
+     */
+    private BigDecimal capByTailQuotaWithMinFloor(
+            ScheduleTaskDraftModel task,
+            BigDecimal requestedQty,
+            BigDecimal tailQuotaAvailable) {
+        BigDecimal safeRequestedQty = this.nvl(requestedQty);
+        BigDecimal cappedQty = this.constraintCalculator.capByTailQuota(safeRequestedQty, tailQuotaAvailable);
+        BigDecimal tailMinPlanQty = this.constraintCalculator.resolveEffectiveTailMinPlanQty(
+                task == null ? null : task.getTailMinPlanQty());
+        if (tailQuotaAvailable != null && cappedQty.compareTo(safeRequestedQty) < 0
+                && cappedQty.signum() > 0 && tailMinPlanQty.signum() > 0
+                && cappedQty.compareTo(tailMinPlanQty) < 0) {
+            return tailMinPlanQty.min(safeRequestedQty);
+        }
+        return cappedQty;
     }
 
     private <R extends ScheduleRuleTrace> void appendTailQuotaCapEvidence(

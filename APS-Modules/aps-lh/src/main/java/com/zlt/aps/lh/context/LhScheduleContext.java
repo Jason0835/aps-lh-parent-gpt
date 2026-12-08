@@ -205,6 +205,10 @@ public class LhScheduleContext {
      */
     private List<LhDayPlanAdjustVo> allLhDayPlanAdjustList = Lists.newArrayList();
     /**
+     * 独立日调整补查的定稿属性，按物料、产品状态和调整年月索引，仅用于组装施工状态与胎胚描述。
+     */
+    private Map<String, FactoryMonthPlanProductionFinalResult> dayAdjustFinalFieldsMap = Collections.emptyMap();
+    /**
      * 物料+产品状态+年月 -> 月计划记录索引，跨月或同物料多产品状态时避免误取其他计划
      */
     private Map<String, FactoryMonthPlanProductionFinalResult> monthPlanByMaterialMonthMap = new LinkedHashMap<>();
@@ -1670,6 +1674,10 @@ public class LhScheduleContext {
      * 历史正规换模与喷砂联合尝试的精确节点，离开尝试作用域后恢复为空。
      */
     private Map<String, Date> timedMachineOffCleaningCandidateMap = new LinkedHashMap<>();
+    /**
+     * 指定班次交接试排期间，各侧允许离机的旧模喷砂停机计划 ID，由联合尝试安装并在退出时恢复。
+     */
+    private Map<String, Long> designatedHandoffCleaningSources = Collections.emptyMap();
     /**
      * 已由指定后料实际正规换模兑现的喷砂接管节点，仅用于该组时间下机释放复核。
      */
@@ -3760,7 +3768,7 @@ public class LhScheduleContext {
     /**
      * 按物料编码 + 产品状态从SKU与示方书关系中查找（支持降级匹配）。
      * <p>降级规则：正规(S)→量试(T)→试制(X)；量试(T)→试制(X)；试制(X)不降级。</p>
-     * <p>用于排产结果写入前回写文字/硫化/制造示方书号，未命中时返回 null，
+     * <p>用于排产结果写入前回写文字和硫化示方书号，未命中时返回 null，
      * 由调用方决定是否回退到其他来源或置空。</p>
      *
      * @param materialCode  物料编码
@@ -3770,6 +3778,17 @@ public class LhScheduleContext {
     public MdmSkuConstructionRef findSkuConstructionRef(String materialCode, String productStatus) {
         return SkuConstructionRefResolverUtil.resolveCuringRecipeRef(
                 materialCode, productStatus, skuConstructionRefCompositeKeyMap);
+    }
+
+    /**
+     * 按排程 SKU 的原始状态和已选月计划制造号解析结果行的制造示方书号。
+     *
+     * @param sku 当前待排 SKU
+     * @return 结果行制造示方书号，未匹配时返回 null
+     */
+    public String resolveManufacturingNo(SkuScheduleDTO sku) {
+        return SkuConstructionRefResolverUtil.resolveManufacturingNo(sku.getMaterialCode(),
+                sku.getProductStatus(), sku.getEmbryoNo(), skuConstructionRefCompositeKeyMap);
     }
 
     /**

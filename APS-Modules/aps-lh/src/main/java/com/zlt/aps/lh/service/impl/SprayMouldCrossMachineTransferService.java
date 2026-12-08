@@ -4,6 +4,7 @@ import com.zlt.aps.lh.api.domain.dto.MachineCleaningWindowDTO;
 import com.zlt.aps.lh.api.domain.dto.MachineScheduleDTO;
 import com.zlt.aps.lh.api.domain.dto.SkuScheduleDTO;
 import com.zlt.aps.lh.api.domain.entity.LhMouldChangePlan;
+import com.zlt.aps.lh.util.SandBlastChangeoverSupport;
 import com.zlt.aps.lh.api.domain.entity.LhScheduleResult;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.engine.strategy.support.CleaningPlanRuntimeState;
@@ -359,14 +360,15 @@ public class SprayMouldCrossMachineTransferService {
             return false;
         }
         return transfer.getTargets().entrySet().stream().allMatch(target -> {
-            Date cleanEnd = transfer.receivingSource(target.getKey()).getCleanEndTime();
+            MachineCleaningWindowDTO source = transfer.receivingSource(target.getKey());
             return context.getPreviousAlternateResultPlanMap().entrySet().stream().anyMatch(entry -> {
                 LhScheduleResult result = entry.getKey();
                 return entry.getValue() == target.getValue()
                         && Objects.equals(target.getKey(), result.getLhMachineCode())
                         && result.getDailyPlanQty() != null && result.getDailyPlanQty() > 0
                         && result.getMouldChangeStartTime() != null
-                        && !result.getMouldChangeStartTime().before(cleanEnd)
+                        && (!result.getMouldChangeStartTime().before(source.getCleanEndTime())
+                        || SandBlastChangeoverSupport.isCommittedReceiver(context, result, source))
                         && transfer.getTargetMoulds().get(target.getKey()).equals(
                                 LhMouldCodeUtil.splitMouldCode(result.getMouldCode()));
             });

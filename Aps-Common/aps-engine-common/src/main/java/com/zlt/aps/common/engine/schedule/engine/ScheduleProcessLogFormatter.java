@@ -29,7 +29,10 @@ public final class ScheduleProcessLogFormatter {
                 + "米，全量合法目标=" + this.displayQuantity(task.getTargetCommittedQty())
                 + "米；实际计划量=基础实际" + this.displayQuantity(task.getBaseAssignQty())
                 + "+备库实际" + this.displayQuantity(task.getExtraAssignQty())
-                + "=" + this.displayQuantity(this.nvl(task.getBaseAssignQty()).add(this.nvl(task.getExtraAssignQty())))
+                + "+提前合并" + this.displayQuantity(task.getExtraAdvanceQty())
+                + "=" + this.displayQuantity(this.nvl(task.getBaseAssignQty())
+                .add(this.nvl(task.getExtraAssignQty()))
+                .add(this.nvl(task.getExtraAdvanceQty())))
                 + "米；当前任务量=" + this.displayQuantity(task.getPlanQty())
                 + "米，数量阶段=" + task.getQuantityStage() + "。";
     }
@@ -299,8 +302,8 @@ public final class ScheduleProcessLogFormatter {
      * @param count 库存保证班数
      * @return 保证班数文本，为空时返回“未提供”
      */
-    public String displayGuardShiftCount(Integer count) {
-        return count == null ? "未提供" : String.valueOf(count);
+    public String displayGuardShiftCount(BigDecimal count) {
+        return count == null ? "未提供" : count.stripTrailingZeros().toPlainString();
     }
 
     /**
@@ -346,7 +349,7 @@ public final class ScheduleProcessLogFormatter {
      * @return 窗口需求合计及班次明细
      */
     public String displayGuardWindow(Map<Integer, BigDecimal> windowQtyMap, Integer currentFormingShiftOrder) {
-        return this.displayGuardWindow(windowQtyMap, currentFormingShiftOrder, null);
+        return this.displayGuardWindow(windowQtyMap, currentFormingShiftOrder, (BigDecimal) null);
     }
 
     /**
@@ -354,15 +357,29 @@ public final class ScheduleProcessLogFormatter {
      *
      * @param windowQtyMap 窗口班次到成型需求量的映射
      * @param currentFormingShiftOrder 当前任务成型班次
-     * @param effectiveGuardShiftCount 当前任务最终有效备库班数
+     * @param effectiveGuardShiftCount 当前任务最终有效备库班数（兼容整数调用）
      * @return 窗口需求合计及班次明细
      */
     public String displayGuardWindow(Map<Integer, BigDecimal> windowQtyMap, Integer currentFormingShiftOrder,
                                      Integer effectiveGuardShiftCount) {
+        return this.displayGuardWindow(windowQtyMap, currentFormingShiftOrder,
+                effectiveGuardShiftCount == null ? null : BigDecimal.valueOf(effectiveGuardShiftCount));
+    }
+
+    /**
+     * 展示当前任务最终有效备库窗口内的成型需求，日志只列备库窗口，不重复列当班成型消耗。
+     *
+     * @param windowQtyMap             窗口班次到成型需求量的映射
+     * @param currentFormingShiftOrder 当前任务成型班次
+     * @param effectiveGuardShiftCount 当前任务最终有效备库班数（支持小数）
+     * @return 窗口需求合计及班次明细
+     */
+    public String displayGuardWindow(Map<Integer, BigDecimal> windowQtyMap, Integer currentFormingShiftOrder,
+                                     BigDecimal effectiveGuardShiftCount) {
         Map<Integer, BigDecimal> displayWindowQtyMap = windowQtyMap;
         if (windowQtyMap != null && currentFormingShiftOrder != null) {
-            long displayGuardWindowLimit = effectiveGuardShiftCount == null || effectiveGuardShiftCount <= 0
-                    ? Long.MAX_VALUE : effectiveGuardShiftCount;
+            long displayGuardWindowLimit = effectiveGuardShiftCount == null || effectiveGuardShiftCount.signum() <= 0
+                    ? Long.MAX_VALUE : ScheduleDemandWindowSupport.resolveShiftSlotCount(effectiveGuardShiftCount);
             displayWindowQtyMap = windowQtyMap.entrySet().stream()
                     .filter(entry -> entry.getKey() != null && entry.getKey() > currentFormingShiftOrder)
                     .sorted(Map.Entry.comparingByKey())
@@ -618,15 +635,15 @@ public final class ScheduleProcessLogFormatter {
      * @param shiftCount 库存覆盖起排班数
      * @return 摘要日志需求字段名称
      */
-    public String resolveStockCoverageProcessDemandLabel(Integer shiftCount) {
-        int effectiveShiftCount = this.resolveStockCoverageShiftCount(shiftCount);
-        if (effectiveShiftCount == 1) {
+    public String resolveStockCoverageProcessDemandLabel(BigDecimal shiftCount) {
+        BigDecimal effectiveShiftCount = this.resolveStockCoverageShiftCount(shiftCount);
+        if (effectiveShiftCount.compareTo(BigDecimal.ONE) == 0) {
             return "当班需求";
         }
-        if (effectiveShiftCount == 2) {
+        if (effectiveShiftCount.compareTo(BigDecimal.valueOf(2)) == 0) {
             return "当班需求+下班需求";
         }
-        return "当班起连续" + effectiveShiftCount + "班需求";
+        return "当班起连续" + effectiveShiftCount.stripTrailingZeros().toPlainString() + "班需求";
     }
 
     /**
@@ -637,15 +654,15 @@ public final class ScheduleProcessLogFormatter {
      * @param shiftCount 库存覆盖起排班数
      * @return FULL 公式需求字段名称
      */
-    public String resolveStockCoverageFormulaDemandLabel(Integer shiftCount) {
-        int effectiveShiftCount = this.resolveStockCoverageShiftCount(shiftCount);
-        if (effectiveShiftCount == 1) {
+    public String resolveStockCoverageFormulaDemandLabel(BigDecimal shiftCount) {
+        BigDecimal effectiveShiftCount = this.resolveStockCoverageShiftCount(shiftCount);
+        if (effectiveShiftCount.compareTo(BigDecimal.ONE) == 0) {
             return "当班需求";
         }
-        if (effectiveShiftCount == 2) {
+        if (effectiveShiftCount.compareTo(BigDecimal.valueOf(2)) == 0) {
             return "当班及下一班需求";
         }
-        return "当班起连续" + effectiveShiftCount + "班需求";
+        return "当班起连续" + effectiveShiftCount.stripTrailingZeros().toPlainString() + "班需求";
     }
 
     /**
@@ -654,8 +671,9 @@ public final class ScheduleProcessLogFormatter {
      * @param shiftCount 原始库存覆盖班数
      * @return 有效库存覆盖班数
      */
-    private int resolveStockCoverageShiftCount(Integer shiftCount) {
-        return shiftCount == null || shiftCount <= 0 ? 2 : shiftCount;
+    private BigDecimal resolveStockCoverageShiftCount(BigDecimal shiftCount) {
+        return shiftCount == null || shiftCount.signum() <= 0
+                ? BigDecimal.valueOf(2) : shiftCount.stripTrailingZeros();
     }
 
     /**

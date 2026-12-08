@@ -83,7 +83,7 @@ public class ReductionSandBlastHandoffService {
     }
 
     /**
-     * 从实际入选的普通降模请求登记喷砂来源。历史指定换块只认本轮已保留的同侧来源，由对应历史指令核验承接。
+     * 为普通降模或指定交接请求登记喷砂来源。历史指定换块只共享本轮已保留的同侧原模喷砂。
      *
      * @param context 已完成降模选机、尚未统一扣账的批次
      * @param allowed 本轮仍可尝试的物理机台
@@ -94,9 +94,12 @@ public class ReductionSandBlastHandoffService {
             request.getDeferredSandBlastWindows().clear();
             request.getHistoricalSandBlastWindows().clear();
             request.setProductionDeadline(null);
+            if (request.getDesignatedHandoffShift() != null && !request.hasMonthlyHandoffAllocation()) {
+                this.prepareDesignatedHandoff(context, request);
+                continue;
+            }
             // 月量接管历史交接后，仍按实际提前生产日登记同侧喷砂的硬截止。
-            if ((request.getDesignatedHandoffShift() != null && !request.hasMonthlyHandoffAllocation())
-                    || request.isReleasedOnCompletion()
+            if (request.isReleasedOnCompletion()
                     || request.getSourceSku().isStrictTargetQty()
                     || request.getProfile().getOriginals().stream().map(LhScheduleResult::getLhMachineCode)
                     .map(context.getMachineScheduleMap()::get).filter(Objects::nonNull)
@@ -135,6 +138,33 @@ public class ReductionSandBlastHandoffService {
                         this.registerHandoffWindow(context, request, side, window, event, ordinaryCandidate);
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * 为固定交接班初登记可与换块共用的喷砂来源。已分配的前料数量仍由原机组控制。
+     *
+     * @param context 已保留历史换块所用原模及喷砂来源的上下文
+     * @param request 已确定指定交接班次的时间下机请求
+     */
+    private void prepareDesignatedHandoff(LhScheduleContext context, TimedMachineOffRequest request) {
+        Date handoff = request.getDesignatedHandoffShift().getShiftStartDateTime();
+        for (LhScheduleResult row : request.getProfile().getOriginals()) {
+            String side = row.getLhMachineCode();
+            MachineCleaningWindowDTO window = context.getCleaningPlanRuntimeState()
+                    .getRetainedTypeBlockSandBlasts().get(side);
+            PreviousAlternatePlanReleaseEvent event = context.getPreviousAlternateReleaseEventMap().get(side);
+            if (event != null && MachineCleaningOverlapUtil.isInPlaceSandBlast(window)
+                    && window.getCleanStartTime().equals(handoff) && handoff.equals(event.getPlannedShiftStartTime())
+                    && Objects.equals(event.getMaterialCode(), row.getMaterialCode())
+                    && Objects.equals(event.getProductStatus(), row.getProductStatus())
+                    && CleaningDispositionResolver.resolve(context, side, window).getDisposition()
+                    == CleaningDispositionResolver.Disposition.INDEPENDENT) {
+                request.getHistoricalSandBlastWindows().put(side, window);
+                log.info("指定交机登记并行喷砂候选, 工厂={}, 批次={}, 机台={}, 历史计划={}, 停机计划={}, 指定班初={}",
+                        context.getFactoryCode(), context.getBatchNo(), side, event.getPlan().getId(),
+                        window.getSourcePlanId(), LhScheduleTimeUtil.formatDateTime(handoff));
             }
         }
     }

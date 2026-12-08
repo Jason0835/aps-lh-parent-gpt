@@ -6,13 +6,14 @@ import com.zlt.aps.lh.api.enums.ConstructionStageEnum;
 import com.zlt.aps.lh.api.enums.ScheduleTypeEnum;
 import com.zlt.aps.lh.api.enums.LhScheduleSceneTypeEnum;
 import com.zlt.aps.lh.api.enums.TrialStatusEnum;
+import com.zlt.aps.lh.component.NewProductionDateAdmissionPolicy;
 import com.zlt.aps.lh.context.LhScheduleContext;
 import com.zlt.aps.lh.service.impl.ContinuationSandBlastRecoveryService;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * 普通完全新增首次上机的硫化余量准入。
+ * 正规物料完全新增与直接换活字块的硫化余量准入。
  *
  * @author APS
  * @date 2026/11/26
@@ -43,23 +44,8 @@ public final class FormalNewSurplusRule {
      * @return 命中时返回用于登记未排的硫化余量，否则返回空
      */
     public static Integer blockedSurplus(LhScheduleContext context, SkuScheduleDTO sku) {
-        if (sku == null || !TrialStatusEnum.FORMAL.getCode().equals(sku.getProductStatus())
-                || sku.isTrial() || sku.isSmallBatchValidation()
-                || ConstructionStageEnum.TRIAL.getCode().equals(sku.getConstructionStage())
-                || ConstructionStageEnum.MASS_TRIAL.getCode().equals(sku.getConstructionStage())
-                || (StringUtils.isNotEmpty(sku.getScheduleType())
-                    && !ScheduleTypeEnum.NEW_SPEC.getCode().equals(sku.getScheduleType()))
-                || ScheduleResultSceneTypeSupport.resolveNewSpecSource(context, sku) != LhScheduleSceneTypeEnum.NORMAL_NEW_SPEC) {
-            return null;
-        }
-        EarlyProductionRuntimePlan plan = context.getEarlyProductionRuntimePlan(sku);
-        int surplus = plan != null && plan.isFutureOnlyCandidate() ? plan.getFutureMonthSurplusQty()
-                : context.getFutureNewSpecSurplusSnapshot().getOrDefault(sku, sku.getSurplusQty());
-        if (surplus >= minimum(context) || context.isScheduleSubstitutionSku(sku)
-                || context.isSpecialMaterialSpecifiedSku(sku)
-                || StructureSwitchCandidateScope.owns(context, sku)
-                || StructureEndingContinuationPolicy.state(context, sku) != null
-                || ContinuationSandBlastRecoveryService.isRecoveryCandidate(sku)) {
+        Integer surplus = lowFormalSurplus(context, sku);
+        if (surplus == null) {
             return null;
         }
         // 同源的在机绑定或已提交正量说明该需求已经上机，后续余量不能重新触发首次门槛。
@@ -70,6 +56,54 @@ public final class FormalNewSurplusRule {
                 sameDemand(context, sku, demandKey, context.getScheduleResultSourceSkuMap().get(result))
                         && ShiftFieldUtil.resolveScheduledQty(result) > 0);
         return started ? null : surplus;
+    }
+
+    /**
+     * 在普通直接换块候选进入机台预留前检查，历史指定组合和故障转移沿用专用准入。
+     *
+     * @param context 当前排程上下文
+     * @param sku 待换块候选
+     * @param machineCode 当前候选运行侧机台
+     * @return 当前机台应跳过此候选时返回真
+     */
+    public static boolean blocksDirectTypeBlock(LhScheduleContext context, SkuScheduleDTO sku, String machineCode) {
+        return lowFormalSurplus(context, sku) != null && !context.isTemporaryFaultTransferSku(sku)
+                && NewProductionDateAdmissionPolicy.resolveHistoricalPlan(context, sku, machineCode) == null
+                && StructureSwitchSchedulingPolicy.resolveSource(context, sku) == null;
+    }
+
+    /**
+     * 对普通正规来源比较硫化余量和原始月计划占比，保留独立业务来源的资格。
+     *
+     * @param context 当前工厂配置和需求来源
+     * @param sku 原需求对象
+     * @return 双阈值均未达到时返回归集余量，其余返回空
+     */
+    private static Integer lowFormalSurplus(LhScheduleContext context, SkuScheduleDTO sku) {
+        if (sku == null) {
+            return null;
+        }
+        EarlyProductionRuntimePlan plan = context.getEarlyProductionRuntimePlan(sku);
+        int surplus = plan != null && plan.isFutureOnlyCandidate() ? plan.getFutureMonthSurplusQty()
+                : context.getFutureNewSpecSurplusSnapshot().getOrDefault(sku, sku.getSurplusQty());
+        if (surplus >= minimum(context) || !TrialStatusEnum.FORMAL.getCode().equals(sku.getProductStatus())
+                || sku.isTrial() || sku.isSmallBatchValidation()
+                || ConstructionStageEnum.TRIAL.getCode().equals(sku.getConstructionStage())
+                || ConstructionStageEnum.MASS_TRIAL.getCode().equals(sku.getConstructionStage())
+                || (StringUtils.isNotEmpty(sku.getScheduleType())
+                    && !ScheduleTypeEnum.NEW_SPEC.getCode().equals(sku.getScheduleType()))
+                || ScheduleResultSceneTypeSupport.resolveNewSpecSource(context, sku)
+                        != LhScheduleSceneTypeEnum.NORMAL_NEW_SPEC
+                || SmallEndingSurplusSkipRule.isKeepScheduleBySurplusRatio(surplus, sku.getOriginalMonthPlanTotalQty(),
+                        SmallEndingSurplusSkipRule.resolveKeepRatioPercent(context))
+                || context.isScheduleSubstitutionSku(sku)
+                || context.isSpecialMaterialSpecifiedSku(sku)
+                || StructureSwitchCandidateScope.owns(context, sku)
+                || StructureEndingContinuationPolicy.state(context, sku) != null
+                || ContinuationSandBlastRecoveryService.isRecoveryCandidate(sku)) {
+            return null;
+        }
+        return surplus;
     }
 
     /**

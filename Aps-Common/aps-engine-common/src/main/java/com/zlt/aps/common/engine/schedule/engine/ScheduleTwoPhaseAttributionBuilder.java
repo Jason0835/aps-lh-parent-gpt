@@ -3,11 +3,7 @@ package com.zlt.aps.common.engine.schedule.engine;
 import com.zlt.aps.common.core.utils.BigDecimalUtils;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.function.Function;
 
 /**
@@ -36,13 +32,17 @@ public final class ScheduleTwoPhaseAttributionBuilder {
                 continue;
             }
             owners = new LinkedHashMap<>(owners);
-            if (BigDecimalUtils.valueOf(task.getExtraAssignQty()).signum() > 0) {
+            if (BigDecimalUtils.valueOf(task.getExtraAssignQty()).signum() > 0
+                    || BigDecimalUtils.valueOf(task.getExtraAdvanceQty()).signum() > 0) {
                 owners.putIfAbsent(task.getPlanGroupKey(), BigDecimal.ZERO);
             }
             for (Map.Entry<String, BigDecimal> owner : owners.entrySet()) {
-                BigDecimal extra = Objects.equals(owner.getKey(), task.getPlanGroupKey())
+                boolean nativeOwner = Objects.equals(owner.getKey(), task.getPlanGroupKey());
+                BigDecimal extra = nativeOwner
                         ? BigDecimalUtils.valueOf(task.getExtraAssignQty()) : BigDecimal.ZERO;
-                BigDecimal quantity = owner.getValue().add(extra);
+                BigDecimal advance = nativeOwner
+                        ? BigDecimalUtils.valueOf(task.getExtraAdvanceQty()) : BigDecimal.ZERO;
+                BigDecimal quantity = owner.getValue().add(extra).add(advance);
                 if (quantity.signum() <= 0) {
                     continue;
                 }
@@ -51,11 +51,14 @@ public final class ScheduleTwoPhaseAttributionBuilder {
                 fragment.setPhysicalPlanQty(task.getPlanQty());
                 fragment.setPhysicalBaseAssignQty(task.getBaseAssignQty());
                 fragment.setPhysicalExtraAssignQty(task.getExtraAssignQty());
+                fragment.setPhysicalExtraAdvanceQty(task.getExtraAdvanceQty());
                 fragment.setPlanGroupKey(owner.getKey());
                 fragment.setPlanQty(quantity);
                 fragment.setBaseAssignQty(owner.getValue());
                 fragment.setExtraAssignQty(extra);
-                if (!Objects.equals(owner.getKey(), task.getPlanGroupKey())) {
+                fragment.setExtraAdvanceQty(advance);
+                if (!nativeOwner) {
+                    fragment.setExtraAdvanceEndShift(null);
                     SchedulePlanTaskGroup<T> originGroup = context.getPlanTaskGroupMap().get(owner.getKey());
                     if (originGroup == null) {
                         throw new IllegalStateException("Base ownership refers to an unknown source plan group");

@@ -29,6 +29,7 @@ import com.zlt.aps.lh.api.enums.DeleteFlagEnum;
 import com.zlt.aps.lh.api.enums.ReleaseStatusEnum;
 import com.zlt.aps.lh.api.enums.TrialStatusEnum;
 import com.zlt.aps.enums.ConstructionStageEnum;
+import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.LhScheduleConfigResolver;
 import com.zlt.aps.lh.component.LhScheduleContextInitializer;
 import com.zlt.aps.lh.context.LhScheduleContext;
@@ -38,6 +39,7 @@ import com.zlt.aps.lh.engine.observer.ScheduleEvent;
 import com.zlt.aps.lh.engine.observer.ScheduleEventPublisher;
 import com.zlt.aps.lh.exception.ScheduleException;
 import com.zlt.aps.lh.mapper.*;
+import com.zlt.aps.lh.service.ILhBaseDataService;
 import com.zlt.aps.lh.service.ILhMouldChangePlanService;
 import com.zlt.aps.lh.service.ILhScheduleCheckService;
 import com.zlt.aps.lh.service.ILhScheduleResultService;
@@ -142,6 +144,12 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
 
     @Resource
     private LhRepairCapsuleMapper lhRepairCapsuleMapper;
+
+    /**
+     * 为导出核对栏加载前日的公共硫化余量。
+     */
+    @Resource
+    private ILhBaseDataService lhBaseDataService;
 
     @Resource
     private LhDayFinishQtyMapper lhDayFinishQtyMapper;
@@ -827,8 +835,8 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
     @Override
     public byte[] exportData(List<LhScheduleResult> list, LhScheduleResult result) {
         // 节点1：读取固定导出模板。硫化计划导出不再走多语言表头加载，
-        // 表头、合并单元格、下拉框、公式位置都由 lhjhtemplate.xlsx 统一维护。
-        InputStream inputStream = this.getClass().getClassLoader().getResourceAsStream("excelModel/lhjhtemplate.xlsx");
+        // 导出专用模板在原硫化日计划末尾追加七个核对栏。
+        InputStream inputStream = this.getClass().getClassLoader().getResourceAsStream("excelModel/lhjhExport.xlsx");
         if (Objects.isNull(inputStream)) {
             throw new ServiceException(I18nUtil.getMessage("ui.data.column.lhScheduleResult.exportTemplateNotFound"));
         }
@@ -1200,6 +1208,7 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
                 }
 
             }
+            this.fillExportBalanceChecks(sheet, startRowIndex, exportList, placeholderMap);
             this.normalizeExportBlankCells(workbook);
             workbook.setForceFormulaRecalculation(true);
             sheet.setForceFormulaRecalculation(true);
@@ -1209,6 +1218,175 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
         } catch (Exception e) {
             throw new ServiceException("硫化计划导出公式回填失败");
         }
+    }
+
+    /**
+     * 为真实排程明细填充三班产量和余量核对列，按分厂和排程日期批量读取来源。
+     *
+     * @param sheet 硫化日计划工作表
+     * @param firstRow 明细起始行下标
+     * @param results 与导出行对齐的结果，参考行和占位行为 null
+     * @param columns 导出模板的字段列号
+     */
+    private void fillExportBalanceChecks(Sheet sheet, int firstRow, List<LhScheduleResult> results,
+                                         Map<String, Integer> columns) {
+        Map<String, Map<Date, List<Integer>>> rowGroups = new HashMap<>();
+        for (int index = 0; index < results.size(); index++) {
+            LhScheduleResult result = results.get(index);
+            if (result != null && result.getScheduleDate() != null
+                    && StringUtils.isNotBlank(result.getFactoryCode()) && StringUtils.isNotBlank(result.getMaterialCode())) {
+                rowGroups.computeIfAbsent(result.getFactoryCode(), key -> new HashMap<>())
+                        .computeIfAbsent(DateUtil.beginOfDay(result.getScheduleDate()), key -> new ArrayList<>()).add(index);
+            } else {
+                // 参考行、占位行和查询条件不全的明细也属于导出的行，仅补核对栏中的空值。
+                Row row = sheet.getRow(firstRow + index);
+                for (String key : Arrays.asList("previousCureBalance", "previousMorningOutput", "previousMiddleOutput",
+                        "currentNightOutput", "threeShiftOutput", "currentCureBalance", "cureBalanceDifference")) {
+                    int column = columns.get(key);
+                    Cell cell = row.getCell(column, Row.MissingCellPolicy.RETURN_BLANK_AS_NULL);
+                    if (cell == null || (cell.getCellType() == CellType.STRING && StringUtils.isBlank(cell.getStringCellValue()))) {
+                        setNumericCell(row, column, BigDecimal.ZERO);
+                    }
+                }
+            }
+        }
+        rowGroups.forEach((factory, dates) -> dates.forEach((date, indices) ->
+                fillPreviousDayBalance(sheet, firstRow, results, columns, factory,
+                        DateUtil.offsetDay(date, -1), indices)));
+        // 全部来源写入后共用一个工作簿计算器，缺少历史查询条件的真实明细也要显示核对结果。
+        FormulaEvaluator evaluator = sheet.getWorkbook().getCreationHelper().createFormulaEvaluator();
+        for (int index = 0; index < results.size(); index++) {
+            if (results.get(index) != null) {
+                fillExportBalanceTotals(sheet.getRow(firstRow + index), columns, evaluator);
+            }
+        }
+    }
+
+    /**
+     * 批量读取前日排产及三班实报，按物料和各班示方类型汇总后写入对应产品状态的明细行。
+     *
+     * @param sheet 硫化日计划工作表
+     * @param firstRow 首条明细行下标
+     * @param results 与工作表行对齐的排程结果
+     * @param columns 导出模板的字段列号
+     * @param factory 工厂编码
+     * @param previousDate 导出排程日的前一自然日，兼作余量目标日及夜班回报日期
+     * @param indices 当前工厂和日期的明细下标
+     */
+    private void fillPreviousDayBalance(Sheet sheet, int firstRow, List<LhScheduleResult> results,
+                                        Map<String, Integer> columns, String factory, Date previousDate,
+                                        List<Integer> indices) {
+        Set<String> materials = indices.stream().map(results::get)
+                .map(LhScheduleResult::getMaterialCode).collect(Collectors.toSet());
+        // 整厂查询确保筛选导出时仍能区分未排物料与全厂无排程，沿用历史结果的有效性口径。
+        List<LhScheduleResult> previous = lhScheduleResultService.selectPreviousSchedule(previousDate, factory);
+        Set<String> plannedMaterials = previous.stream().filter(LhScheduleServiceImpl::hasAnyPlanQty)
+                .map(LhScheduleResult::getMaterialCode).collect(Collectors.toSet());
+        Set<String> requestedSkus = indices.stream().map(results::get)
+                .filter(row -> plannedMaterials.contains(row.getMaterialCode()))
+                .map(row -> MonthPlanDateResolver.buildMaterialStatusKey(row.getMaterialCode(), row.getProductStatus()))
+                .collect(Collectors.toSet());
+        Map<String, Integer> surplus = Collections.emptyMap();
+        // 前一目标日的窗口起点对应本次 T−1；复用同一工厂配置和余量上下文。
+        LhScheduleContext context = new LhScheduleContext();
+        scheduleContextInitializer.initialize(context, factory, previousDate);
+        Date dayShiftDate = context.getScheduleDate();
+        if (!requestedSkus.isEmpty()) {
+            surplus = lhBaseDataService.loadExportSkuSurplus(context, requestedSkus);
+        }
+
+        List<LhScheFinishQty> reports = lhScheFinishQtyMapper.selectList(new LambdaQueryWrapper<>(new LhScheFinishQty())
+                .select(LhScheFinishQty::getScheduleDate, LhScheFinishQty::getMaterialCode,
+                        LhScheFinishQty::getClass2LhType, LhScheFinishQty::getClass2FinishQty,
+                        LhScheFinishQty::getClass3LhType, LhScheFinishQty::getClass3FinishQty,
+                        LhScheFinishQty::getClass1LhType, LhScheFinishQty::getClass1FinishQty)
+                .eq(LhScheFinishQty::getFactoryCode, factory)
+                .in(LhScheFinishQty::getScheduleDate, dayShiftDate, previousDate)
+                .in(LhScheFinishQty::getMaterialCode, materials));
+        Map<String, BigDecimal> morningBySku = new HashMap<>();
+        Map<String, BigDecimal> middleBySku = new HashMap<>();
+        Map<String, BigDecimal> nightBySku = new HashMap<>();
+        for (LhScheFinishQty report : reports) {
+            String material = report.getMaterialCode();
+            // 同一回报各班可能切换示方类型；日期重合时仍需分别归集三个班次。
+            if (dayShiftDate.equals(report.getScheduleDate())) {
+                this.addShiftOutput(morningBySku, material, report.getClass2LhType(), report.getClass2FinishQty());
+                this.addShiftOutput(middleBySku, material, report.getClass3LhType(), report.getClass3FinishQty());
+            }
+            if (previousDate.equals(report.getScheduleDate())) {
+                this.addShiftOutput(nightBySku, material, report.getClass1LhType(), report.getClass1FinishQty());
+            }
+        }
+
+        for (int index : indices) {
+            LhScheduleResult result = results.get(index);
+            String material = result.getMaterialCode();
+            String sku = MonthPlanDateResolver.buildMaterialStatusKey(material, result.getProductStatus());
+            Row row = sheet.getRow(firstRow + index);
+            BigDecimal balance = BigDecimal.ZERO;
+            if (plannedMaterials.contains(material)) {
+                Integer value = surplus.get(sku);
+                if (value != null) {
+                    balance = BigDecimal.valueOf(value).abs().negate();
+                }
+            } else if (!previous.isEmpty()) {
+                balance = readNumericCell(row.getCell(columns.get("dailyPlanQty")));
+            }
+            setNumericCell(row, columns.get("previousCureBalance"), balance);
+            setNumericCell(row, columns.get("previousMorningOutput"), morningBySku.getOrDefault(sku, BigDecimal.ZERO));
+            setNumericCell(row, columns.get("previousMiddleOutput"), middleBySku.getOrDefault(sku, BigDecimal.ZERO));
+            setNumericCell(row, columns.get("currentNightOutput"), nightBySku.getOrDefault(sku, BigDecimal.ZERO));
+        }
+    }
+
+    /**
+     * 将具有明确示方类型的当班完成量计入对应物料和状态的跨机台合计。
+     *
+     * @param outputBySku 当前班次的物料状态合计
+     * @param material 物料编码
+     * @param shiftType 当班硫化示方类型
+     * @param quantity 当班回报完成量
+     */
+    private void addShiftOutput(Map<String, BigDecimal> outputBySku, String material, String shiftType,
+                                BigDecimal quantity) {
+        if (StringUtils.isNotBlank(shiftType) && quantity != null) {
+            outputBySku.merge(MonthPlanDateResolver.buildMaterialStatusKey(material, shiftType), quantity, BigDecimal::add);
+        }
+    }
+
+    /**
+     * 为真实排程明细写入三项核对公式及缓存值，缺失的子项按零参与计算。
+     *
+     * @param row 硫化日计划明细行
+     * @param columns 模板字段对应的列下标
+     * @param evaluator 当前工作簿共用的公式计算器
+     */
+    private void fillExportBalanceTotals(Row row, Map<String, Integer> columns, FormulaEvaluator evaluator) {
+        int excelRow = row.getRowNum() + 1;
+        int total = columns.get("threeShiftOutput");
+        int today = columns.get("currentCureBalance");
+        setEvaluatedFormulaCell(row, total, buildRowSumFormula(excelRow, columns.get("previousMorningOutput"),
+                columns.get("previousMiddleOutput"), columns.get("currentNightOutput")), evaluator);
+        setEvaluatedFormulaCell(row, today,
+                buildRowSumFormula(excelRow, columns.get("previousCureBalance"), total), evaluator);
+        String difference = columnIndexToLetter(columns.get("dailyPlanQty")) + excelRow
+                + "-" + columnIndexToLetter(today) + excelRow;
+        setEvaluatedFormulaCell(row, columns.get("cureBalanceDifference"), difference, evaluator);
+    }
+
+    /**
+     * 按原样式写入导出公式，并将该公式的计算结果存入单元格缓存。
+     *
+     * @param row 导出明细行
+     * @param column 公式列下标
+     * @param formula 不含等号的 Excel 公式
+     * @param evaluator 当前工作簿共用的公式计算器
+     */
+    private void setEvaluatedFormulaCell(Row row, int column, String formula, FormulaEvaluator evaluator) {
+        // 在原单元格上设置公式，使共享计算器持有的单元格引用始终有效。
+        Cell cell = row.getCell(column, Row.MissingCellPolicy.CREATE_NULL_AS_BLANK);
+        cell.setCellFormula(formula);
+        evaluator.evaluateFormulaCell(cell);
     }
 
     /**

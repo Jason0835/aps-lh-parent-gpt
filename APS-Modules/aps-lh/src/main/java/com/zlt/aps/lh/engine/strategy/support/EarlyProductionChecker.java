@@ -12,7 +12,6 @@ import com.zlt.aps.lh.api.enums.SkuScheduleSourceTypeEnum;
 import com.zlt.aps.lh.component.MonthPlanDateResolver;
 import com.zlt.aps.lh.component.ShortageMachineDemandCalculator;
 import com.zlt.aps.lh.context.LhScheduleContext;
-import com.zlt.aps.lh.component.EmbryoEndingStructureMachineExemptionPolicy;
 import com.zlt.aps.lh.util.LhSingleControlMachineUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.mp.api.domain.entity.FactoryMonthPlanProductionFinalResult;
@@ -832,8 +831,8 @@ public final class EarlyProductionChecker {
     /**
      * 按目标班次和候选物理机台校验提前生产是否可以使用当前机台。
      *
-     * <p>候选机台已经计入同结构、同班次时按零增量核对实际总数；新增机台只有在实际在机数严格小于
-     * 有效计划机台数时才允许新增。同胎胚同结构成型收尾后的候选不占配额，
+     * <p>候选机台已经计入同结构、同班次时可直接复用；新增机台只有在实际在机数严格小于
+     * 有效计划机台数时才允许新增。胎胚成型收尾后的候选新增整机也占用名额，
      * 仍须取得原提前生产资格。单控L/R由结构在机索引统一按物理整机去重。</p>
      *
      * @param context 排程上下文
@@ -862,17 +861,10 @@ public final class EarlyProductionChecker {
         if (planMachineCount <= 0) {
             return false;
         }
-        if (context.getScheduleWindowShifts().stream()
-                .filter(shift -> Objects.equals(shift.getShiftIndex(), shiftIndex))
-                .anyMatch(shift -> EmbryoEndingStructureMachineExemptionPolicy.isExempt(context,
-                        sku.getStructureName(), sku.getEmbryoCode(), sku.getStructureName(), shift))) {
-            return true;
-        }
         Set<String> occupiedMachines = context.getStructureShiftInMachineIndex()
                 .resolveRawInMachinePhysicalCodes(sku.getStructureName(), shiftIndex);
         String physicalMachine = LhSingleControlMachineUtil.resolvePhysicalMachineCode(machineCode);
-        int newMachineDelta = occupiedMachines.contains(physicalMachine) ? 0 : 1;
-        return occupiedMachines.size() + newMachineDelta <= planMachineCount;
+        return occupiedMachines.contains(physicalMachine) || occupiedMachines.size() < planMachineCount;
     }
 
     /**

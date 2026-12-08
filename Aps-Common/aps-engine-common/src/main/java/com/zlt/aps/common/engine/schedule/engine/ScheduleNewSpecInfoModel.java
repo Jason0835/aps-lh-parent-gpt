@@ -21,9 +21,9 @@ public class ScheduleNewSpecInfoModel {
     /** 提前生产班次参数的来源（如系统参数编码或默认兜底）。 */
     protected String advanceShiftCountSource;
     /** 基础库存保证班数。 */
-    protected Integer baseGuardShiftCount;
+    protected BigDecimal baseGuardShiftCount;
     /** 结合新规格与实验规格提前班数后最终生效的保证班数。 */
-    protected Integer effectiveGuardShiftCount;
+    protected BigDecimal effectiveGuardShiftCount;
     /** 成型需求窗口起始班次（对应成型 CLASS 序号）。 */
     protected Integer formingWindowStartClass;
     /** 成型需求窗口结束班次（对应成型 CLASS 序号）。 */

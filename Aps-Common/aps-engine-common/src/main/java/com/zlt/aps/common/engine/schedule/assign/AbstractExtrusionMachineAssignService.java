@@ -4,78 +4,19 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.ruoyi.common.exception.ServiceException;
 import com.ruoyi.common.i18n.utils.I18nUtil;
-import com.zlt.aps.common.core.utils.MachineOpenShiftCodeUtil;
-import com.zlt.aps.common.engine.schedule.AbstractMachineCandidateEvaluation;
-import com.zlt.aps.common.engine.schedule.IScheduleRule;
-import com.zlt.aps.common.engine.schedule.IScheduleScoreStrategy;
-import com.zlt.aps.common.engine.schedule.ScheduleCandidateEvaluationResult;
-import com.zlt.aps.common.engine.schedule.ScheduleCandidateTraceCollector;
-import com.zlt.aps.common.engine.schedule.ScheduleCapacityAllocationResult;
-import com.zlt.aps.common.engine.schedule.ScheduleRuleResult;
-import com.zlt.aps.common.engine.schedule.ScheduleScoreResult;
-import com.zlt.aps.common.engine.schedule.ScheduleTaskAllocationDecision;
-import com.zlt.aps.common.engine.schedule.ScheduleTaskAllocationDecisionCalculator;
-import com.zlt.aps.common.engine.schedule.ScheduleTaskLinkedList;
-import com.zlt.aps.common.engine.schedule.ScheduleTaskNode;
-import com.zlt.aps.common.engine.schedule.AbstractMachineCapacityAllocator;
+import com.zlt.aps.common.engine.schedule.*;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleConstraintCalculator;
 import com.zlt.aps.common.engine.schedule.constraint.SchedulePlanQtyAdjustmentResult;
 import com.zlt.aps.common.engine.schedule.constraint.ScheduleTailQuotaLedger;
-import com.zlt.aps.common.engine.schedule.engine.IScheduleChainTaskPriorityStrategy;
-import com.zlt.aps.common.engine.schedule.engine.IScheduleMachineAssignService;
-import com.zlt.aps.common.engine.schedule.engine.IScheduleMachineFilterRule;
-import com.zlt.aps.common.engine.schedule.engine.IScheduleMachineScoreStrategy;
-import com.zlt.aps.common.engine.schedule.engine.ISchedulePlanCalcService;
-import com.zlt.aps.common.engine.schedule.engine.ISchedulePlanQtyStrategy;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentEngine;
-import com.zlt.aps.common.engine.schedule.engine.MachineAssignmentPolicy;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleChainSortScoreModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleContextModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleCopyPurpose;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleDemandOnlyQuantityPolicy;
-import com.zlt.aps.common.engine.schedule.engine.StockForecast;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleLossRuleMatchResult;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineRuleContext;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleParamValueModel;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePlanQtyResultModel;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePlanTaskGroup;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailCloseOutState;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailDecision;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailEvidenceBuilder;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailPlanQtyCalculator;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailRuleEvaluator;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailShiftParameter;
-import com.zlt.aps.common.engine.schedule.engine.SchedulePostTailTaskRuleApplier;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleQuantityStage;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTrace;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleRuleTraceModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSettlementMode;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleShiftTimeWindowModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleShiftToolDemand;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSnapshotBuildResultModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleSortSnapshotSupport;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseInvariant;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseQuantityCalculator;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseRequestPreparer;
-import com.zlt.aps.common.engine.schedule.engine.ScheduleTwoPhaseSourceWindows;
+import com.zlt.aps.common.engine.schedule.engine.*;
 import com.zlt.aps.common.engine.schedule.retained.RetainedFactSeeder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.NavigableMap;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -145,6 +86,18 @@ public abstract class AbstractExtrusionMachineAssignService<
     /** 候选机台产能与评分协作器。 */
     protected final ExtrusionCandidateCapacityHelper candidateCapacityHelper =
             new ExtrusionCandidateCapacityHelper();
+
+    /**
+     * 静态可行压出机台预评估器。
+     */
+    protected final ExtrusionStaticFeasibilityEvaluator staticFeasibilityEvaluator =
+            new ExtrusionStaticFeasibilityEvaluator();
+
+    /**
+     * 单班班内顺序优化器。
+     */
+    protected final ExtrusionShiftChainSequenceOptimizer shiftChainSequenceOptimizer =
+            new ExtrusionShiftChainSequenceOptimizer();
 
     private final ExtrusionChainPort<C, T> taskChainScheduleService;
     private final ISchedulePlanCalcService<C, T> planCalcService;
@@ -255,7 +208,22 @@ public abstract class AbstractExtrusionMachineAssignService<
 
     @Override
     public void expandExtraInPlace(Integer shiftOrder, List<T> shiftTaskList, C context) {
+        this.expandExtraInPlace(shiftOrder, shiftTaskList, context, task -> true);
+    }
+
+    @Override
+    public void expandExtraInPlace(Integer shiftOrder, List<T> shiftTaskList, C context, Predicate<T> taskFilter) {
         this.twoPhaseCoordinator.expandExtraInPlace(
+                shiftOrder, shiftTaskList, context, this, this.taskChainScheduleService,
+                this.constraintCalculator, this.machineAssignmentEngine,
+                this.filterRetainedFactInTwoPhase(), this.useTaskOverloadInTwoPhase(),
+                this.fallbackRemainOnNullInExpand(), this.getStandingHoursParamCode(),
+                this.getTwoPhaseI18nPrefix(), this::newRuleTrace, taskFilter);
+    }
+
+    @Override
+    public void advanceExistingSpecsFutureDemand(Integer shiftOrder, List<T> shiftTaskList, C context) {
+        this.twoPhaseCoordinator.advanceExistingSpecsFutureDemand(
                 shiftOrder, shiftTaskList, context, this, this.taskChainScheduleService,
                 this.constraintCalculator, this.machineAssignmentEngine,
                 this.filterRetainedFactInTwoPhase(), this.useTaskOverloadInTwoPhase(),
@@ -415,6 +383,9 @@ public abstract class AbstractExtrusionMachineAssignService<
         String originalSmallGlueMachine = this.resolveSmallGlueBoundMachine(task, context);
         passedCandidates = this.sortPassedCandidatesForDomain(task, context, passedCandidates);
         M bestCandidate = passedCandidates.get(0);
+        boolean hasFullCapacityFit = passedCandidates.stream()
+                .anyMatch(c -> Boolean.TRUE.equals(c.getEvidence().get("fullCapacityFit")));
+        bestCandidate.getEvidence().put("selectPolicyMode", hasFullCapacityFit ? "足额优先" : "全员不足额按评分");
         this.bindSmallGlueMachine(context, task, bestCandidate.getMachineCode(), originalSmallGlueMachine, candidates);
         if (task.getShiftOrder() == null) {
             task.setShiftOrder(1);
@@ -468,6 +439,24 @@ public abstract class AbstractExtrusionMachineAssignService<
                 this.refreshDemandPolicyIfNeeded(earlyFillLogTask, context);
                 BigDecimal capacityAllowedQty = this.resolveResourceQuantity(
                         earlyFillLogTask, sourcePlanQty, capacityLimitedQty);
+                boolean demandOnlyEarlyFill = this.supportsDemandOnlyPolicy()
+                        && ScheduleDemandOnlyQuantityPolicy.enabled(earlyFillLogTask);
+                boolean pureTailEarlyFillTask = this.isTailTask(earlyFillLogTask);
+                boolean quotaCappedEarlyFillTask = Boolean.TRUE.equals(sourceTask.getTailQuotaCappedFlag())
+                        || Boolean.TRUE.equals(earlyFillLogTask.getTailQuotaCappedFlag());
+                boolean tailEarlyFillTask = pureTailEarlyFillTask || quotaCappedEarlyFillTask;
+                BigDecimal earlyFillTailMinPlanQty = this.resolveEffectiveTailMinPlanQty(earlyFillLogTask);
+                if (earlyFillTailMinPlanQty.signum() <= 0) {
+                    earlyFillTailMinPlanQty = this.resolveEffectiveTailMinPlanQty(sourceTask);
+                }
+                BigDecimal effectiveEarlyFillTailMinFloor = !pureTailEarlyFillTask && quotaCappedEarlyFillTask
+                        ? earlyFillTailMinPlanQty.min(sourcePlanQty.setScale(0, RoundingMode.FLOOR))
+                        : earlyFillTailMinPlanQty;
+                if (!demandOnlyEarlyFill && tailEarlyFillTask && effectiveEarlyFillTailMinFloor.signum() > 0
+                        && capacityAllowedQty.signum() > 0
+                        && capacityAllowedQty.compareTo(effectiveEarlyFillTailMinFloor) < 0) {
+                    capacityAllowedQty = effectiveEarlyFillTailMinFloor;
+                }
                 this.refreshPostTailTargetDecision(context, earlyFillLogTask);
                 if (Boolean.TRUE.equals(earlyFillLogTask.getPostTailShiftBlocked())) {
                     continue;
@@ -607,7 +596,9 @@ public abstract class AbstractExtrusionMachineAssignService<
                     assignedQty = BigDecimal.ZERO;
                 }
             }
-            if (this.supportsDemandOnlyPolicy() && ScheduleDemandOnlyQuantityPolicy.enabled(task)) {
+            boolean demandOnly = this.supportsDemandOnlyPolicy()
+                    && ScheduleDemandOnlyQuantityPolicy.enabled(task);
+            if (demandOnly) {
                 assignedQty = ScheduleDemandOnlyQuantityPolicy.capacity(task, currentShiftPlanQty, capacityLimitedQty);
                 assignedQty = this.limitPlanQtyByCurrentTool(task, context, assignedQty, taskSource,
                         task.getBusinessKey(), task.getShiftOrder());
@@ -617,12 +608,30 @@ public abstract class AbstractExtrusionMachineAssignService<
                 task.getDemandOnlyEvidence().put("capacityOveruseQty",
                         assignedQty.subtract(remainCapacity).max(BigDecimal.ZERO));
             }
+            BigDecimal tailMinPlanQty = this.resolveEffectiveTailMinPlanQty(task);
+            BigDecimal effectiveTailMinFloor = toolOverflowQty.signum() > 0
+                    ? tailMinPlanQty.min(currentShiftPlanQty.setScale(0, RoundingMode.FLOOR))
+                    : tailMinPlanQty;
+            boolean tailMinFloorApplied = !demandOnly
+                    && (this.isTailTask(task) || tailQuotaCapped)
+                    && assignedQty.signum() > 0 && effectiveTailMinFloor.signum() > 0
+                    && assignedQty.compareTo(effectiveTailMinFloor) < 0;
+            if (tailMinFloorApplied) {
+                assignedQty = effectiveTailMinFloor;
+            }
             if (tailQuotaCapped) {
-                assignedQty = assignedQty.min(currentShiftPlanQty).max(BigDecimal.ZERO);
+                assignedQty = assignedQty.min(currentShiftPlanQty.max(effectiveTailMinFloor)).max(BigDecimal.ZERO);
             }
             if (this.resolvePostLossQuotaCapEnabled(task, context)) {
+                BigDecimal beforePostLossCapQty = assignedQty;
                 assignedQty = this.constraintCalculator.capByTailQuota(assignedQty,
                         this.resolveTailQuotaAvailableExcludingSelf(task, context));
+                if ((this.isTailTask(task) || tailQuotaCapped)
+                        && assignedQty.compareTo(beforePostLossCapQty) < 0
+                        && assignedQty.signum() > 0 && effectiveTailMinFloor.signum() > 0
+                        && assignedQty.compareTo(effectiveTailMinFloor) < 0) {
+                    assignedQty = effectiveTailMinFloor.min(beforePostLossCapQty);
+                }
             }
             capacityLimitedQtyForLog = capacityLimitedQty;
             capacityAssignedQtyForLog = assignedQty;
@@ -791,8 +800,9 @@ public abstract class AbstractExtrusionMachineAssignService<
                 this.refreshDemandPolicyIfNeeded(capacityProbeTask, context);
                 BigDecimal capacityAllowedQty = this.resolveResourceQuantity(
                         capacityProbeTask, candidateAssignableQty, capacityLimitedQty);
-                if (this.supportsDemandOnlyPolicy() && ScheduleDemandOnlyQuantityPolicy.enabled(capacityProbeTask)
-                        && mergeTarget != null) {
+                boolean demandOnlyCarry = this.supportsDemandOnlyPolicy()
+                        && ScheduleDemandOnlyQuantityPolicy.enabled(capacityProbeTask);
+                if (demandOnlyCarry && mergeTarget != null) {
                     // 原行追加只约束最终总量，不把35米再次补到每次顺延增量上。
                     BigDecimal minimumAdd = capacityProbeTask.getDemandOnlyMinimumQty()
                             .subtract(this.nvl(mergeTarget.getPlanQty())).max(BigDecimal.ZERO);
@@ -800,11 +810,27 @@ public abstract class AbstractExtrusionMachineAssignService<
                             ? capacityLimitedQty.setScale(0, RoundingMode.FLOOR).max(minimumAdd)
                             : BigDecimal.ZERO;
                 }
+                boolean tailCarryTask = this.isTailTask(capacityProbeTask)
+                        || Boolean.TRUE.equals(sourceTask.getTailQuotaCappedFlag());
+                BigDecimal tailMinPlanQty = this.resolveEffectiveTailMinPlanQty(capacityProbeTask);
+                if (!demandOnlyCarry && tailCarryTask && tailMinPlanQty.signum() > 0
+                        && capacityAllowedQty.signum() > 0) {
+                    BigDecimal minimumRequiredQty = mergeTarget == null ? tailMinPlanQty
+                            : tailMinPlanQty.subtract(this.nvl(mergeTarget.getPlanQty())).max(BigDecimal.ZERO);
+                    if (capacityAllowedQty.compareTo(minimumRequiredQty) < 0) {
+                        capacityAllowedQty = minimumRequiredQty;
+                    }
+                }
                 String processLogTaskBusinessKey = mergeTarget == null
                         ? capacityProbeTask.getBusinessKey() : mergeTarget.getBusinessKey();
                 BigDecimal quotaAvailable = this.resolveNormalTaskCapEnabled(sourceTask, context)
                         ? this.resolveTailQuotaAvailable(sourceTask, context) : null;
                 BigDecimal quotaAllowedQty = this.constraintCalculator.capByTailQuota(capacityAllowedQty, quotaAvailable);
+                if (tailCarryTask && mergeTarget == null && tailMinPlanQty.signum() > 0
+                        && quotaAllowedQty.compareTo(capacityAllowedQty) < 0
+                        && quotaAllowedQty.signum() > 0 && quotaAllowedQty.compareTo(tailMinPlanQty) < 0) {
+                    quotaAllowedQty = tailMinPlanQty.min(capacityAllowedQty);
+                }
                 boolean quotaCutThisRow = quotaAllowedQty.compareTo(capacityAllowedQty) < 0;
                 // 额度不大于请求量（含恰好相等）时，额度就是该行的约束：工装校验不得再按卷长补整。
                 boolean quotaBinding = quotaAvailable != null && quotaAvailable.compareTo(capacityAllowedQty) <= 0;
@@ -825,6 +851,10 @@ public abstract class AbstractExtrusionMachineAssignService<
                 }
                 // 工装校验会为补整卷向上取整，取整后可能超出剩余额度，实际承接量必须在取整结束后再收紧
                 BigDecimal quotaClampedQty = this.constraintCalculator.capByTailQuota(toolLimitedQty, quotaAvailable);
+                if (tailCarryTask && mergeTarget == null && tailMinPlanQty.signum() > 0
+                        && quotaClampedQty.signum() > 0 && quotaClampedQty.compareTo(tailMinPlanQty) < 0) {
+                    quotaClampedQty = tailMinPlanQty.min(toolLimitedQty);
+                }
                 if (quotaClampedQty.compareTo(toolLimitedQty) < 0) {
                     quotaCutThisRow = true;
                     quotaLimited = true;
@@ -1023,6 +1053,39 @@ public abstract class AbstractExtrusionMachineAssignService<
     protected void prepareCandidatesForTask(T task, C context, List<M> candidates) {
         this.candidateCapacityHelper.prepareCandidatesForTask(
                 task, context, candidates, this.getCandidateCapacityConfig(), this.machineAssignmentEngine);
+        this.populateCapacityFitEvidence(task, candidates);
+    }
+
+    private void populateCapacityFitEvidence(T task, List<M> candidates) {
+        if (task == null || CollUtil.isEmpty(candidates)) {
+            return;
+        }
+        BigDecimal requiredQty = task.getPlanQty() == null ? BigDecimal.ZERO : task.getPlanQty();
+        for (M candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            BigDecimal remainCapacity = candidate.getRemainCapacity() == null
+                    ? BigDecimal.ZERO : candidate.getRemainCapacity();
+            boolean fullCapacityFit = requiredQty.signum() > 0 && remainCapacity.signum() > 0
+                    && remainCapacity.add(ExtrusionShiftChainSequenceOptimizer.FULL_CAPACITY_EPSILON)
+                    .compareTo(requiredQty) >= 0;
+            String capacityFitMode;
+            BigDecimal capacityGapQty;
+            if (remainCapacity.signum() <= 0) {
+                capacityFitMode = "NONE";
+                capacityGapQty = requiredQty.max(BigDecimal.ZERO);
+            } else if (fullCapacityFit) {
+                capacityFitMode = "FULL";
+                capacityGapQty = BigDecimal.ZERO;
+            } else {
+                capacityFitMode = "PARTIAL";
+                capacityGapQty = requiredQty.subtract(remainCapacity).max(BigDecimal.ZERO);
+            }
+            candidate.getEvidence().put("fullCapacityFit", fullCapacityFit);
+            candidate.getEvidence().put("capacityFitMode", capacityFitMode);
+            candidate.getEvidence().put("capacityGapQty", capacityGapQty);
+        }
     }
 
     @Override
@@ -1217,7 +1280,7 @@ public abstract class AbstractExtrusionMachineAssignService<
 
     @Override
     public int getCalcScale() {
-        return this.getCandidateCapacityConfig().getCalcScale();
+        return 2;
     }
 
     @Override
@@ -1230,8 +1293,49 @@ public abstract class AbstractExtrusionMachineAssignService<
                 && context.getStartupShiftOrderSet().contains(shiftOrder);
     }
 
+    @Override
+    public void refineTaskOrderWithContext(C context, List<T> taskList) {
+        if (context == null || context.isTwoPhaseEnabled() || CollUtil.isEmpty(taskList)) {
+            return;
+        }
+        this.evaluateUnassessedStaticMachineFeasibility(context, taskList);
+        taskList.sort(Comparator.nullsLast(this.buildBaseSelectionComparator()));
+    }
+
     /**
-     * 按基础排序索引选择下一个待排任务（供同包单测直接调用）。
+     * 构造与基础选任务严格一致的排序比较器，供非两阶段台账排序与选任务共用。
+     *
+     * @return 单机受限优先的基础任务比较器
+     */
+    private Comparator<T> buildBaseSelectionComparator() {
+        return Comparator
+                .<T, Boolean>comparing(ScheduleTwoPhaseTaskOrder::isSingleMachineRestricted, Comparator.reverseOrder())
+                .thenComparing(T::getPlanCalcOrderIndex, Comparator.nullsLast(Integer::compareTo))
+                .thenComparing(T::getBaseSortIndex, Comparator.nullsLast(Integer::compareTo))
+                .thenComparing(T::getBusinessKey, Comparator.nullsLast(String::compareTo));
+    }
+
+    /**
+     * 仅对尚未完成静态可行压出机台评估的任务执行补评，避免同班重复评估。
+     *
+     * @param context 排程上下文
+     * @param tasks   待检查任务列表
+     */
+    private void evaluateUnassessedStaticMachineFeasibility(C context, List<T> tasks) {
+        if (context == null || CollUtil.isEmpty(tasks)) {
+            return;
+        }
+        List<T> unassessedTasks = tasks.stream()
+                .filter(Objects::nonNull)
+                .filter(task -> task.getSingleMachineRestricted() == null)
+                .collect(Collectors.toList());
+        if (!unassessedTasks.isEmpty()) {
+            this.evaluateStaticMachineFeasibility(context, unassessedTasks);
+        }
+    }
+
+    /**
+     * 按静态单机台受限优先与基础排序索引选择下一个待排任务（供同包单测直接调用）。
      *
      * @param remainingTaskList  待排任务列表
      * @param context            排程上下文
@@ -1242,24 +1346,29 @@ public abstract class AbstractExtrusionMachineAssignService<
         if (CollUtil.isEmpty(remainingTaskList)) {
             return null;
         }
+        if (context != null && !context.isTwoPhaseEnabled()) {
+            this.evaluateUnassessedStaticMachineFeasibility(context, remainingTaskList);
+        }
         T selectedTask = remainingTaskList.stream()
                 .filter(Objects::nonNull)
-                .min(Comparator
-                        .comparing(T::getPlanCalcOrderIndex, Comparator.nullsLast(Integer::compareTo))
-                        .thenComparing(T::getBaseSortIndex, Comparator.nullsLast(Integer::compareTo))
-                        .thenComparing(T::getBusinessKey, Comparator.nullsLast(String::compareTo)))
+                .min(this.buildBaseSelectionComparator())
                 .orElse(remainingTaskList.get(0));
         selectedTask.setMachineAssignmentSequence(assignmentSequence);
         Map<String, Object> sortEvidence = new LinkedHashMap<>();
         sortEvidence.put("phase", "MACHINE_ASSIGN");
         sortEvidence.put("strategyCode", "BASE_SORT_INDEX_FIRST");
         sortEvidence.put("shiftOrder", selectedTask.getShiftOrder());
+        sortEvidence.put("singleMachineRestricted", selectedTask.getSingleMachineRestricted());
+        sortEvidence.put("staticFeasibleMachineCount", selectedTask.getStaticFeasibleMachineCount());
+        sortEvidence.put("singleMachineRestrictReason", selectedTask.getSingleMachineRestrictReason());
+        sortEvidence.put("singleMachineRestrictMachineCode", selectedTask.getSingleMachineRestrictMachineCode());
         sortEvidence.put("planCalcOrderIndex", selectedTask.getPlanCalcOrderIndex());
         sortEvidence.put("baseSortIndex", selectedTask.getBaseSortIndex());
         sortEvidence.put("machineAssignmentSequence", assignmentSequence);
         sortEvidence.put("remainingTaskCountBeforeSelection", remainingTaskList.size());
         sortEvidence.put("presetMachine", !selectedTask.isUnassigned());
-        sortEvidence.put("sortPriority", "PLAN_CALC_ORDER_ASC,BASE_SORT_INDEX_ASC,BUSINESS_KEY_ASC");
+        sortEvidence.put("sortPriority",
+                "SINGLE_MACHINE_RESTRICTED_DESC,PLAN_CALC_ORDER_ASC,BASE_SORT_INDEX_ASC,BUSINESS_KEY_ASC");
         sortEvidence.put("selectionDecision", "排序优先选择");
         ExtrusionAssignTraceSupport.traceOf(context, selectedTask, this::newRuleTrace)
                 .addRuleHit("TASK_SORT", "PASS", sortEvidence);
@@ -1758,11 +1867,19 @@ public abstract class AbstractExtrusionMachineAssignService<
                                                      Integer sourceShiftOrder,
                                                      int overflowIndex) {
         if (shiftOrder == sourceShiftOrder) {
-            return firstShiftCandidates.stream()
+            List<M> remainingCandidates = firstShiftCandidates.stream()
                     .filter(candidate -> !Boolean.TRUE.equals(candidate.isFiltered()))
                     .filter(candidate -> selectedCandidate == null
                             || !Objects.equals(candidate.getMachineCode(), selectedCandidate.getMachineCode()))
                     .collect(Collectors.toList());
+            if (remainingCandidates.size() > 1 && remainingQty != null && remainingQty.signum() > 0) {
+                T relayProbeTask = this.copyOverflowTask(sourceTask, shiftOrder, remainingQty, sourceShiftOrder,
+                        overflowIndex, "_PROBE");
+                relayProbeTask.setShiftOrder(shiftOrder);
+                relayProbeTask.setPlanQty(remainingQty);
+                return this.sortPassedCandidates(relayProbeTask, remainingCandidates);
+            }
+            return remainingCandidates;
         }
         T probeTask = this.copyOverflowTask(sourceTask, shiftOrder, remainingQty, sourceShiftOrder,
                 overflowIndex, "_PROBE");
@@ -1829,6 +1946,17 @@ public abstract class AbstractExtrusionMachineAssignService<
                 ? ScheduleDemandOnlyQuantityPolicy.capacity(task, requested, limited)
                 : this.constraintCalculator.roundUpLimitedPlanQty(requested, limited,
                 this.resolveCurlLength(task), this.isTailTask(task));
+    }
+
+    /**
+     * 解析任务生效的收尾最小计划量（向上取整为整数米，0 表示不限制）。
+     *
+     * @param task 当前任务
+     * @return 收尾最小计划量
+     */
+    private BigDecimal resolveEffectiveTailMinPlanQty(ScheduleTaskDraftModel task) {
+        return task == null ? BigDecimal.ZERO
+                : this.constraintCalculator.resolveEffectiveTailMinPlanQty(task.getTailMinPlanQty());
     }
 
     private boolean isEarlyFillEnabled(C context) {
@@ -2014,6 +2142,41 @@ public abstract class AbstractExtrusionMachineAssignService<
 
     protected abstract IScheduleMachineFilterRule<C, T, M> resolveMachineFilterRule(C context);
 
+    /**
+     * 解析用于静态可行压出机台预评估的机台过滤规则。
+     * 子类可按自身策略参数先做空值安全检查，避免精简单测上下文缺少参数时抛出异常。
+     *
+     * @param context 排程上下文
+     * @return 可用的机台过滤规则；上下文未配置策略参数时返回 null
+     */
+    protected IScheduleMachineFilterRule<C, T, M> resolveStaticMachineFilterRule(C context) {
+        if (context == null || context.getParamMap() == null) {
+            return null;
+        }
+        return this.resolveMachineFilterRule(context);
+    }
+
+    /**
+     * 预评估待排任务列表在本班静态硬约束（定点、口型、胶料、禁排、开班及共享错班）下的可行机台数，
+     * 仅 1 台可行时打标 {@code singleMachineRestricted=true}，供后续各阶段排序优先保护紧缺机台产能。
+     *
+     * @param context 排程上下文
+     * @param tasks   待评估任务列表
+     */
+    @Override
+    public void evaluateStaticMachineFeasibility(C context, List<T> tasks) {
+        if (context == null || CollUtil.isEmpty(tasks)) {
+            return;
+        }
+        IScheduleMachineFilterRule<C, T, M> filterRule = this.resolveStaticMachineFilterRule(context);
+        if (filterRule == null) {
+            return;
+        }
+        this.staticFeasibilityEvaluator.evaluateTasks(
+                context, tasks, filterRule, this::copyCandidate,
+                this.candidateCapacityHelper, this.machineAssignmentEngine);
+    }
+
     protected abstract IScheduleMachineScoreStrategy<C, T, M> resolveMachineScoreStrategy(C context);
 
     protected void applyRuntimePlanQtyResult(T task, SchedulePlanQtyResultModel result) {
@@ -2088,7 +2251,11 @@ public abstract class AbstractExtrusionMachineAssignService<
                     task, closeOutState, parameter,
                     this.getPostTailBlockedCode(), this.resolvePostTailBlockedReasonDesc());
             if (Boolean.TRUE.equals(decision == null ? null : decision.getBlocked())) {
-                SchedulePostTailPlanQtyCalculator.calculate(task);
+                if (context.isTwoPhaseEnabled()) {
+                    SchedulePostTailPlanQtyCalculator.calculateTwoPhase(task);
+                } else {
+                    SchedulePostTailPlanQtyCalculator.calculate(task);
+                }
                 SchedulePostTailTaskRuleApplier.clearReasonWhenBlockedGapIsZero(
                         task, this.getPostTailBlockedCode());
             }
@@ -2130,18 +2297,23 @@ public abstract class AbstractExtrusionMachineAssignService<
             return;
         }
         task.setRollingStockQty(openingStockQty);
-        BigDecimal coverageDemand = task.getStockCoverageDemandQty() == null
-                ? this.nvl(task.getCurrentShiftDemandQty()).add(this.nvl(task.getNextShiftDemandQty()))
-                : task.getStockCoverageDemandQty();
-        if (task.getStockCoverageDemandQty() != null) {
-            task.setStockCoverageCovered(coverageDemand.compareTo(this.nvl(openingStockQty)) <= 0);
-            task.setStockCoverageStockGapQty(coverageDemand.subtract(this.nvl(openingStockQty)));
+        if (ScheduleDemandWindowSupport.isSpecialSpecCoverageExempt(task)) {
+            task.setStockCoverageCovered(null);
+            task.setStockCoverageStockGapQty(null);
+            task.setTwoShiftStockCovered(null);
+            task.setTwoShiftStockGapQty(null);
+        } else {
+            if (task.getStockCoverageDemandQty() != null) {
+                BigDecimal coverageDemand = task.getStockCoverageDemandQty();
+                task.setStockCoverageCovered(coverageDemand.compareTo(this.nvl(openingStockQty)) <= 0);
+                task.setStockCoverageStockGapQty(coverageDemand.subtract(this.nvl(openingStockQty)));
+            }
+            BigDecimal twoShiftDemandQty = task.getTwoShiftDemandQty() == null
+                    ? this.nvl(task.getCurrentShiftDemandQty()).add(this.nvl(task.getNextShiftDemandQty()))
+                    : task.getTwoShiftDemandQty();
+            task.setTwoShiftStockCovered(twoShiftDemandQty.compareTo(this.nvl(openingStockQty)) <= 0);
+            task.setTwoShiftStockGapQty(twoShiftDemandQty.subtract(this.nvl(openingStockQty)));
         }
-        BigDecimal twoShiftDemandQty = task.getTwoShiftDemandQty() == null
-                ? this.nvl(task.getCurrentShiftDemandQty()).add(this.nvl(task.getNextShiftDemandQty()))
-                : task.getTwoShiftDemandQty();
-        task.setTwoShiftStockCovered(twoShiftDemandQty.compareTo(this.nvl(openingStockQty)) <= 0);
-        task.setTwoShiftStockGapQty(twoShiftDemandQty.subtract(this.nvl(openingStockQty)));
         // 基础顺延量已经冻结，禁排复核只记录缺口，不能重算并覆盖原请求。
         if (task.getCopyPurpose() == ScheduleCopyPurpose.BASE_CARRY) {
             task.setPostTailBlockedQty(this.nvl(task.getPlanQty()).max(this.nvl(task.getBaseRequestQty())));
@@ -2242,6 +2414,74 @@ public abstract class AbstractExtrusionMachineAssignService<
 
     protected void acceptTrialMinimumAssignment(T task, BigDecimal assigned) {
         // 默认空实现，由 TM 子类覆写。
+    }
+
+    @Override
+    public void optimizeShiftMachineChains(C context, int shiftOrder) {
+        if (context == null || context.getTaskChainGroup() == null
+                || context.getRecalcScope().isFrozen(shiftOrder)) {
+            return;
+        }
+        ExtrusionShiftSequenceSupplyThreshold threshold = this.resolveShiftSequenceSupplyThreshold(context);
+        List<ScheduleTaskLinkedList<T>> shiftChains = context.getTaskChainGroup().values().stream()
+                .filter(chain -> chain != null && chain.getSize() >= 2)
+                .filter(chain -> {
+                    ScheduleTaskNode<T> head = chain.toList().get(0);
+                    return head != null && Objects.equals(shiftOrder, head.getShiftOrder());
+                })
+                .sorted(Comparator.comparing(chain -> {
+                    ScheduleTaskNode<T> head = chain.toList().get(0);
+                    return head.getMachineCode() == null ? "" : head.getMachineCode();
+                }))
+                .collect(Collectors.toList());
+        for (ScheduleTaskLinkedList<T> chain : shiftChains) {
+            ScheduleTaskNode<T> head = chain.toList().get(0);
+            String machineCode = head.getMachineCode();
+            ExtrusionShiftChainSequenceOptimizer.OptimizeResult result = this.shiftChainSequenceOptimizer.optimize(
+                    context,
+                    chain,
+                    machineCode,
+                    shiftOrder,
+                    this.candidateCapacityHelper,
+                    this.getCandidateCapacityConfig(),
+                    this.taskChainScheduleService,
+                    threshold);
+            if (result.isEvaluated()) {
+                context.appendProcessLog(result.toProcessLogText());
+            }
+        }
+    }
+
+    /**
+     * 解析当前领域班内顺序优化的极急/紧缺供料小时阈值配置。
+     *
+     * @param context 排程上下文
+     * @return 供料小时阈值快照
+     */
+    protected abstract ExtrusionShiftSequenceSupplyThreshold resolveShiftSequenceSupplyThreshold(C context);
+
+    /**
+     * 从排程上下文参数表中解析非负数值参数，缺失或非法时回退默认值。
+     *
+     * @param context      排程上下文
+     * @param paramCode    参数编码
+     * @param defaultValue 默认值文本
+     * @return 解析后的非负数值
+     */
+    protected final BigDecimal resolveDecimalParam(C context, String paramCode, String defaultValue) {
+        if (context == null || context.getParamMap() == null || context.getParamMap().get(paramCode) == null) {
+            return new BigDecimal(defaultValue);
+        }
+        String raw = context.getParamMap().get(paramCode).getEffectiveValue();
+        if (StrUtil.isBlank(raw)) {
+            return new BigDecimal(defaultValue);
+        }
+        try {
+            BigDecimal parsed = new BigDecimal(raw.trim());
+            return parsed.signum() < 0 ? new BigDecimal(defaultValue) : parsed;
+        } catch (NumberFormatException exception) {
+            return new BigDecimal(defaultValue);
+        }
     }
 
     protected void afterFinishAssignment(C context) {

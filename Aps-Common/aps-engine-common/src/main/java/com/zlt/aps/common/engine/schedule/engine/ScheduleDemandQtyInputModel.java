@@ -25,8 +25,10 @@ public class ScheduleDemandQtyInputModel {
     /** 班初滚动库存量。 */
     protected BigDecimal rollingStockQty;
 
-    /** 库存保证班数。 */
-    protected Integer guardShiftCount;
+    /**
+     * 库存保证班数（支持小数）。
+     */
+    protected BigDecimal guardShiftCount;
 
     /** 库存保证范围对应的小时数。 */
     protected BigDecimal guardRangeHours;

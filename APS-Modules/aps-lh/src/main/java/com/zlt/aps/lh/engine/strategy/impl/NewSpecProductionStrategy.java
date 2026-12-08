@@ -5236,7 +5236,9 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 && Objects.equals(existing.getUnscheduledQty(), surplus)) {
             return;
         }
-        String detail = "surplusQty=" + surplus + ", threshold=" + FormalNewSurplusRule.minimum(context);
+        String detail = "surplusQty=" + surplus + ", threshold=" + FormalNewSurplusRule.minimum(context)
+                + ", originalMonthPlanTotalQty=" + sku.getOriginalMonthPlanTotalQty()
+                + ", keepRatioPercent=" + SmallEndingSurplusSkipRule.resolveKeepRatioPercent(context);
         unscheduledResultCollector.addOrReplace(context, sku, unscheduledResultCollector.buildResult(
                 context, sku, surplus, reason, reason.getSummary(), detail));
     }
@@ -7394,6 +7396,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         ? selectedAvailabilityPlan.getChangeoverStartTime()
                         : LhScheduleTimeUtil.resolveDayResourceReferenceTime(
                                 context, dayContext.getDayShifts().get(0).getWorkDate(), candidateMachine);
+                mouldResourceReferenceTime = SandBlastChangeoverSupport.mouldReferenceTime(
+                        context, sku, machineCode, mouldResourceReferenceTime);
                 MouldResourceAllocationResult continuationReusePreviewResult;
                 MouldResourceAllocationResult pairContinuationReusePreviewResult;
                 // 原模重启判定必须使用同一选定组合，否则默认模具可能将指定换模误改为续作。
@@ -8940,15 +8944,19 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                         || pairResult.getSpecEndTime().after(precisionCompletionTime))) {
                     precisionCompletionTime = pairResult.getSpecEndTime();
                 }
-                String precisionRejectReason = getMaintenanceScheduleService()
+                String commitRejectReason = getMaintenanceScheduleService()
                         .resolvePrecisionCandidateRejectReason(
                                 context, candidateMachine, sku, precisionPendingQty, machineScheduledQty,
                                 mouldChangeStartTime, firstProductionStartTime, precisionCompletionTime,
                                 mouldChangeCompleteTime, firstInspectionAllocationPlan,
                                 inspectionScheduleTypeCode);
-                if (StringUtils.isNotEmpty(precisionRejectReason)) {
+                if (StringUtils.isEmpty(commitRejectReason)) {
+                    commitRejectReason = structureMachineLimitAdmissionService.validateNewMachineResult(
+                            context, sku, dayContext.getCurrentPhase(), earlyProductionDecision, result, pairResult);
+                }
+                if (StringUtils.isNotEmpty(commitRejectReason)) {
                     appendNewSpecCandidateRejectedProcessLog(context, sku, machineCode,
-                            precisionRejectReason,
+                            commitRejectReason,
                             machineReadyTime, switchReadyTime, mouldChangeStartTime, mouldChangeCompleteTime,
                             firstProductionStartTime, maxQtyToWindowEnd, machinePlanQty, machineScheduledQty);
                     inspectionBalance.rollbackInspection(context, inspectionTime);
@@ -8965,7 +8973,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     excludedMachineCodes.add(machineCode);
                     candidateCache.removeMachine(machineCode);
                     recordExcludedMachineReason(excludedMachineReasonMap, machineCode,
-                            precisionRejectReason,
+                            commitRejectReason,
                             machineReadyTime, switchReadyTime, mouldChangeStartTime, mouldChangeCompleteTime,
                             inspectionTime, firstProductionStartTime, maxQtyToWindowEnd, machinePlanQty,
                             machineScheduledQty);
@@ -11742,6 +11750,7 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                 : LhScheduleTimeUtil.resolveDayResourceReferenceTime(
                         context, dayContext.getDayShifts().get(0).getWorkDate(), machine);
         resourceTime = this.resolveLaterTime(resourceTime, context.getPreviousAlternateCandidateAvailableTimeMap().get(sku));
+        resourceTime = SandBlastChangeoverSupport.mouldReferenceTime(context, sku, machine.getMachineCode(), resourceTime);
         List<MouldSelectionDecision> decisions = MouldSelectionPolicy.candidates(context, sku, machine, resourceTime);
         NewSpecMachineAvailabilityPlan lastPlan = null;
         List<String> fallbackReasons = new ArrayList<>();
@@ -11765,7 +11774,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     addMachineProductionDate, isEnding, allowHistoryResidualLookback, sourceDayCrossDayPreparationAllowed,
                     productionOccupationNotBeforeTime, earliestLegalPreparation);
                 if (lastPlan != null && lastPlan.isAvailable()) {
-                    Date exactTime = lastPlan.getChangeoverStartTime() == null ? resourceTime : lastPlan.getChangeoverStartTime();
+                    Date exactTime = SandBlastChangeoverSupport.mouldReferenceTime(context, sku, machine.getMachineCode(),
+                            lastPlan.getChangeoverStartTime() == null ? resourceTime : lastPlan.getChangeoverStartTime());
                     boolean valid = selected.values().stream().allMatch(candidate -> context.getMouldResourceContext()
                             .previewAllocate(sku.getMaterialCode(), candidate.getMachineCode(), exactTime).isAllowed());
                     if (valid) {
@@ -11987,8 +11997,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                     this.resolveNewProductionNotBeforeTime(context, sku, machine.getMachineCode()));
         }
         // 普通补机同样校验原模喷砂资源；其他模具已可用时不增加等待，不锁定原机。
-        switchReadyTime = this.resolveMouldResourceContext(context).resolveSandBlastAvailableTime(
-                sku.getMaterialCode(), machine.getMachineCode(), switchReadyTime);
+        if (SandBlastChangeoverSupport.parallelReceiver(context, sku, machine.getMachineCode()) == null) {
+            switchReadyTime = this.resolveMouldResourceContext(context).resolveSandBlastAvailableTime(
+                    sku.getMaterialCode(), machine.getMachineCode(), switchReadyTime);
+        }
         /*
          * 候选预演和正式落班共用不含胎胚门禁的准备时间轴。胎胚门禁只在正式生产起点
          * 应用，不能反向把候选机台的换模时间推迟到胎胚到位日。
@@ -14313,6 +14325,8 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         MouldSelectionDecision selected = availabilityPlan == null ? null
                 : availabilityPlan.getMouldSelections().get(candidateMachine.getMachineCode());
         if (selected != null && selected.matches(sku, candidateMachine.getMachineCode())) {
+            resourceReferenceTime = SandBlastChangeoverSupport.mouldReferenceTime(
+                    context, sku, candidateMachine.getMachineCode(), resourceReferenceTime);
             allocationResult = mouldResourceContext.tryAllocateExact(sku.getMaterialCode(), candidateMachine.getMachineCode(),
                     selected.getMouldCodes(), resourceReferenceTime);
             if (log.isInfoEnabled()) {
@@ -19791,15 +19805,13 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         // 产品状态从月计划获取
         result.setProductStatus(sku.getProductStatus());
 
-        // 通过物料编码+产品状态查询SKU与示方书关系获取文字/硫化/制造示方书号
-        String embryoNo = null;
+        // 通过物料编码+产品状态查询SKU与示方书关系获取文字/硫化示方书号
         String textNo = null;
         String lhNo = null;
         String lhType = null;
         MdmSkuConstructionRef constructionRef = context.findSkuConstructionRef(
                 sku.getMaterialCode(), sku.getProductStatus());
         if (constructionRef != null) {
-            embryoNo = constructionRef.getEmbryoNo();
             textNo = constructionRef.getTextNo();
             lhNo = constructionRef.getLhNo();
             lhType = constructionRef.getLhType();
@@ -19821,10 +19833,10 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
         result.setClass7LhType(lhType);
         result.setClass8LhNo(lhNo);
         result.setClass8LhType(lhType);
-        // 文字/硫化/制造示方书号回写：关系查不到时置空，以关系值为准
+        // 文字/硫化示方书号回写：关系查不到时置空，以关系值为准
         result.setLhNo(lhNo);
         result.setChangedTrialStatus(lhType);
-        result.setEmbryoNo(embryoNo);
+        result.setEmbryoNo(context.resolveManufacturingNo(sku));
         result.setTextNo(textNo);
         result.setMonthPlanVersion(sku.getMonthPlanVersion());
         result.setProductionVersion(sku.getProductionVersion());
@@ -23937,6 +23949,12 @@ public class NewSpecProductionStrategy implements IProductionStrategy {
                                                  Date machineReadyTime) {
         if (context == null || sku == null || StringUtils.isEmpty(machineCode)) {
             return machineReadyTime;
+        }
+        // 固定组合重放可能仅传入前料物理释放时刻，指定后料仍须遵守已冻结的跨日准备下限。
+        PreviousAlternatePlanReleaseEvent event = context.getActivePreviousAlternateEvent();
+        if (event != null && event.getCrossDayPreparationStart() != null
+                && context.isPreviousAlternateAction(sku, machineCode)) {
+            machineReadyTime = this.resolveLaterTime(machineReadyTime, event.getCrossDayPreparationStart());
         }
         Date releasedSkuTime = context.getPreviousAlternateCandidateAvailableTimeMap().get(sku);
         if (Objects.nonNull(releasedSkuTime)

@@ -47,9 +47,7 @@ public final class ExtrusionCandidateCapacityHelper {
             List<M> candidates,
             CandidateCapacityConfig config,
             MachineAssignmentEngine<C, T, ?> engine) {
-        boolean hasFixedAllowRule = candidates.stream()
-                .anyMatch(candidate -> engine.contains(
-                        candidate.getConfiguredFixedAllowProcessCodes(), task.getProcessCode()));
+        this.prepareStaticCandidateFlags(task, context, candidates, engine);
         for (M candidate : candidates) {
             this.applyEffectivePredecessor(task, context, candidate, config);
             BigDecimal machineSpeed = this.resolveMachineSpeed(task, candidate, context, config);
@@ -57,6 +55,28 @@ public final class ExtrusionCandidateCapacityHelper {
                     task, context, candidate, machineSpeed, config, engine);
             candidate.setMachineSpeed(machineSpeed);
             candidate.setRemainCapacity(remainCapacity);
+        }
+    }
+
+    /**
+     * 仅按当前任务的静态工艺与定点约束填充候选机台匹配标记，不计算前序切换与剩余产能。
+     *
+     * @param task       当前任务
+     * @param context    排程上下文
+     * @param candidates 候选机台副本列表
+     * @param engine     公共机台分配引擎
+     * @param <C>        上下文类型
+     * @param <T>        任务类型
+     * @param <M>        候选机台类型
+     */
+    public <C extends ScheduleContextModel<T, ?, ?, ?, M>, T extends ScheduleTaskDraftModel,
+            M extends ScheduleMachineCandidateModel> void prepareStaticCandidateFlags(
+            T task,
+            C context,
+            List<M> candidates,
+            MachineAssignmentEngine<C, T, ?> engine) {
+        boolean hasFixedAllowRule = this.hasConfiguredFixedAllowRule(task, candidates, engine);
+        for (M candidate : candidates) {
             candidate.setMouthPlateMatched(this.isMouthPlateMatched(task, context, candidate, engine));
             candidate.setGlueMachineMatched(this.isGlueMachineMatched(task, context, candidate, engine));
             boolean fixedAllowMatched = engine.contains(candidate.getFixedAllowProcessCodes(), task.getProcessCode());
@@ -65,6 +85,60 @@ public final class ExtrusionCandidateCapacityHelper {
             candidate.setFixedMachineExcluded(
                     engine.contains(candidate.getFixedForbidProcessCodes(), task.getProcessCode()));
         }
+    }
+
+    /**
+     * 判断当前物料是否在任意候选机台上配置了允许定点规则。
+     *
+     * @param task       当前任务
+     * @param candidates 候选机台列表
+     * @param engine     公共机台分配引擎
+     * @param <M>        候选机台类型
+     * @return 存在允许定点配置返回 true
+     */
+    <M extends ScheduleMachineCandidateModel> boolean hasConfiguredFixedAllowRule(
+            ScheduleTaskDraftModel task,
+            List<M> candidates,
+            MachineAssignmentEngine<?, ?, ?> engine) {
+        if (task == null || CollUtil.isEmpty(candidates) || engine == null) {
+            return false;
+        }
+        return candidates.stream()
+                .filter(Objects::nonNull)
+                .anyMatch(candidate -> engine.contains(
+                        candidate.getConfiguredFixedAllowProcessCodes(), task.getProcessCode()));
+    }
+
+    /**
+     * 判断任务口型编码是否在上下文已配置口型限制集合中。
+     *
+     * @param task    当前任务
+     * @param context 排程上下文
+     * @param engine  公共机台分配引擎
+     * @return 命中口型限制配置返回 true
+     */
+    boolean isMouthPlateConfigured(ScheduleTaskDraftModel task,
+                                   ScheduleContextModel<?, ?, ?, ?, ?> context,
+                                   MachineAssignmentEngine<?, ?, ?> engine) {
+        return task != null && context != null && engine != null
+                && StrUtil.isNotBlank(task.getMouthPlateCode())
+                && engine.contains(context.getConfiguredMouthPlateCodeSet(), task.getMouthPlateCode());
+    }
+
+    /**
+     * 判断任务主胶料编码是否在上下文已配置胶料机台关系集合中。
+     *
+     * @param task    当前任务
+     * @param context 排程上下文
+     * @param engine  公共机台分配引擎
+     * @return 命中胶料机台限制配置返回 true
+     */
+    boolean isGlueMachineConfigured(ScheduleTaskDraftModel task,
+                                    ScheduleContextModel<?, ?, ?, ?, ?> context,
+                                    MachineAssignmentEngine<?, ?, ?> engine) {
+        return task != null && context != null && engine != null
+                && StrUtil.isNotBlank(task.getGlueCode())
+                && engine.contains(context.getConfiguredGlueCodeSet(), task.getGlueCode());
     }
 
     /**
@@ -101,9 +175,10 @@ public final class ExtrusionCandidateCapacityHelper {
 
         BigDecimal capacityScore = this.capacityFitScore(task, remainCapacity, remainCapWeight, config);
         boolean mainGlueMatched = this.isSameNonBlank(task.getGlueCode(), tailMainGlueCode);
-        Set<String> taskBaseGlues = this.parseCodeSet(task.getBaseGlueCode());
-        Set<String> tailBaseGlues = this.parseCodeSet(tailBaseGlueCode);
-        int baseGlueMatchedCount = mainGlueMatched ? 0 : this.calculateIntersectionCount(taskBaseGlues, tailBaseGlues);
+        Set<String> taskBaseGlues = ExtrusionBaseGlueCodeUtils.parseCodeSet(task.getBaseGlueCode());
+        Set<String> tailBaseGlues = ExtrusionBaseGlueCodeUtils.parseCodeSet(tailBaseGlueCode);
+        int baseGlueMatchedCount = mainGlueMatched ? 0
+                : ExtrusionBaseGlueCodeUtils.calculateIntersectionCount(taskBaseGlues, tailBaseGlues);
         boolean mouthPlateMatched = this.isSameNonBlank(task.getMouthPlateCode(), tailMouthPlateCode);
         BigDecimal mainGlueScore = mainGlueMatched ? mainGlueWeight : BigDecimal.ZERO;
         BigDecimal baseGlueScore = mainGlueMatched ? BigDecimal.ZERO
@@ -119,7 +194,7 @@ public final class ExtrusionCandidateCapacityHelper {
     }
 
     /**
-     * 计算产能适配分：保留 TM（不足则返回 0）与 TC（不足时返回满分）的既有差异。
+     * 计算产能适配分：TM 与 TC 统一按“足额按计划占比、不足额按承接率”计分。
      *
      * @param task           当前任务
      * @param remainCapacity 剩余产能
@@ -136,18 +211,10 @@ public final class ExtrusionCandidateCapacityHelper {
         if (normalizedRemainCapacity.compareTo(BigDecimal.ZERO) <= 0 || planQty.compareTo(BigDecimal.ZERO) <= 0) {
             return BigDecimal.ZERO;
         }
-        if (config.isZeroCapacityFitOnOverflow()) {
-            if (normalizedRemainCapacity.compareTo(planQty) < 0) {
-                return BigDecimal.ZERO;
-            }
-            BigDecimal wasteRatio = normalizedRemainCapacity.subtract(planQty)
-                    .divide(normalizedRemainCapacity, config.getCalcScale(), RoundingMode.HALF_UP);
-            return weight.multiply(BigDecimal.ONE.subtract(wasteRatio))
-                    .max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
-        }
-        BigDecimal assignedQty = planQty.min(normalizedRemainCapacity);
-        BigDecimal fillRatio = assignedQty.divide(normalizedRemainCapacity, config.getCalcScale(), RoundingMode.HALF_UP);
-        return weight.multiply(fillRatio).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal ratio = normalizedRemainCapacity.compareTo(planQty) >= 0
+                ? planQty.divide(normalizedRemainCapacity, config.getCalcScale(), RoundingMode.HALF_UP)
+                : normalizedRemainCapacity.divide(planQty, config.getCalcScale(), RoundingMode.HALF_UP);
+        return weight.multiply(ratio).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
     }
 
     /**
@@ -947,7 +1014,20 @@ public final class ExtrusionCandidateCapacityHelper {
         return this.resolvePreviousShiftPredecessor(context, machineCode, normalizedShiftOrder, config);
     }
 
-    private <T extends ScheduleTaskDraftModel> ScheduleTaskPredecessorModel resolvePreviousShiftPredecessor(
+    /**
+     * 获取当前班次之前最近的有效链尾前驱（回退前日机台初始前驱）。
+     *
+     * <p>注意：该方法仅回溯本班之前的历史链尾，供班内顺序优化定位跨班衔接锚点，不可与包含本班链尾的
+     * {@link #resolveEffectivePredecessor} 混用。</p>
+     *
+     * @param context     排程上下文
+     * @param machineCode 机台编码
+     * @param shiftOrder  当前班次
+     * @param config      领域参数配置
+     * @param <T>         任务草稿类型
+     * @return 上一班有效链尾前驱；无时返回 null
+     */
+    public <T extends ScheduleTaskDraftModel> ScheduleTaskPredecessorModel resolvePreviousShiftPredecessor(
             ScheduleContextModel<T, ?, ?, ?, ?> context,
             String machineCode,
             Integer shiftOrder,
@@ -1126,37 +1206,11 @@ public final class ExtrusionCandidateCapacityHelper {
                 && Objects.equals(left.trim(), right.trim());
     }
 
-    private Set<String> parseCodeSet(String rawCodes) {
-        if (StrUtil.isBlank(rawCodes)) {
-            return Collections.emptySet();
-        }
-        Set<String> codes = new LinkedHashSet<>();
-        for (String token : rawCodes.split(",")) {
-            if (StrUtil.isNotBlank(token)) {
-                codes.add(token.trim());
-            }
-        }
-        return codes;
-    }
-
-    private int calculateIntersectionCount(Set<String> first, Set<String> second) {
-        if (first.isEmpty() || second.isEmpty()) {
-            return 0;
-        }
-        int count = 0;
-        for (String item : first) {
-            if (second.contains(item)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
     private BigDecimal calculateSimilarityScore(Set<String> first, Set<String> second, BigDecimal weight) {
         if (first.isEmpty() || second.isEmpty()) {
             return BigDecimal.ZERO;
         }
-        int intersection = this.calculateIntersectionCount(first, second);
+        int intersection = ExtrusionBaseGlueCodeUtils.calculateIntersectionCount(first, second);
         if (intersection <= 0) {
             return BigDecimal.ZERO;
         }

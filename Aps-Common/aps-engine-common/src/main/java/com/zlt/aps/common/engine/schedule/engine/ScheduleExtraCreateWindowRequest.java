@@ -2,6 +2,7 @@ package com.zlt.aps.common.engine.schedule.engine;
 
 import lombok.Data;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Set;
 
@@ -18,9 +19,9 @@ public class ScheduleExtraCreateWindowRequest {
      */
     private Integer currentFormingLogicalShiftOrder;
     /**
-     * 已按物料匹配深度及批准兜底的有效保证班数。
+     * 已按物料匹配深度及批准兜底的有效保证班数（支持小数）。
      */
-    private Integer guardShiftCount;
+    private BigDecimal guardShiftCount;
     /**
      * 当前来源口型编码。
      */
@@ -29,6 +30,10 @@ public class ScheduleExtraCreateWindowRequest {
      * 同工厂目标机台支持的口型板静态适配白名单集合。
      */
     private Set<String> allowedMouthPlateCodes;
+    /**
+     * 工厂级已配置的静态口型编码集合；非 null 时按普通选机口径校验（口型为空或未在工厂集合中维护时放行），为 null 时沿用机台静态白名单强校验。
+     */
+    private Set<String> configuredMouthPlateCodes;
     /**
      * 生产窗口对应的成型日历也必须明确开放；不沿用缺日历默认开放。
      */

@@ -21,8 +21,10 @@ public class ScheduleDemandQtyResultModel {
     protected BigDecimal stockGapQty;
     /** 最终计算出的目标需求量（米）。 */
     protected BigDecimal demandQty;
-    /** 本次计算实际使用的库存保证班数。 */
-    protected Integer guardShiftCount;
+    /**
+     * 本次计算实际使用的库存保证班数（支持小数）。
+     */
+    protected BigDecimal guardShiftCount;
     /** 当前库存可支撑供应时长（小时）。 */
     protected BigDecimal supplyHours;
     /** 需求量计算口径与过程说明。 */

@@ -43,4 +43,15 @@ public interface ExtrusionChainPort<C, T extends ScheduleTaskDraftModel> {
      * @param context    排程上下文
      */
     void changeQty(String taskId, BigDecimal planQty, Integer shiftOrder, C context);
+
+    /**
+     * 重新维护任务链上各节点的换型工时与换胶产能扣减字段。
+     *
+     * @param context     排程上下文
+     * @param chain       任务链
+     * @param machineCode 机台编码
+     * @param shiftOrder  班次顺序
+     */
+    void maintainChainSwitchResources(C context, ScheduleTaskLinkedList<T> chain,
+                                      String machineCode, Integer shiftOrder);
 }

@@ -1,6 +1,8 @@
 package com.zlt.aps.common.engine.schedule;
 
+import com.zlt.aps.common.engine.schedule.assign.ExtrusionShiftChainSequenceOptimizer;
 import com.zlt.aps.common.engine.schedule.engine.ScheduleMachineCandidateModel;
+import com.zlt.aps.common.engine.schedule.engine.ScheduleTaskDraftModel;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -11,9 +13,9 @@ import java.util.List;
 /**
  * 公共候选机台排序算法模板。
  *
- * <p>模板统一处理候选列表复制、默认评分降序、机台编码升序以及首选机台置顶。
- * 领域实现可以通过 {@code sortForTaskInternal} 保留“优先排满一台”等专有排序口径，
- * 但不能改变首选机台置顶和空列表处理方式。</p>
+ * <p>模板统一处理候选列表复制、足额承接优先、默认评分降序、机台编码升序以及首选机台置顶。
+ * 领域统一复用足额承接优先模板（{@link #sortByFullCapacityThenScore(Object, List)}），仅可覆盖取数钩子，
+ * 不能改变首选机台置顶和空列表处理方式。</p>
  *
  * @param <T> 待排任务类型
  * @param <M> 候选机台类型
@@ -77,6 +79,68 @@ public abstract class AbstractMachineCandidateOrderStrategy<T, M> {
      */
     protected void sortForTaskInternal(T task, List<M> candidates) {
         candidates.sort(this.buildDefaultComparator());
+    }
+
+    /**
+     * 按足额承接优先模板排序：先排足额承接机台，再按默认评分降序与机台编码升序排序。
+     *
+     * @param task       当前任务
+     * @param candidates 可变候选机台列表
+     */
+    protected void sortByFullCapacityThenScore(T task, List<M> candidates) {
+        BigDecimal requiredQty = this.getRequiredQty(task);
+        if (requiredQty == null || requiredQty.compareTo(BigDecimal.ZERO) <= 0) {
+            candidates.sort(this.buildDefaultComparator());
+            return;
+        }
+        Comparator<M> fullFirst = Comparator.comparing(
+                (M candidate) -> this.canFullyAccommodate(candidate, requiredQty), Comparator.reverseOrder());
+        candidates.sort(fullFirst.thenComparing(this.buildDefaultComparator()));
+    }
+
+    /**
+     * 获取任务本班所需承接量，默认读取草稿模型计划量。
+     *
+     * @param task 当前任务
+     * @return 所需承接量
+     */
+    protected BigDecimal getRequiredQty(T task) {
+        if (task instanceof ScheduleTaskDraftModel) {
+            return ((ScheduleTaskDraftModel) task).getPlanQty();
+        }
+        return null;
+    }
+
+    /**
+     * 获取候选机台剩余产能。
+     *
+     * @param candidate 候选机台
+     * @return 剩余产能
+     */
+    protected BigDecimal getRemainCapacity(M candidate) {
+        if (candidate instanceof ScheduleMachineCandidateModel) {
+            return ((ScheduleMachineCandidateModel) candidate).getRemainCapacity();
+        }
+        return null;
+    }
+
+    /**
+     * 判断候选机台能否足额承接当前任务（严格比较，仅保留浮点误差容差）。
+     *
+     * @param candidate   候选机台
+     * @param requiredQty 任务所需量
+     * @return 能足额承接返回 true
+     */
+    protected boolean canFullyAccommodate(M candidate, BigDecimal requiredQty) {
+        if (requiredQty == null || requiredQty.compareTo(BigDecimal.ZERO) <= 0) {
+            return false;
+        }
+        BigDecimal remainCapacity = this.getRemainCapacity(candidate);
+        if (remainCapacity == null || remainCapacity.compareTo(BigDecimal.ZERO) <= 0) {
+            return false;
+        }
+        return remainCapacity.add(ExtrusionShiftChainSequenceOptimizer.FULL_CAPACITY_EPSILON)
+                .compareTo(requiredQty) >= 0;
     }
 
     /**
