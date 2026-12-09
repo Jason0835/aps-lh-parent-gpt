@@ -16,7 +16,7 @@ public class EndingDeferredExpansionDecision {
      */
     private boolean applicable;
     /**
-     * 结构转产表还原后的最大收尾日期。
+     * 结构最后计划占用日次日，即本次延期评估采用的收尾业务日。
      */
     private LocalDate structureEndingDate;
     /**

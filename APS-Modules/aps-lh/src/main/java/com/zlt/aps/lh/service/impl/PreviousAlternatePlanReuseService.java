@@ -1313,7 +1313,7 @@ public class PreviousAlternatePlanReuseService {
     }
 
     /**
-     * 找出同组内依赖另一台机当日换料卸模的收尾接收计划，供预演和正式提交共用。
+     * 找出同组内依赖另一台机当日换料卸模的指定接收计划，供预演和正式提交共用。
      *
      * @param context 已冻结历史计划和清洗来源的上下文
      * @param events 本轮已通过资格过滤的交替事件
@@ -1334,7 +1334,7 @@ public class PreviousAlternatePlanReuseService {
         Map<Long, MachineCleaningWindowDTO> dependencies = new LinkedHashMap<>();
         for (PreviousAlternatePlanReleaseEvent event : events) {
             LhMouldChangePlan receiver = event.getPlan();
-            if (event.getCompletedStrictEndingReleaseTime() == null || event.getActualActionPlan() == null
+            if (event.getActualActionPlan() == null
                     || !MouldChangeTypeEnum.REGULAR.getCode().equals(event.getActualActionPlan().getChangeMouldType())
                     || !materials.contains(receiver.getAfterMaterialCode())) {
                 continue;
@@ -2079,7 +2079,7 @@ public class PreviousAlternatePlanReuseService {
                 if (previousExecution != null && previousExecution.getResourceReadyTime() > resourceTime.getTime()) {
                     resourceTime = new Date(previousExecution.getResourceReadyTime());
                 }
-                MachineCleaningWindowDTO receiverSource = SandBlastChangeoverSupport.resolveEndingReceiverSource(
+                MachineCleaningWindowDTO receiverSource = SandBlastChangeoverSupport.resolveParallelReceiverSource(
                         context, source, event);
                 // 两副指定模具的已知清洗时段属于正常准备，放行后仍缺模才进入原等待原因判断。
                 if (receiverSource != null && receiverSource.getCleanEndTime().after(resourceTime)) {

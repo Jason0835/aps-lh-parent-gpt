@@ -18,7 +18,7 @@ import java.util.List;
 
 /**
  * 喷砂原模恢复及历史指定接收共用的准备和首检时间来源。
- * 喷砂总窗口已包含换模及首检，原模清洗完成后只承接窗口尾段，不追加普通换模时长。
+ * 历史指定跨机正规换模按接收机完整准备时长计时，原机恢复沿用清洗窗口尾段。
  *
  * @author APS
  * @date 2026/11/16
@@ -93,16 +93,16 @@ public final class SandBlastChangeoverSupport {
     }
 
     /**
-     * 按精确历史任务识别已收尾接收机。原机恢复、来源尚未离机和换活字块沿用各自时间轴。
+     * 识别已离机喷砂原模的历史指定正规换模接收任务。机台可准备时间另由实际释放边界决定。
      *
      * @param context 当前批次
      * @param sku 指定后物料
      * @param event 正在尝试的接收事件
      * @return 能证明完整旧模已经离机清洗的来源，否则为空
      */
-    public static MachineCleaningWindowDTO resolveEndingReceiverSource(LhScheduleContext context,
+    public static MachineCleaningWindowDTO resolveParallelReceiverSource(LhScheduleContext context,
             SkuScheduleDTO sku, PreviousAlternatePlanReleaseEvent event) {
-        if (event.getCompletedStrictEndingReleaseTime() == null || event.getActualActionPlan() == null
+        if (event.getActualActionPlan() == null
                 || !MouldChangeTypeEnum.REGULAR.getCode().equals(event.getActualActionPlan().getChangeMouldType())
                 || !context.isPreviousAlternateAction(sku, event.getMachineCode())) {
             return null;
@@ -110,6 +110,12 @@ public final class SandBlastChangeoverSupport {
         MachineCleaningWindowDTO source = HistoricalMouldCleaningTransferSupport.resolveReceiving(
                 context, sku, event.getMachineCode());
         if (source == null || source.getHistoricalSourceChangePlanId() == null || source.getSourcePlanId() == null) {
+            return null;
+        }
+        // 同一物理机左右侧仅沿用原有真实收尾准入。
+        if (event.getCompletedStrictEndingReleaseTime() == null
+                && LhSingleControlMachineUtil.resolvePhysicalMachineCode(event.getMachineCode()).equals(
+                        LhSingleControlMachineUtil.resolvePhysicalMachineCode(source.getLhCode()))) {
             return null;
         }
         // 固定首检本身已经覆盖整个换模时长时，现有清洗后接收时间轴即可覆盖两端约束。
@@ -190,7 +196,7 @@ public final class SandBlastChangeoverSupport {
     }
 
     /**
-     * 真实收尾接收机使用完整换模时长；其余原模恢复与历史接收只承接清洗后的固定首检尾段。
+     * 已冻结并行准备的接收机使用完整换模时长，其余原模恢复与历史接收承接清洗首检尾段。
      * 原机占用、换模时段和额度造成的真实延期仍由公共时间轴处理。
      *
      * @param context 排程上下文

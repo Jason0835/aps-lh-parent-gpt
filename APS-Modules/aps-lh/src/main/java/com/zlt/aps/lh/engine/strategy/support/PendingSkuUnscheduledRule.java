@@ -364,10 +364,7 @@ public final class PendingSkuUnscheduledRule {
      */
     public static LhUnscheduledResult evaluateNoOverdueSurplusAdmission(
             LhScheduleContext context, SkuScheduleDTO sku, boolean continuationCandidate) {
-        if (Objects.isNull(context) || Objects.isNull(sku)
-                || sku.getOriginalWindowPlanQty() > 0
-                || sku.isOverdueSurplusFlag()
-                || EmbryoEndingStockAdmissionPolicy.isEligible(context, sku)
+        if (!requiresNoOverdueSurplusAdmission(context, sku)
                 || (!continuationCandidate && hasEligibleFutureOriginalPlan(context, sku))) {
             return null;
         }
@@ -397,6 +394,18 @@ public final class PendingSkuUnscheduledRule {
     }
 
     /**
+     * 判断是否需要评估窗口无计划且无欠产余量的准入例外。
+     *
+     * @param context 本轮窗口与胎胚收尾数据
+     * @param sku 待排物料
+     * @return 窗口无原始计划、无欠产标识且未获得胎胚库存收尾资格时返回 true
+     */
+    public static boolean requiresNoOverdueSurplusAdmission(LhScheduleContext context, SkuScheduleDTO sku) {
+        return context != null && sku != null && sku.getOriginalWindowPlanQty() <= 0
+                && !sku.isOverdueSurplusFlag() && !EmbryoEndingStockAdmissionPolicy.isEligible(context, sku);
+    }
+
+    /**
      * 判断窗口外正规新增计划是否处于本次允许的提前生产范围。
      *
      * @param context 排程上下文
@@ -417,7 +426,7 @@ public final class PendingSkuUnscheduledRule {
      * <p>本规则仅按施工阶段识别试制和量试，判断范围严格限制为排程窗口首日~窗口末日，
      * 不叠加提前生产天数阈值。已识别为续作且欠产余量标识为true（余量由上月欠产构成）的SKU
      * 优先保留续作身份，由续作收尾目标量和实际消费账本控制实际排产量；窗口内无计划但余量
-     * 来自窗口外未来计划等非欠产来源（欠产余量标识为false）时不放行，直接进入未排；
+     * 来自非欠产来源时，只有已获准的原机余量续作可以通过；
      * 前日T+1交替计划仍不得放行无余量的全窗口为零SKU。</p>
      * <p>本方法只负责判断和构造未排结果，不修改续作列表、机台或日计划账本。</p>
      *
@@ -425,13 +434,14 @@ public final class PendingSkuUnscheduledRule {
      *
      * @param context 排程上下文，提供排程窗口和跨月月计划数据
      * @param sku 已识别为续作的SKU
-     * @return 命中规则时返回未排结果；非试制量试、窗口内有计划或仍有硫化余量时返回null
+     * @return 命中时返回未排结果，通过试制量试准入时返回 null
      */
     public static LhUnscheduledResult evaluateContinuousTrialDailyPlanAdmission(
             LhScheduleContext context, SkuScheduleDTO sku) {
         if (Objects.isNull(context) || Objects.isNull(sku)
                 || !isTrialOrMassTrialSku(sku)
                 || Objects.isNull(context.getWindowEndDate())
+                || sku.isMountedSurplusContinuationOnly()
                 || EmbryoEndingStockAdmissionPolicy.isEligible(context, sku)) {
             return null;
         }

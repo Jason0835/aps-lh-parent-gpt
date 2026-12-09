@@ -67,6 +67,11 @@ public class SkuScheduleDTO {
      * 保留库存收尾资格。正规新增仍保留既有提前生产例外，实际排产须通过数量及资源门禁。</p>
      */
     private boolean overdueSurplusFlag;
+
+    /**
+     * 仅因真实在机和余量超阈值取得窗口无计划续作资格。
+     */
+    private boolean mountedSurplusContinuationOnly;
     /** 排程窗口计划量（窗口内各日计划量之和） */
     private int windowPlanQty;
     /** 排程窗口原始日计划量（S4.3归集时固化的月计划DAY_N汇总；收尾目标量同步会抬高windowPlanQty，本字段保持原始口径，供试制、量试日计划准入判断使用） */

@@ -3541,7 +3541,11 @@ public class TargetScheduleQtyResolver {
         int endingBaseQty;
         String qtySource;
         String unscheduledReason = "";
-        if (sharedEmbryo) {
+        if (sku.isMountedSurplusContinuationOnly()) {
+            // 原机余量续作的准入依据是硫化需求，普通胎胚库存不能扩大这份需求。
+            endingBaseQty = surplusQty;
+            qtySource = "原机续作-仅按硫化余量";
+        } else if (sharedEmbryo) {
             endingBaseQty = surplusQty;
             qtySource = "共用胎胚-仅按硫化余量";
             if (surplusQty <= 0) {

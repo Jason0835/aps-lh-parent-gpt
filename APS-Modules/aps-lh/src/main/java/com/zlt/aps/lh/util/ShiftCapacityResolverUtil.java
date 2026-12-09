@@ -1741,14 +1741,43 @@ public final class ShiftCapacityResolverUtil {
         int beforeCapacity = resolveShiftCapacityWithDowntime(stops, cleaning, maintenance, machineCode,
                 start, beforeEnd, capacity, lhSeconds, mouldQty, durationSeconds, 0, 0, fixedQty);
         int beforeQty = Math.min(target, beforeCapacity);
-        int quantity = beforeQty;
-        Date firstStart = quantity > 0 ? start : null;
-        Date lastEnd = quantity > 0 ? resolveShiftPlanEndTime(stops, cleaning, maintenance, machineCode,
-                start, beforeEnd, quantity, beforeCapacity) : start;
-        Date cursor = later(start, repair.getProductionResumeTime());
-        if (quantity >= target || !cursor.before(end) || lhSeconds <= 0 || mouldQty <= 0) {
-            return new RepairShiftProduction(quantity, beforeQty, firstStart, lastEnd);
+        Date firstStart = beforeQty > 0 ? start : null;
+        Date lastEnd = beforeQty > 0 ? resolveShiftPlanEndTime(stops, cleaning, maintenance, machineCode,
+                start, beforeEnd, beforeQty, beforeCapacity) : start;
+        RepairShiftProduction after = resolveWholeCycleProduction(stops, cleaning, maintenance, machineCode,
+                later(start, repair.getProductionResumeTime()), end, capacity, lhSeconds, mouldQty,
+                durationSeconds, target - beforeQty);
+        return new RepairShiftProduction(beforeQty + after.quantity, beforeQty,
+                beforeQty > 0 ? firstStart : after.start, after.quantity > 0 ? after.end : lastEnd);
+    }
+
+    /**
+     * 按相互独立的可生产时段分配完整硫化周期。
+     *
+     * @param stops 实际停机
+     * @param cleaning 清洗窗口
+     * @param maintenance 维护窗口
+     * @param machineCode 当前运行侧
+     * @param start 最早生产时刻
+     * @param end 最晚完成时刻
+     * @param capacity 整班标准班产
+     * @param lhSeconds 单模硫化周期
+     * @param mouldQty 本侧实际模数
+     * @param durationSeconds 整班时长
+     * @param target 计划数量上限
+     * @return 可完成数量及首末生产时间
+     */
+    private static RepairShiftProduction resolveWholeCycleProduction(List<MdmDevicePlanShut> stops,
+            List<MachineCleaningWindowDTO> cleaning, List<MachineMaintenanceWindowDTO> maintenance,
+            String machineCode, Date start, Date end, int capacity, int lhSeconds, int mouldQty,
+            long durationSeconds, int target) {
+        if (!start.before(end) || target <= 0 || lhSeconds <= 0 || mouldQty <= 0) {
+            return new RepairShiftProduction(0, 0, null, start);
         }
+        Date cursor = start;
+        int quantity = 0;
+        Date firstStart = null;
+        Date lastEnd = start;
         // 一模必须在同一连续时段内硫化完成，其他停机前后的不足一模时间不能拼接。
         List<Date[]> downtime = collectMergedDowntimeIntervals(stops, cleaning, maintenance, machineCode, cursor, end);
         downtime.add(new Date[]{end, end});
@@ -1775,7 +1804,33 @@ public final class ShiftCapacityResolverUtil {
             }
             cursor = interval[1];
         }
-        return new RepairShiftProduction(quantity, beforeQty, firstStart, lastEnd);
+        return new RepairShiftProduction(quantity, 0, firstStart, lastEnd);
+    }
+
+    /**
+     * 计算绑定维修节点的原物料在该节点前可完成的完整周期。
+     *
+     * @param stops 生效停机窗口
+     * @param cleaning 生效清洗窗口
+     * @param maintenance 生效维护窗口
+     * @param context 排程参数和班产配置
+     * @param result 前料运行侧结果
+     * @param shift 真实班次
+     * @param start 最早生产时刻
+     * @param end 最晚可生产时刻
+     * @param target 待分配或已分配数量上限
+     * @return 节点前可完成的真实数量及起止时间
+     */
+    public static RepairShiftProduction resolvePlannedRepairEndingProduction(List<MdmDevicePlanShut> stops,
+            List<MachineCleaningWindowDTO> cleaning, List<MachineMaintenanceWindowDTO> maintenance,
+            LhScheduleContext context, LhScheduleResult result, LhShiftConfigVO shift, Date start, Date end, int target) {
+        int shiftCapacity = resolveActualShiftPlanQty(result.getSingleMouldShiftQty() == null ? 0 : result.getSingleMouldShiftQty(),
+                shift, resolveOddShiftCapacityPlusShiftType(context), result.getScheduleType());
+        RepairShiftProduction production = resolveWholeCycleProduction(stops, cleaning, maintenance, result.getLhMachineCode(),
+                start, earlier(end, result.getPlannedRepairEndingTime()), shiftCapacity,
+                Objects.isNull(result.getLhTime()) ? 0 : result.getLhTime(),
+                Objects.isNull(result.getMouldQty()) ? 0 : result.getMouldQty(), resolveShiftDurationSeconds(shift), target);
+        return new RepairShiftProduction(production.quantity, production.quantity, production.start, production.end);
     }
 
     /**
@@ -2277,6 +2332,12 @@ public final class ShiftCapacityResolverUtil {
             List<MachineCleaningWindowDTO> cleaningWindows, List<MachineMaintenanceWindowDTO> maintenanceWindows,
             String machineCode, Date startTime, Date endTime, int quantity, int capacity,
             LhScheduleContext context, LhScheduleResult result, LhShiftConfigVO shift) {
+        Date repairEnding = result == null ? null : result.getPlannedRepairEndingTime();
+        if (repairEnding != null && shift != null && startTime != null && endTime != null
+                && shift.getShiftStartDateTime().before(repairEnding) && !shift.getShiftEndDateTime().before(repairEnding)) {
+            return resolvePlannedRepairEndingProduction(deviceStops, cleaningWindows, maintenanceWindows, context,
+                    result, shift, startTime, endTime, quantity).end;
+        }
         MachineMaintenanceWindowDTO repair = result == null ? null : findContinuationRecoveryWindow(
                 maintenanceWindows, cleaningWindows, machineCode, shift, result.getScheduleType(),
                 result.getNormalProductionStartTime());
@@ -2328,10 +2389,16 @@ public final class ShiftCapacityResolverUtil {
         }
         // 回裁和保存读取班次合计，首检按冻结区间独立计量，余量才占用正式生产周期。
         int inspectionQty = inspection == null ? 0 : Math.min(quantity, inspection.getQuantity());
-        RepairShiftProduction normal = resolveRepairProduction(stops, cleaning, maintenance, repair, machineCode, start, end, capacity,
-                result.getLhTime() == null ? 0 : result.getLhTime(), result.getMouldQty() == null ? 0 : result.getMouldQty(),
-                resolveShiftDurationSeconds(shift), context.getParamIntValue(LhScheduleParamConstant.PLANNED_REPAIR_FIXED_QTY,
-                        LhScheduleConstant.PLANNED_REPAIR_FIXED_QTY), quantity - inspectionQty);
+        Date repairEnding = result.getPlannedRepairEndingTime();
+        boolean endingAtRepair = repairEnding != null && repairEnding.equals(repair.getMaintenanceStartTime());
+        RepairShiftProduction normal = endingAtRepair
+                ? resolvePlannedRepairEndingProduction(stops, cleaning, maintenance,
+                        context, result, shift, start, end, quantity - inspectionQty)
+                : resolveRepairProduction(stops, cleaning, maintenance, repair, machineCode, start, end, capacity,
+                        result.getLhTime() == null ? 0 : result.getLhTime(), result.getMouldQty() == null ? 0 : result.getMouldQty(),
+                        resolveShiftDurationSeconds(shift), context.getParamIntValue(
+                                LhScheduleParamConstant.PLANNED_REPAIR_FIXED_QTY, LhScheduleConstant.PLANNED_REPAIR_FIXED_QTY),
+                        quantity - inspectionQty);
         if (inspectionQty == 0) {
             return normal;
         }

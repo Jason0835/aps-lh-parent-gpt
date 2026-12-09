@@ -23,6 +23,7 @@ import com.zlt.aps.lh.util.MachineCleaningOverlapUtil;
 import com.zlt.aps.lh.util.ShiftCapacityResolverUtil;
 import com.zlt.aps.lh.util.ShiftFieldUtil;
 import com.zlt.aps.lh.util.ShiftProductionControlUtil;
+import com.zlt.aps.mdm.api.domain.entity.MdmDevicePlanShut;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -161,6 +162,28 @@ public class ContinuationMachineCapacitySupport {
             LhScheduleContext context, List<LhScheduleResult> sides, List<LhShiftConfigVO> shifts,
             Map<String, Date> cutoffs, Set<LhScheduleResult> pendingStopHoldResults,
             boolean remainderFinish, Integer finishDateOffset, boolean ignoreReductionBoundary) {
+        return this.buildMachineProfile(context, sides, shifts, cutoffs, pendingStopHoldResults,
+                remainderFinish, finishDateOffset, ignoreReductionBoundary, null);
+    }
+
+    /**
+     * 构造包含实际维修下机节点的原机容量画像。
+     *
+     * @param context 当前资源与生产管控
+     * @param sides 物理机台各运行侧
+     * @param shifts 真实排程班次
+     * @param cutoffs 设备及后续占用截止
+     * @param pendingStopHoldResults 待登记停产保机的原结果
+     * @param remainderFinish 是否按余量收尾单位归整
+     * @param finishDateOffset 使用标准班产的收尾日偏移
+     * @param ignoreReductionBoundary 是否忽略技术释放投影
+     * @param repairEnding 绑定的实际维修开始时间
+     * @return 原机容量画像，基础输入不完整时返回空
+     */
+    public ContinuationEndingMachineProfile buildMachineProfile(
+            LhScheduleContext context, List<LhScheduleResult> sides, List<LhShiftConfigVO> shifts,
+            Map<String, Date> cutoffs, Set<LhScheduleResult> pendingStopHoldResults,
+            boolean remainderFinish, Integer finishDateOffset, boolean ignoreReductionBoundary, Date repairEnding) {
         List<LhScheduleResult> rawProfiles = new ArrayList<>(sides.size());
         List<List<MachineCleaningWindowDTO>> cleaningWindows = new ArrayList<>(sides.size());
         List<List<MachineMaintenanceWindowDTO>> maintenanceWindows = new ArrayList<>(sides.size());
@@ -184,9 +207,10 @@ public class ContinuationMachineCapacitySupport {
             }
             List<MachineCleaningWindowDTO> cleaning = this.resolveEffectiveCleaningWindowList(context, result, start);
             List<MachineMaintenanceWindowDTO> maintenance = this.resolveMachineMaintenanceWindowList(context, result.getLhMachineCode());
-            Map<Integer, Integer> rawCapacities = this.resolveEndingWindowShiftCapacities(
-                    context, result, shifts, finishDateOffset);
             LhScheduleResult raw = BeanUtil.copyProperties(result, LhScheduleResult.class);
+            raw.setPlannedRepairEndingTime(repairEnding);
+            Map<Integer, Integer> rawCapacities = this.resolveEndingWindowShiftCapacities(
+                    context, result, shifts, finishDateOffset, repairEnding);
             Date cutoff = cutoffs.get(result.getLhMachineCode());
             MachineScheduleDTO machine = context.getMachineScheduleMap().get(result.getLhMachineCode());
             Date forceDown = Objects.nonNull(machine) ? maintenanceScheduleService.resolveForceDownCutoffTime(machine) : null;
@@ -203,7 +227,7 @@ public class ContinuationMachineCapacitySupport {
                     continue;
                 }
                 ShiftFieldUtil.setShiftPlanQty(raw, shift.getShiftIndex(), capacity,
-                        control.getEffectiveStartTime(), control.getEffectiveEndTime());
+                        control.getEffectiveStartTime(), this.earlier(control.getEffectiveEndTime(), repairEnding));
                 int allowed = this.limitSurplusEndingCapacity(context, result, shift, control, capacity,
                         cutoff, cleaning, maintenance, quantityMultiple,
                         pendingStopHoldResults.contains(result), shifts, ignoreReductionBoundary);
@@ -399,6 +423,22 @@ public class ContinuationMachineCapacitySupport {
      */
     public Map<Integer, Integer> resolveEndingWindowShiftCapacities(LhScheduleContext context,
             LhScheduleResult result, List<LhShiftConfigVO> shifts, Integer finishDateOffset) {
+        return this.resolveEndingWindowShiftCapacities(context, result, shifts, finishDateOffset,
+                result.getPlannedRepairEndingTime());
+    }
+
+    /**
+     * 按实际维修边界计算原机的班次容量，清洗和胶囊仍读取原结果身份。
+     *
+     * @param context 当前资源与排程参数
+     * @param result 原机结果
+     * @param shifts 班次窗口
+     * @param finishDateOffset 收尾日班产偏移
+     * @param repairEnding 前料的维修下机边界
+     * @return 班次可分配容量
+     */
+    private Map<Integer, Integer> resolveEndingWindowShiftCapacities(LhScheduleContext context,
+            LhScheduleResult result, List<LhShiftConfigVO> shifts, Integer finishDateOffset, Date repairEnding) {
         int mouldQty = ShiftCapacityResolverUtil.resolveMachineMouldQty(
                 Objects.isNull(result.getMouldQty()) ? 0 : result.getMouldQty());
         Date startTime = this.resolveRedistributeStartTime(result, shifts);
@@ -408,16 +448,16 @@ public class ContinuationMachineCapacitySupport {
                 context, result, this.resolveFirstPlannedShiftStartTime(result));
         List<MachineMaintenanceWindowDTO> maintenanceWindows = this.resolveMachineMaintenanceWindowList(
                 context, result.getLhMachineCode());
-        Map<Integer, Integer> capacities = this.calculateDailyStandardShiftCapacityMap(context, result, shifts,
+        Map<Integer, Integer> capacities = this.calculateContinuousShiftCapacityMap(context, result, shifts,
                 startTime, shiftCapacity, lhTimeSeconds, mouldQty, cleaningWindows, maintenanceWindows,
-                "续作余量收尾窗口分配");
+                "续作余量收尾窗口分配", true, repairEnding);
         if (Objects.nonNull(finishDateOffset)) {
             List<LhShiftConfigVO> finishDayShifts = shifts.stream()
                     .filter(shift -> Objects.equals(shift.getDateOffset(), finishDateOffset))
                     .collect(Collectors.toList());
             Map<Integer, Integer> finishDayCapacities = this.calculateContinuousShiftCapacityMap(context,
                     result, finishDayShifts, startTime, shiftCapacity, lhTimeSeconds, mouldQty,
-                    cleaningWindows, maintenanceWindows, "续作收尾日标准班产", false);
+                    cleaningWindows, maintenanceWindows, "续作收尾日标准班产", false, repairEnding);
             // 同时替换可分配量及随后画像的时间基数，不能用日标准量14条反算班产16条的十九点节点。
             capacities.putAll(finishDayCapacities);
         }
@@ -496,6 +536,33 @@ public class ContinuationMachineCapacitySupport {
             int lhTimeSeconds, int mouldQty, List<MachineCleaningWindowDTO> cleaningWindowList,
             List<MachineMaintenanceWindowDTO> maintenanceWindowList, String processName,
             boolean applyDailyStandard) {
+        return this.calculateContinuousShiftCapacityMap(context, result, shifts, startTime, shiftCapacity,
+                lhTimeSeconds, mouldQty, cleaningWindowList, maintenanceWindowList, processName,
+                applyDailyStandard, result == null ? null : result.getPlannedRepairEndingTime());
+    }
+
+    /**
+     * 计算真实班产，维修收尾前料在维修来源日采用实际周期容量并守住维修开始。
+     *
+     * @param context 当前资源与排程参数
+     * @param result 原机结果
+     * @param shifts 生产班次
+     * @param startTime 最早生产时间
+     * @param shiftCapacity 班产
+     * @param lhTimeSeconds 硫化周期秒数
+     * @param mouldQty 实际模数
+     * @param cleaningWindowList 有效清洗窗口
+     * @param maintenanceWindowList 有效维护窗口
+     * @param processName 容量计算场景
+     * @param applyDailyStandard 是否应用日标准量
+     * @param repairEnding 前料绑定的实际维修开始点
+     * @return 各班可排数量
+     */
+    private Map<Integer, Integer> calculateContinuousShiftCapacityMap(LhScheduleContext context,
+            LhScheduleResult result, List<LhShiftConfigVO> shifts, Date startTime, int shiftCapacity,
+            int lhTimeSeconds, int mouldQty, List<MachineCleaningWindowDTO> cleaningWindowList,
+            List<MachineMaintenanceWindowDTO> maintenanceWindowList, String processName, boolean applyDailyStandard,
+            Date repairEnding) {
         Map<Integer, Integer> rawShiftCapacityMap = new LinkedHashMap<Integer, Integer>(
                 CollectionUtils.isEmpty(shifts) ? 0 : shifts.size());
         if (context == null || result == null || CollectionUtils.isEmpty(shifts)
@@ -518,6 +585,8 @@ public class ContinuationMachineCapacitySupport {
                         context, result.getMaterialCode(), shiftCapacity);
         boolean singleControlMachine = LhSingleControlMachineUtil.isConfiguredSingleControlMachine(
                 context, result.getLhMachineCode());
+        Date repairDate = repairEnding == null ? null : LhScheduleTimeUtil.clearTime(repairEnding);
+        List<MdmDevicePlanShut> stops = context.getDevicePlanShutList();
         boolean started = false;
         for (LhShiftConfigVO shift : shifts) {
             if (!started) {
@@ -535,13 +604,19 @@ public class ContinuationMachineCapacitySupport {
             int currentShiftCapacity = dailyStandardStructureMatched && !singleControlMachine
                     && ShiftCapacityResolverUtil.isDailyStandardRemainShift(shift, remainShiftType)
                     ? remainShiftCapacityUpperLimit : shiftCapacity;
+            if (repairEnding != null && !control.getEffectiveStartTime().before(repairEnding)) {
+                break;
+            }
+            Date usableEnd = this.earlier(control.getEffectiveEndTime(), repairEnding);
+            boolean repairDay = repairDate != null
+                    && repairDate.equals(LhScheduleTimeUtil.clearTime(shift.getShiftStartDateTime()));
             int shiftMaxQty = ShiftCapacityResolverUtil.resolveShiftCapacityWithDowntime(
-                    context.getDevicePlanShutList(),
+                    stops,
                     cleaningWindowList,
                     maintenanceWindowList,
                     result.getLhMachineCode(),
                     control.getEffectiveStartTime(),
-                    control.getEffectiveEndTime(),
+                    usableEnd,
                     currentShiftCapacity,
                     lhTimeSeconds,
                     mouldQty,
@@ -551,7 +626,13 @@ public class ContinuationMachineCapacitySupport {
                     shift,
                     configPlusShiftType,
                     result.getScheduleType(),
-                    plannedRepairFixedQty);
+                    repairDay ? Integer.MAX_VALUE : plannedRepairFixedQty);
+            if (repairEnding != null && repairEnding.equals(usableEnd) && shiftMaxQty > 0) {
+                // 固定量解除后的残班仍需按连续完整周期校验，停机前后的零头不能合并。
+                shiftMaxQty = ShiftCapacityResolverUtil.resolvePlannedRepairEndingProduction(
+                        stops, cleaningWindowList, maintenanceWindowList,
+                        context, result, shift, control.getEffectiveStartTime(), usableEnd, shiftMaxQty).getQuantity();
+            }
             shiftMaxQty = ShiftProductionControlUtil.deductCapacityByControl(control, shiftMaxQty, mouldQty);
             rawShiftCapacityMap.put(shift.getShiftIndex(), Math.max(0, shiftMaxQty));
         }

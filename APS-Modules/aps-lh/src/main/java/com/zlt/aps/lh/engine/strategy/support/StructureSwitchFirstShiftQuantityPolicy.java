@@ -37,7 +37,8 @@ public final class StructureSwitchFirstShiftQuantityPolicy {
     }
 
     /**
-     * 读取本次切换在指定班次的上限，未配置或非供胚首班返回空。
+     * 读取当前班次的整车胎面条数限额。明确非等结果的切换从第一班起免除此项限额。
+     *
      * @param context 本批配置
      * @param source 同一有效结构切换来源
      * @param embryoCode 胎胚编码
@@ -48,6 +49,7 @@ public final class StructureSwitchFirstShiftQuantityPolicy {
             String embryoCode, LhShiftConfigVO shift) {
         if (!StructureSwitchSchedulingPolicy.isEnabled(context)
                 || Objects.isNull(source)
+                || Objects.equals(0, source.getIsWaitNotify())
                 || StructureTransferExemptionPolicy.isTransferStructure(context, source.getNextStructureName())
                 || Objects.isNull(source.getEarliestLhTime())
                 || Objects.isNull(shift) || StringUtils.isEmpty(embryoCode)

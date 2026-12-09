@@ -35,10 +35,6 @@ import java.util.Collections;
 @Slf4j
 public final class SkuEndingDeferredExpansionPolicy {
     /**
-     * 普通续作允许提前评估窗口后一天收尾的结构，不扩展更远期需求。
-     */
-    private static final int ENDING_LOOK_AHEAD_DAYS = 1;
-    /**
      * 只读消费余量入口，不调用会懒加载或同步数量账本的方法。
      */
     private static final TargetScheduleQtyResolver QUANTITY_READER = new TargetScheduleQtyResolver();
@@ -88,8 +84,8 @@ public final class SkuEndingDeferredExpansionPolicy {
             return decision;
         }
         LocalDate endingDate = context.getStructureMaxEndingDateMap().get(sku.getStructureName());
-        if (endingDate == null || endingDate.isAfter(
-                toDate(context.getWindowEndDate()).plusDays(ENDING_LOOK_AHEAD_DAYS))
+        Date deferredEnd = context.getEndingDeferredCapacitySnapshot().getStructureDeadlines().get(sku.getStructureName());
+        if (endingDate == null || deferredEnd == null
                 || isContinuousMonthBoundary(context, sku, endingDate)
                 || !context.getMonthPlanList().stream().filter(Objects::nonNull)
                 .anyMatch(plan -> sameSku(sku, plan.getMaterialCode(), plan.getProductStatus()))
@@ -100,9 +96,7 @@ public final class SkuEndingDeferredExpansionPolicy {
             return decision;
         }
         decision.setApplicable(true);
-        decision.setStructureEndingDate(endingDate);
-        // 收尾日期只决定准入，延期截止始终取窗口结束时间加配置天数，不随结构收尾后移。
-        Date deferredEnd = context.getEndingDeferredCapacitySnapshot().getDeferredEndTime();
+        decision.setStructureEndingDate(endingDate.plusDays(1));
         int remainingQty = resolveRemainingQty(context, sku);
         Map<String, LhScheduleResult> latestResults = resolveLatestMachineResults(context);
         StructureEndingContinuationState structureEnding = StructureEndingContinuationPolicy.state(context, sku);
@@ -369,7 +363,7 @@ public final class SkuEndingDeferredExpansionPolicy {
                     context.getFactoryCode(), context.getBatchNo(), toDate(context.getScheduleDate()), sku.getMaterialCode(),
                     sku.getProductStatus(), sku.getStructureName(), decision.getStructureEndingDate(),
                     context.getScheduleConfig().getSkuEndingDeferredExpansionDays(), snapshot.getWindowEndTime(),
-                    snapshot.getDeferredEndTime(),
+                    snapshot.getStructureDeadlines().get(sku.getStructureName()),
                     decision.getRemainingQty(), decision.getCommittedMachineCount(),
                     decision.getCommittedCapacityQty(), decision.getShortageQty(), decision.needsExpansion() ? 1 : 0,
                     resolveFirstProductionDate(context, sku));
@@ -441,7 +435,7 @@ public final class SkuEndingDeferredExpansionPolicy {
      * @param context 正式上下文
      * @param result 该运行侧最新生产段
      * @param evaluationDate 当前尝试业务日，之前未利用的产能不得再计入
-     * @param deferredEnd 窗口结束时间加延期天数的固定截止，不随结构收尾日期移动
+     * @param deferredEnd 本结构收尾业务日加参数天数后的末班结束时刻
      * @return 后续各班可完成量，数据缺失时为空
      */
     private static Map<Integer, Integer> resolveRemainingCapacity(LhScheduleContext context, LhScheduleResult result,

@@ -275,7 +275,8 @@ public class SharedMouldSubstitutionCoordinator {
             MouldResourceContext mouldResourceContext) {
         SkuScheduleDTO continuationSku = resolveSourceSku(
                 context, seedResult);
-        if (Objects.isNull(continuationSku)
+        // 超阈值的无计划余额只授予原机续作，不作为共用模具置换的迁移需求。
+        if (Objects.isNull(continuationSku) || continuationSku.isMountedSurplusContinuationOnly()
                 || StringUtils.equals(
                 MonthPlanDateResolver.buildMaterialStatusKey(
                         targetSku.getMaterialCode(), targetSku.getProductStatus()),

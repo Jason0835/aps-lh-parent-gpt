@@ -209,6 +209,15 @@ public final class ContinuationEndingMachineProfile {
     }
 
     /**
+     * 读取各运行侧共同绑定的维修收尾节点。
+     *
+     * @return 实际维修开始点，普通收尾时为空
+     */
+    public Date getPlannedRepairEndingTime() {
+        return rawProfiles.get(0).getPlannedRepairEndingTime();
+    }
+
+    /**
      * 判断节点是否为本物理机台正在联合复核的喷砂起点。
      *
      * @param node 候选交接时刻
@@ -656,6 +665,9 @@ public final class ContinuationEndingMachineProfile {
      * @param quantity 物理机台合计排量
      */
     public void writePlan(List<LhScheduleResult> proposed, int quantity) {
+        if (quantity > 0 && this.getPlannedRepairEndingTime() != null) {
+            proposed.forEach(result -> result.setPlannedRepairEndingTime(this.getPlannedRepairEndingTime()));
+        }
         int remaining = quantity;
         for (int position = 0; position < capacities.length; position++) {
             int allocated = Math.min(remaining, capacities[position]);

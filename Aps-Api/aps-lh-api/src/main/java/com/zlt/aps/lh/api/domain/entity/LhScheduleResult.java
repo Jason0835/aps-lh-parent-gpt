@@ -1312,6 +1312,14 @@ public class LhScheduleResult extends BaseEntity implements Serializable {
     private Date normalProductionStartTime;
 
     /**
+     * 多机台余量收尾中本运行侧绑定的计划性维修开始时刻，仅用作排程内部事实。
+     */
+    @JsonIgnore
+    @TableField(exist = false)
+    @EqualsAndHashCode.Exclude
+    private Date plannedRepairEndingTime;
+
+    /**
      * 本结果行首班含首检总量上限，只在运行期使用；单控整机预演按单侧折算，合计扣账时还原。
      */
     @JsonIgnore

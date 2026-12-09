@@ -60,7 +60,7 @@ public class PreviousAlternatePlanReleaseEvent implements Serializable {
     private PreviousAlternateExecutionPlan executionPlan;
 
     /**
-     * 跨日提前下机与本条历史计划冲突时，指定后料最早从原班结束后准备。
+     * 跨日提前下机与本条历史计划冲突时，指定后料最早从原计划班初申请准备。
      * 该时间独立于前料实际完工及物理释放，随事件进入预演和正式承接。
      */
     private Date crossDayPreparationStart;

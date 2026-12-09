@@ -152,14 +152,24 @@ public final class ContinuationSkuMatcher {
             }
             String materialCode = StringUtils.trim(source.getMaterialCode());
             String status = normalizeStatus(source.getProductStatus());
-            String exactKey = MonthPlanDateResolver.buildMaterialStatusKey(materialCode, status);
+            String exactKey = buildOnlineSkuKey(source);
             SkuScheduleDTO template = templates.get(exactKey);
             List<SkuScheduleDTO> candidates = pending.get(materialCode);
+            boolean actualOnlineSource = source == context.getMachineOnlineInfoMap().get(machineCode);
+            if (template != null && template.isMountedSurplusContinuationOnly() && !actualOnlineSource) {
+                template = null;
+            }
             SkuScheduleDTO matched = template;
             if (matched == null && candidates != null && !candidates.isEmpty()) {
                 matched = candidates.stream()
                         .filter(sku -> StringUtils.equals(status, StringUtils.trim(sku.getProductStatus())))
-                        .findFirst().orElse(allowFallback ? candidates.get(0) : null);
+                        .filter(sku -> actualOnlineSource || !sku.isMountedSurplusContinuationOnly())
+                        .findFirst().orElse(null);
+                if (matched == null && allowFallback) {
+                    // 只有真实MES同状态匹配才能使用窗口无计划的原机余量。
+                    matched = candidates.stream().filter(sku -> !sku.isMountedSurplusContinuationOnly())
+                            .findFirst().orElse(null);
+                }
             }
             if (staleMachines.contains(machineCode) && source == context.getMachineOnlineInfoMap().get(machineCode)) {
                 // 旧装机仅以精确身份核实在机清洗；历史派生前料仍由原来源规则匹配。
@@ -334,6 +344,17 @@ public final class ContinuationSkuMatcher {
         Set<String> moulds = LhMouldCodeUtil.splitMouldCode(online.getInMachineMouldCode());
         return moulds.size() == ShiftCapacityResolverUtil.resolveMachineMouldQty(machine)
                 && validator.isMouldGroupAllowed(context, material, moulds);
+    }
+
+    /**
+     * 构建 MES 在机物料与产品状态的精确匹配键。
+     *
+     * @param online MES 在机快照
+     * @return 去除物料编码和状态空白后的复合键
+     */
+    public static String buildOnlineSkuKey(LhMachineOnlineInfo online) {
+        return MonthPlanDateResolver.buildMaterialStatusKey(
+                StringUtils.trim(online.getMaterialCode()), normalizeStatus(online.getProductStatus()));
     }
 
     /**

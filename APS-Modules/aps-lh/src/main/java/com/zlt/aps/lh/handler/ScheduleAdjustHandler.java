@@ -297,6 +297,18 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         // 按结构归集SKU（key=结构名称，value=该结构下的SKU排程DTO列表）
         Map<String, List<SkuScheduleDTO>> structureSkuMap = new LinkedHashMap<>();
         List<SkuScheduleDTO> validScheduleSkuList = new ArrayList<>(monthPlanList.size());
+        Set<String> onlineSkuKeys = new HashSet<>();
+        context.getMachineOnlineInfoMap().forEach((machineCode, online) -> {
+            if (online != null && context.getMachineScheduleMap().containsKey(machineCode)
+                    && StringUtils.isNotBlank(online.getMaterialCode())) {
+                onlineSkuKeys.add(ContinuationSkuMatcher.buildOnlineSkuKey(online));
+            }
+        });
+        Set<String> historicalBeforeSkuKeys = context.getHistoricalBeforeMaterialCandidateMap().values().stream()
+                .map(online -> MonthPlanDateResolver.buildMaterialStatusKey(online.getMaterialCode(),
+                        online.getProductStatus()))
+                .collect(java.util.stream.Collectors.toSet());
+        int toleranceQty = SmallEndingSurplusSkipRule.resolveToleranceQty(context);
 
         for (FactoryMonthPlanProductionFinalResult plan : monthPlanList) {
             // 计算硫化余量：统一使用月计划、已完成量与有效上月超欠产量（含超产负值），不读取月余量表作为兜底。
@@ -325,7 +337,10 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
              * MES精确在机是续作身份的源头。当前月TOTAL_QTY=0只应阻断新增和提前生产，
              * 通过统一无计划门禁的在机物料不能被此总量路由清零，仍需由续作中心判定。
              */
-            boolean exactOnlineContinuation = this.isExactOnlineContinuationCandidate(context, dto);
+            String skuKey = MonthPlanDateResolver.buildMaterialStatusKey(StringUtils.trim(dto.getMaterialCode()),
+                    ContinuationSkuMatcher.normalizeStatus(dto.getProductStatus()));
+            boolean exactOnline = onlineSkuKeys.contains(skuKey);
+            boolean exactOnlineContinuation = exactOnline || historicalBeforeSkuKeys.contains(skuKey);
             /*
              * 目标量已经归零的纯历史欠产/收尾遗留SKU原本也不会进入续作或新增排产，
              * 退出前按公共顺序登记符合小余量或仅历史欠产规则的净余量，其余不生成“无目标量”未排记录。
@@ -380,10 +395,14 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
             /*
              * 窗口内无计划且无欠产余量时统一评估准入；固定提前范围内存在未来原始计划的
              * 正规新增SKU保留待排身份，只能由后续提前生产阶段竞争剩余资源。
-             * MES精确在机及已证明的历史前料也必须经过此门禁，不能借未来计划提前续作。
-             * 命中后仅退出待排池，保留MES和装机模具事实；停产收尾模式沿用独立规则。
+             * 真实在机且余量超过阈值时，窗口无计划也可保留原机续作。历史前料仍使用原准入。
+             * 命中未排时保留MES和装机模具事实；停产收尾模式沿用独立规则。
              */
-            if (!context.isStopProductionMode()) {
+            if (!context.isStopProductionMode() && exactOnline && dto.getSurplusQty() > toleranceQty
+                    && PendingSkuUnscheduledRule.requiresNoOverdueSurplusAdmission(context, dto)) {
+                dto.setMountedSurplusContinuationOnly(true);
+            }
+            if (!context.isStopProductionMode() && !dto.isMountedSurplusContinuationOnly()) {
                 LhUnscheduledResult noOverdueSurplusResult =
                         PendingSkuUnscheduledRule.evaluateNoOverdueSurplusAdmission(
                                 context, dto, exactOnlineContinuation);
@@ -563,48 +582,6 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
                     && Objects.isNull(PendingSkuUnscheduledRule.evaluateContinuousTrialDailyPlanAdmission(context, candidate))
                     && this.getTargetScheduleQtyResolver().hasContinuationWindowCapacity(context, candidate, entry.getKey());
         });
-    }
-
-    /**
-     * 判断SKU是否具有可排机台上的精确续作来源，包含已证明的T日历史前料候选。
-     * <p>物料和状态必须精确匹配；候选仅保护准入，真实收尾需求随后单独确认。</p>
-     *
-     * @param context 排程上下文
-     * @param sku     待归集SKU
-     * @return true-MES精确在机且机台可参与排程；false-继续按新增/提前生产路由判断
-     */
-    private boolean isExactOnlineContinuationCandidate(LhScheduleContext context, SkuScheduleDTO sku) {
-        if (Objects.isNull(context) || Objects.isNull(sku)
-                || StringUtils.isEmpty(sku.getMaterialCode())
-                || CollectionUtils.isEmpty(context.getMachineScheduleMap())
-                || CollectionUtils.isEmpty(context.getMachineOnlineInfoMap())) {
-            return false;
-        }
-        String materialCode = StringUtils.trim(sku.getMaterialCode());
-        String skuKey = MonthPlanDateResolver.buildMaterialStatusKey(
-                materialCode, normalizeOnlineProductStatus(sku.getProductStatus()));
-        boolean historicalBeforeCandidate = context.getHistoricalBeforeMaterialCandidateMap().values().stream()
-                .anyMatch(source -> StringUtils.equals(skuKey, MonthPlanDateResolver.buildMaterialStatusKey(
-                        source.getMaterialCode(), source.getProductStatus())));
-        if (historicalBeforeCandidate) {
-            return true;
-        }
-        for (Map.Entry<String, LhMachineOnlineInfo> entry : context.getMachineOnlineInfoMap().entrySet()) {
-            LhMachineOnlineInfo onlineInfo = entry.getValue();
-            if (Objects.isNull(onlineInfo)
-                    || !context.getMachineScheduleMap().containsKey(entry.getKey())
-                    || StringUtils.isEmpty(onlineInfo.getMaterialCode())) {
-                continue;
-            }
-            String onlineMaterialCode = StringUtils.trim(onlineInfo.getMaterialCode());
-            String onlineKey = MonthPlanDateResolver.buildMaterialStatusKey(
-                    onlineMaterialCode, normalizeOnlineProductStatus(onlineInfo.getProductStatus()));
-            // 历史交替由续作时间边界统一截断，识别阶段保留真实在机来源及下机前产能。
-            if (StringUtils.equals(skuKey, onlineKey)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -2677,6 +2654,7 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         List<SkuScheduleDTO> newSpecSkuList = new ArrayList<>();
         List<SkuScheduleDTO> blockedDailyPlanSkuList = new ArrayList<SkuScheduleDTO>(8);
         List<SkuScheduleDTO> excludedLegacySkuList = new ArrayList<SkuScheduleDTO>(8);
+        List<SkuScheduleDTO> blockedMountedSkuList = new ArrayList<>();
         historicalBeforeMaterialContinuationService.activate(context);
         this.assignContinuousSkus(context, continuousSkuList);
         // 保留原机来源引用，仅供准入结束后处理库存无人承接的混合余量组，不新增排产身份。
@@ -2717,6 +2695,14 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         for (List<SkuScheduleDTO> skuList : context.getStructureSkuMap().values()) {
             for (SkuScheduleDTO sku : skuList) {
                 if (StringUtils.equals(ScheduleTypeEnum.CONTINUOUS.getCode(), sku.getScheduleType())) {
+                    continue;
+                }
+                // 归集只保留原机候选。正式匹配失败时恢复原未排口径，避免进入普通新增待排池。
+                if (sku.isMountedSurplusContinuationOnly()) {
+                    LhUnscheduledResult result =
+                            PendingSkuUnscheduledRule.evaluateNoOverdueSurplusAdmission(context, sku, true);
+                    unscheduledResultCollector.add(context, sku, result);
+                    blockedMountedSkuList.add(sku);
                     continue;
                 }
                 /*
@@ -2774,6 +2760,9 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         }
 
         // 遍历完成后统一清理，避免修改正在遍历的结构SKU集合。
+        for (SkuScheduleDTO blockedSku : blockedMountedSkuList) {
+            cleanupBlockedSku(context, blockedSku, PendingSkuUnscheduledRule.NO_OVERDUE_SURPLUS_UNSCHEDULED_REASON);
+        }
         for (SkuScheduleDTO blockedSku : blockedDailyPlanSkuList) {
             cleanupBlockedSku(context, blockedSku,
                     PendingSkuUnscheduledRule.DAILY_PLAN_ADMISSION_UNSCHEDULED_REASON);
@@ -2956,7 +2945,8 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
             LocalDate productionDate) {
         List<SkuScheduleDTO> shortageSkuList = new ArrayList<SkuScheduleDTO>(2);
         for (SkuScheduleDTO sku : retainedSkuList) {
-            if (!lhDailyMouldCalcService.hasRequiredMachineCount(
+            // 仅原机续作的模板不能作为同物料跨状态补位的目标。
+            if (sku.isMountedSurplusContinuationOnly() || !lhDailyMouldCalcService.hasRequiredMachineCount(
                     context, sku.getMaterialCode(), sku.getProductStatus(), productionDate)) {
                 continue;
             }
@@ -3613,6 +3603,7 @@ public class ScheduleAdjustHandler extends AbsScheduleStepHandler {
         copy.setSurplusQty(source.getSurplusQty());
         // 续作副本沿用源SKU的欠产余量标识，确保续作试制准入按同一口径判定。
         copy.setOverdueSurplusFlag(source.isOverdueSurplusFlag());
+        copy.setMountedSurplusContinuationOnly(source.isMountedSurplusContinuationOnly());
         copy.setWindowPlanQty(source.getWindowPlanQty());
         // 续作副本沿用S4.3固化的原始窗口DAY_N，确保试制、量试续作准入不受收尾目标量抬高影响。
         copy.setOriginalWindowPlanQty(source.getOriginalWindowPlanQty());

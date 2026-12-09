@@ -301,6 +301,15 @@ public class LhScheduleContext {
     }
 
     /**
+     * 读取装载时的实际停机计划，供续作冻结尚未经过收尾豁免的维修节点。
+     *
+     * @return 实际停机计划的只读视图
+     */
+    public List<MdmDevicePlanShut> readActualDevicePlanShuts() {
+        return java.util.Collections.unmodifiableList(devicePlanShutList);
+    }
+
+    /**
      * 接收独立维修运行态，属性复制和隔离排程不得共享可变来源及事件。
      *
      * @param state 待复制的维修事实和迁移进度

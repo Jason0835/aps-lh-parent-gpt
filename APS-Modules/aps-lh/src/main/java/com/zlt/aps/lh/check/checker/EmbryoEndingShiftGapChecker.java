@@ -17,9 +17,11 @@ import org.springframework.stereotype.Component;
 import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 检查项4：成型/硫化收尾班差检查（提示级）。
@@ -33,7 +35,10 @@ import java.util.Map;
  *   <li><b>成型收尾</b>：只取已排程收尾（{@code SHIFT_SOURCE=1}），预测班（{@code SHIFT_SOURCE=2}，窗口外最多 4 班推算）
  *       不参与班差；成型尚未实排收尾时整条跳过；</li>
  *   <li><b>窗口外</b>：成型实排收尾落在硫化窗口之外时，不再折算「班差」，单独提示窗口未覆盖；</li>
- *   <li><b>比较</b>：两侧均换算为绝对班序号后比较，差值 &gt; 阈值（2）记异常。</li>
+ *   <li><b>比较</b>：两侧均换算为绝对班序号后比较，差值 &gt; 阈值（2）记异常；</li>
+ *   <li><b>胎胚收尾可解释</b>：硫化结果行 {@code IS_EMBRYO_ENDING=1}（成型本批已收尾、硫化侧标胎胚收尾）时，
+ *       班差/出窗仍落库供排查，但明细标记 {@code embryoEnding=true} 并由系统直接置为已了解；
+ *       前端侧栏按同字段隐藏，与「成型未排产」可解释异常一致。</li>
  * </ul>
  *
  * <p>绝对班序号 = 归属日 epochDay × 3 + 班型序（夜0/早1/中2）。硫化班按 classN 的物理开始时刻判定班型：
@@ -61,6 +66,9 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
 
     /** 收尾标记值 */
     private static final String END_FLAG_YES = "1";
+
+    /** 胎胚收尾标识：是（IS_EMBRYO_ENDING=1） */
+    private static final String EMBRYO_ENDING_YES = "1";
 
     /** 成型班次来源：已排程（预测班不参与班差） */
     private static final String SHIFT_SOURCE_SCHEDULED = "1";
@@ -122,6 +130,8 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
         if (lhEndingOrders.isEmpty()) {
             return abnormalList;
         }
+        // 硫化行 IS_EMBRYO_ENDING=1 的胎胚：班差/出窗属可解释异常，前端隐藏且自动已了解
+        Set<String> embryoEndingCodes = this.resolveEmbryoEndingCodes(context);
         // 3. 成型侧：只认已排程收尾
         Map<String, ShiftOrder> cxEndingOrders = this.resolveCxEndingOrders(context.getCxEndingShiftList());
         for (Map.Entry<String, ShiftOrder> entry : lhEndingOrders.entrySet()) {
@@ -132,10 +142,12 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
                 continue;
             }
             ShiftOrder lhOrder = entry.getValue();
+            boolean embryoEnding = embryoEndingCodes.contains(embryoCode);
             // 4a. 成型收尾落在硫化窗口之外：不折算班差，改为提示窗口未覆盖
             if (cxOrder.getAbsoluteOrder() < window.getStartOrder()
                     || cxOrder.getAbsoluteOrder() > window.getEndOrder()) {
-                abnormalList.add(this.buildOutOfWindowRecord(embryoCode, cxOrder, lhOrder, window));
+                abnormalList.add(this.buildOutOfWindowRecord(
+                        embryoCode, cxOrder, lhOrder, window, embryoEnding));
                 continue;
             }
             // 4b. 窗口内比较绝对班序号差
@@ -143,7 +155,7 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
             if (gap <= GAP_THRESHOLD) {
                 continue;
             }
-            abnormalList.add(this.buildGapRecord(embryoCode, cxOrder, lhOrder, gap, window));
+            abnormalList.add(this.buildGapRecord(embryoCode, cxOrder, lhOrder, gap, window, embryoEnding));
         }
         return abnormalList;
     }
@@ -272,6 +284,29 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
     }
 
     /**
+     * 收集硫化结果中已标胎胚收尾（IS_EMBRYO_ENDING=1）的胎胚编码。
+     *
+     * @param context 校验上下文
+     * @return 胎胚编码集合
+     */
+    private Set<String> resolveEmbryoEndingCodes(LhScheduleCheckContext context) {
+        Set<String> embryoEndingCodes = new HashSet<>(16);
+        for (LhScheduleResult result : context.getResults()) {
+            if (result == null) {
+                continue;
+            }
+            String embryoCode = StringUtils.trimToNull(result.getEmbryoCode());
+            if (embryoCode == null) {
+                continue;
+            }
+            if (EMBRYO_ENDING_YES.equals(StringUtils.trimToEmpty(result.getIsEmbryoEnding()))) {
+                embryoEndingCodes.add(embryoCode);
+            }
+        }
+        return embryoEndingCodes;
+    }
+
+    /**
      * 构建班差异常记录。
      *
      * @param embryoCode 胎胚编码
@@ -279,10 +314,11 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
      * @param lhOrder 硫化收尾班
      * @param gap 绝对班序号差
      * @param window 排程窗口
+     * @param embryoEnding 硫化侧是否已标胎胚收尾（可解释异常）
      * @return 异常记录
      */
     private LhScheduleCheckResult buildGapRecord(String embryoCode, ShiftOrder cxOrder, ShiftOrder lhOrder,
-                                                 long gap, ShiftWindow window) {
+                                                 long gap, ShiftWindow window, boolean embryoEnding) {
         LhScheduleCheckResult abnormal = new LhScheduleCheckResult();
         abnormal.setCheckCode(this.getCode());
         abnormal.setDimensionKey(embryoCode);
@@ -291,7 +327,8 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
                 this.formatShiftLabel(lhOrder.getStartTime(), true, lhOrder.getShiftIndex()),
                 String.valueOf(gap), this.formatDayCount(gap)));
         abnormal.setDetailJson(JSONUtil.toJsonStr(
-                this.buildDetail(cxOrder, lhOrder, gap, window, false)));
+                this.buildDetail(cxOrder, lhOrder, gap, window, false, embryoEnding)));
+        this.applyEmbryoEndingAcknowledge(abnormal, embryoEnding);
         return abnormal;
     }
 
@@ -302,10 +339,12 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
      * @param cxOrder 成型收尾班
      * @param lhOrder 硫化收尾班
      * @param window 排程窗口
+     * @param embryoEnding 硫化侧是否已标胎胚收尾（可解释异常）
      * @return 异常记录
      */
     private LhScheduleCheckResult buildOutOfWindowRecord(String embryoCode, ShiftOrder cxOrder,
-                                                         ShiftOrder lhOrder, ShiftWindow window) {
+                                                         ShiftOrder lhOrder, ShiftWindow window,
+                                                         boolean embryoEnding) {
         LhScheduleCheckResult abnormal = new LhScheduleCheckResult();
         abnormal.setCheckCode(this.getCode());
         abnormal.setDimensionKey(embryoCode);
@@ -315,8 +354,21 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
                 this.formatShiftLabel(window.getEndTime(), false, 0)));
         abnormal.setDetailJson(JSONUtil.toJsonStr(
                 this.buildDetail(cxOrder, lhOrder, Math.abs(lhOrder.getAbsoluteOrder() - cxOrder.getAbsoluteOrder()),
-                        window, true)));
+                        window, true, embryoEnding)));
+        this.applyEmbryoEndingAcknowledge(abnormal, embryoEnding);
         return abnormal;
+    }
+
+    /**
+     * 胎胚收尾可解释异常：系统直接置已了解，避免阻塞发布/导出。
+     *
+     * @param abnormal 异常记录
+     * @param embryoEnding 是否胎胚收尾可解释
+     */
+    private void applyEmbryoEndingAcknowledge(LhScheduleCheckResult abnormal, boolean embryoEnding) {
+        if (embryoEnding) {
+            abnormal.setAcknowledged(LhScheduleCheckResult.ACKNOWLEDGED_YES);
+        }
     }
 
     /**
@@ -327,11 +379,12 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
      * @param gap 绝对班序号差
      * @param window 排程窗口
      * @param outOfWindow 是否窗口外
+     * @param embryoEnding 硫化侧是否已标胎胚收尾
      * @return 明细键值对
      */
     private Map<String, Object> buildDetail(ShiftOrder cxOrder, ShiftOrder lhOrder, long gap,
-                                            ShiftWindow window, boolean outOfWindow) {
-        Map<String, Object> detail = new LinkedHashMap<>(12);
+                                            ShiftWindow window, boolean outOfWindow, boolean embryoEnding) {
+        Map<String, Object> detail = new LinkedHashMap<>(16);
         detail.put("cxAbsoluteOrder", cxOrder.getAbsoluteOrder());
         detail.put("cxStartTime", this.formatTime(cxOrder));
         detail.put("lhAbsoluteOrder", lhOrder.getAbsoluteOrder());
@@ -339,6 +392,7 @@ public class EmbryoEndingShiftGapChecker implements LhScheduleChecker {
         detail.put("lhStartTime", this.formatTime(lhOrder));
         detail.put("gap", gap);
         detail.put("outOfWindow", outOfWindow);
+        detail.put("embryoEnding", embryoEnding);
         if (window != null) {
             detail.put("windowStartOrder", window.getStartOrder());
             detail.put("windowEndOrder", window.getEndOrder());

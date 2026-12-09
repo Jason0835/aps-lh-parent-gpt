@@ -40,4 +40,13 @@ public class LhScheduleRequestDTO {
      * （老批独有结构保留），两批并集给出更远的班次预测覆盖，供硫化拿到更未来一段时间的胎胚可供时间。</p>
      */
     private String updateStructureLhTime;
+
+    /**
+     * 是否跳过本次硫化成功后的结果合理性校验 0-否、1-是，缺省 0。
+     *
+     * <p>前端多段编排（硫化→成型→再硫化→再成型等）时，中间各次硫化传 1，避免在成型尚未跑完时
+     * 落库「成型未排产」等误报；整条勾选流程全部结束后由前端调用 {@code /scheduleCheck/rerun}
+     * 做一次终态校验。单次硫化（未编排）保持缺省 0，仍在硫化成功后立即校验。</p>
+     */
+    private String skipScheduleCheck;
 }

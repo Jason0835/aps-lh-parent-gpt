@@ -227,6 +227,65 @@ public class ContinuationRemainderFinishScheduleService {
     }
 
     /**
+     * 先为维修机台保留截至实际维修开始的生产前缀，再交给普通节点分配余量。
+     *
+     * @param machines 与原结果对应的容量画像
+     * @param shifts 完整有效班次
+     * @param remainQty 本组可消费预算
+     * @param shiftQty 标准班产
+     * @param dateOffset 未命中维修时的收尾日
+     * @return 同一机台顺序的分配和实际缺口
+     */
+    public ContinuationFinishScheduleResult calculateWithPlannedRepairEndings(
+            List<ContinuationEndingMachineProfile> machines, List<LhShiftConfigVO> shifts,
+            int remainQty, int shiftQty, int dateOffset) {
+        List<ContinuationEndingMachineProfile> fixed = machines.stream()
+                .filter(profile -> profile.getPlannedRepairEndingTime() != null)
+                .sorted(Comparator.comparing(ContinuationEndingMachineProfile::getPlannedRepairEndingTime))
+                .collect(Collectors.toList());
+        if (fixed.isEmpty()) {
+            return this.calculate(machines, shifts, remainQty, shiftQty, dateOffset);
+        }
+        Map<ContinuationEndingMachineProfile, ContinuationMachineFinishPlan> byMachine = new java.util.IdentityHashMap<>();
+        Date[] deadlines = new Date[fixed.size()];
+        int[] quantities = new int[fixed.size()];
+        int remaining = remainQty;
+        for (int position = 0; position < fixed.size(); position++) {
+            ContinuationEndingMachineProfile profile = fixed.get(position);
+            deadlines[position] = profile.getPlannedRepairEndingTime();
+            // 画像已截到维修开始且已复核物理占用，无需再次扫描停机计划。
+            quantities[position] = profile.floorQuantity(remaining);
+            remaining -= quantities[position];
+        }
+        ContinuationFinishScheduleResult fixedPlan = this.buildResult(fixed, shifts, quantities,
+                quantities, quantities, deadlines, remainQty - remaining, null);
+        List<ContinuationEndingMachineProfile> peers = machines.stream()
+                .filter(profile -> profile.getPlannedRepairEndingTime() == null).collect(Collectors.toList());
+        ContinuationFinishScheduleResult result = new ContinuationFinishScheduleResult();
+        result.setRemainingQty(remaining);
+        if (!peers.isEmpty()) {
+            result = this.calculate(peers, shifts, remaining, shiftQty,
+                    this.resolveCapacityDateOffset(peers, shifts, remaining));
+            for (int position = 0; position < peers.size(); position++) {
+                byMachine.put(peers.get(position), result.getMachinePlans().get(position));
+            }
+        }
+        for (int position = 0; position < fixed.size(); position++) {
+            ContinuationMachineFinishPlan plan = fixedPlan.getMachinePlans().get(position);
+            plan.setFinishState(result.getRemainingQty() == 0
+                    ? ContinuationMachineFinishPlan.FinishState.SURPLUS_COMPLETED
+                    : ContinuationMachineFinishPlan.FinishState.FORCED_RELEASE);
+            if (plan.getPlanQty() > 0) {
+                // 完工和下机是两个时点。尾数不足完整周期时，保留到真实维修边界交机。
+                plan.setOfflineTime(deadlines[position]);
+            }
+            byMachine.put(fixed.get(position), plan);
+        }
+        result.setMachinePlans(machines.stream().map(byMachine::get).collect(Collectors.toList()));
+        return result;
+    }
+
+    /**
      * 先为精确历史指定机台保留交替前的合法生产前缀，再由其余原机按既有节点规则消化余量。
      * 单台普通原机可在历史班内完整收尾；其余固定机台不参与角色交换，设备及单控边界仍优先。
      *

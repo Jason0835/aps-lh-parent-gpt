@@ -20,6 +20,9 @@ import com.zlt.aps.mdm.api.domain.entity.MdmWorkCalendar;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import javax.annotation.Resource;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -74,10 +77,15 @@ public class EndingDeferredCapacityLoader {
         if (source.getScheduleWindowShifts().isEmpty()) {
             return;
         }
-        List<LhShiftConfigVO> shifts = this.buildProjectionShifts(source);
+        EndingDeferredCapacitySnapshot snapshot = new EndingDeferredCapacitySnapshot();
+        List<LhShiftConfigVO> shifts = this.buildProjectionShifts(source, snapshot);
+        if (snapshot.getStructureDeadlines().isEmpty()) {
+            source.setEndingDeferredCapacitySnapshot(null);
+            return;
+        }
         LhScheduleContext projection = this.createProjectionContext(source, shifts);
         Date lookupStart = LhScheduleTimeUtil.addDays(source.getScheduleDate(), -1);
-        Date lookupEnd = shifts.get(shifts.size() - 1).getShiftEndDateTime();
+        Date lookupEnd = snapshot.getDeferredEndTime();
         List<MdmWorkCalendar> calendars = workCalendarMapper.selectList(new LambdaQueryWrapper<MdmWorkCalendar>()
                 .eq(MdmWorkCalendar::getFactoryCode, source.getFactoryCode())
                 .eq(MdmWorkCalendar::getProcCode, LhScheduleConstant.PROC_CODE_LH)
@@ -93,10 +101,6 @@ public class EndingDeferredCapacityLoader {
         projection.getMachineScheduleMap().forEach((machineCode, machine) -> machine.setCleaningWindowList(
                 new ArrayList<MachineCleaningWindowDTO>(cleaning.getOrDefault(machineCode, new ArrayList<>()))));
         productionShutdownStrategy.prepareOpenStopContext(projection);
-        EndingDeferredCapacitySnapshot snapshot = new EndingDeferredCapacitySnapshot();
-        snapshot.setWindowEndTime(source.getScheduleWindowShifts().stream().map(LhShiftConfigVO::getShiftEndDateTime)
-                .max(Date::compareTo).get());
-        snapshot.setDeferredEndTime(lookupEnd);
         snapshot.setCapacityContext(projection);
         source.setEndingDeferredCapacitySnapshot(snapshot);
         if (log.isInfoEnabled()) {
@@ -108,19 +112,37 @@ public class EndingDeferredCapacityLoader {
     }
 
     /**
-     * 复用窗口末业务日的工厂班次模板，顺延X天生成独立计算槽位，不增加结果字段。
+     * 按临近收尾结构分别冻结截止时刻，并一次生成覆盖最晚截止的预测班次。
      *
      * @param source 正式班次窗口
+     * @param snapshot 保存正式窗口边界、各结构截止及预测上界的批次快照
      * @return 正式模板副本及延期班次，序号只用于隔离容量图
      */
-    List<LhShiftConfigVO> buildProjectionShifts(LhScheduleContext source) {
+    List<LhShiftConfigVO> buildProjectionShifts(LhScheduleContext source, EndingDeferredCapacitySnapshot snapshot) {
         List<LhShiftConfigVO> shifts = source.getScheduleWindowShifts().stream()
                 .map(shift -> BeanUtil.copyProperties(shift, LhShiftConfigVO.class)).collect(Collectors.toList());
         Date lastWorkDate = shifts.stream().map(LhShiftConfigVO::getWorkDate).max(Date::compareTo).get();
         List<LhShiftConfigVO> templates = shifts.stream().filter(shift -> Objects.equals(lastWorkDate, shift.getWorkDate()))
                 .sorted(Comparator.comparing(LhShiftConfigVO::getShiftStartDateTime)).collect(Collectors.toList());
         int index = shifts.stream().mapToInt(LhShiftConfigVO::getShiftIndex).max().getAsInt();
-        for (int day = 1; day <= source.getScheduleConfig().getSkuEndingDeferredExpansionDays(); day++) {
+        Date windowEnd = templates.get(templates.size() - 1).getShiftEndDateTime();
+        snapshot.setWindowEndTime(windowEnd);
+        LocalDate windowEndDay = lastWorkDate.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        int delayDays = source.getScheduleConfig().getSkuEndingDeferredExpansionDays();
+        int projectionDays = 0;
+        for (Map.Entry<String, LocalDate> entry : source.getStructureMaxEndingDateMap().entrySet()) {
+            LocalDate lastPlanDay = entry.getValue();
+            // 准入沿用结构最后占用日；次日才是结构切换、允许硫化收尾的业务日。
+            if (lastPlanDay == null || lastPlanDay.isAfter(windowEndDay.plusDays(1))) {
+                continue;
+            }
+            LocalDate deadlineDay = lastPlanDay.plusDays(1).plusDays(delayDays);
+            int offset = Math.toIntExact(ChronoUnit.DAYS.between(windowEndDay, deadlineDay));
+            snapshot.getStructureDeadlines().put(entry.getKey(), LhScheduleTimeUtil.addDays(windowEnd, offset));
+            projectionDays = Math.max(projectionDays, offset);
+        }
+        snapshot.setDeferredEndTime(LhScheduleTimeUtil.addDays(windowEnd, projectionDays));
+        for (int day = 1; day <= projectionDays; day++) {
             for (LhShiftConfigVO template : templates) {
                 LhShiftConfigVO shift = BeanUtil.copyProperties(template, LhShiftConfigVO.class);
                 shift.setShiftIndex(++index);

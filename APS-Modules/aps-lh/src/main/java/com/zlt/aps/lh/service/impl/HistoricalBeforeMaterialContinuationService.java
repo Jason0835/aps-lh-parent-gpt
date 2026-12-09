@@ -223,6 +223,10 @@ public class HistoricalBeforeMaterialContinuationService {
                 return;
             }
             SkuScheduleDTO sku = matches.get(0);
+            // 窗口无计划的原机余量资格只来自真实在机，不能激活历史前料。
+            if (sku.isMountedSurplusContinuationOnly()) {
+                return;
+            }
             if (!this.hasContinuationDemand(context, sku)) {
                 this.traceSelection(context, skuKey, -1, Collections.emptySet(), "无硫化余量且无胎胚收尾库存");
                 return;

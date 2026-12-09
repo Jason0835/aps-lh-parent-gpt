@@ -240,9 +240,10 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
                     context.getFactoryCode(), response.getBatchNo(), response.isSuccess(),
                     response.getScheduleResultCount(), response.getUnscheduledCount(), response.getMouldChangePlanCount(),
                     response.getCostSeconds());
-            // 排程成功后同步触发结果合理性校验（幂等替换，最后一次即终态），异常不阻断排程返回
-            // 校验键必须与排程结果落库日期一致：结果行按 scheduleTargetDate 写入，页面也按该日期查询
-            if (response.isSuccess()) {
+            // 排程成功后同步触发结果合理性校验（幂等替换），异常不阻断排程返回。
+            // 校验键必须与排程结果落库日期一致：结果行按 scheduleTargetDate 写入，页面也按该日期查询。
+            // 前端多段编排时可传 skipScheduleCheck=1，由编排终点统一 rerun，避免中间态误报成型未排产。
+            if (response.isSuccess() && !this.isSkipScheduleCheck(request)) {
                 this.triggerScheduleCheck(context.getFactoryCode(), context.getScheduleTargetDate(),
                         LhScheduleCheckResult.TRIGGER_TYPE_SCHEDULE);
             }
@@ -334,6 +335,16 @@ public class LhScheduleServiceImpl extends AbstractDocService<LhScheduleResult> 
             log.error("触发硫化排程结果校验失败, factoryCode={}, scheduleDate={}, triggerType={}",
                     factoryCode, LhScheduleTimeUtil.formatDate(scheduleDate), triggerType, e);
         }
+    }
+
+    /**
+     * 是否跳过本次排程成功后的结果合理性校验。
+     *
+     * @param request 排程请求
+     * @return true-跳过（由前端编排终点统一 rerun）
+     */
+    private boolean isSkipScheduleCheck(LhScheduleRequestDTO request) {
+        return request != null && "1".equals(StringUtils.trimToEmpty(request.getSkipScheduleCheck()));
     }
 
     @Override

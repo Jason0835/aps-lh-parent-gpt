@@ -157,7 +157,7 @@ public final class LhRepairEndingDeferralPolicy {
             Date start = first > 0 ? ShiftFieldUtil.getShiftStartTime(result, first) : null;
             results.add(Arrays.asList(result.getLhMachineCode(), result.getMaterialCode(), result.getProductStatus(),
                     result.getMouldSurplusQty(), ShiftFieldUtil.resolveScheduledQty(result), millis(start),
-                    millis(result.getSpecEndTime()), result.getIsEmbryoEnding(),
+                    millis(result.getSpecEndTime()), millis(result.getPlannedRepairEndingTime()), result.getIsEmbryoEnding(),
                     result.getIsChangeMould(), result.getIsTypeBlock()));
             if (start != null && result.getSpecEndTime() != null && repairs.stream().anyMatch(plan ->
                     samePhysical(plan.getMachineCode(), result.getLhMachineCode())
@@ -287,21 +287,48 @@ public final class LhRepairEndingDeferralPolicy {
     }
 
     /**
-     * 为续作收尾组打开扣05前的独立试算，其他设备约束保持原位。
+     * 为无需绑定维修节点的续作组打开既有维修豁免试算。
+     *
+     * @param context 当前上下文
+     * @param group 收尾组
+     * @return 自动恢复的试算作用域
+     */
+    public static Scope openContinuationScope(LhScheduleContext context, ContinuationRemainderFinishGroup group) {
+        return openContinuationScope(context, group, Collections.emptyMap());
+    }
+
+    /**
+     * 为续作组打开独立维修试算，绑定下机节点的维修保留在容量视图。
      * 正式提交前必须按真实分配恢复未能证明完整收尾的维修来源。
      *
      * @param context 本轮上下文
      * @param group 已冻结目标和原机身份的收尾组
+     * @param repairEndings 已冻结且须保留维修的物理机台节点
      * @return 自动恢复外层视图的试算作用域
      */
-    public static Scope openContinuationScope(LhScheduleContext context, ContinuationRemainderFinishGroup group) {
+    public static Scope openContinuationScope(LhScheduleContext context, ContinuationRemainderFinishGroup group,
+            Map<String, Date> repairEndings) {
         List<MdmDevicePlanShut> original = context.getDevicePlanShutList();
+        if (!repairEndings.isEmpty()) {
+            // 初排结果可能已触发旧豁免，取回对应机台的实际05。
+            Set<MdmDevicePlanShut> actual = new LinkedHashSet<>(original);
+            context.readActualDevicePlanShuts().stream().filter(LhRepairEndingDeferralPolicy::isRepair)
+                    .filter(plan -> repairEndings.containsKey(
+                            LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getMachineCode())))
+                    .forEach(actual::add);
+            original = new ArrayList<>(actual);
+        }
         Set<String> machines = group.getParticipatingResults().stream()
                 .map(result -> LhSingleControlMachineUtil.resolvePhysicalMachineCode(result.getLhMachineCode()))
                 .collect(Collectors.toSet());
         List<MdmDevicePlanShut> projected = original.stream()
-                .filter(plan -> !isRepair(plan) || !machines.contains(
-                        LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getMachineCode())))
+                .filter(plan -> {
+                    if (!isRepair(plan)) {
+                        return true;
+                    }
+                    String physical = LhSingleControlMachineUtil.resolvePhysicalMachineCode(plan.getMachineCode());
+                    return !machines.contains(physical) || repairEndings.containsKey(physical);
+                })
                 .collect(Collectors.toList());
         return new Scope(context, projected, original);
     }
@@ -550,6 +577,7 @@ public final class LhRepairEndingDeferralPolicy {
         List<LhScheduleResult> occupying = context.getScheduleResultList().stream()
                 .filter(result -> samePhysical(result.getLhMachineCode(), plan.getMachineCode()))
                 .filter(result -> result.getSpecEndTime() != null)
+                .filter(result -> !plan.getBeginDate().equals(result.getPlannedRepairEndingTime()))
                 .filter(result -> fixedBoundary
                         ? LhPlannedRepairAdmissionPolicy.shouldSkip(plan,
                                 isInMachineAtBoundary(context, result, plan), result.getSpecEndTime())
