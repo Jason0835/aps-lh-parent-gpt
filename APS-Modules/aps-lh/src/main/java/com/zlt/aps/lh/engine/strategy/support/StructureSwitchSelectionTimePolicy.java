@@ -162,7 +162,8 @@ public final class StructureSwitchSelectionTimePolicy {
         // 使用冻结的原班次坐标，隔离班次9不能因只保留两个槽位而被误判为第二班。
         int offset = (int) shifts.stream().filter(item -> !item.getShiftStartDateTime().before(firstShiftStart)
                 && item.getShiftStartDateTime().before(shift.getShiftStartDateTime())).count();
-        int offsetHours = resolveOffsetHours(source.getIsWaitNotify(), offset);
+        // 仅第二班将供胚比较时刻延后八小时，等结果第三班恢复按原始供胚时间准入。
+        int offsetHours = offset == 1 ? SHIFT_OFFSET_HOURS : 0;
         BigDecimal threshold = Objects.nonNull(context.getScheduleConfig())
                 ? context.getScheduleConfig().getMachineSkuEmbryoMaxWaitHours()
                 : LhScheduleConstant.MACHINE_SKU_EMBRYO_MAX_WAIT_HOURS;
@@ -194,17 +195,4 @@ public final class StructureSwitchSelectionTimePolicy {
                 threshold.stripTrailingZeros().toPlainString());
     }
 
-    /**
-     * 仅为已明确的第二、第三班增加偏移，其他班次仍执行原始供胚时间差门禁。
-     *
-     * @param waitNotify 是否等结果
-     * @param shiftOffset 相对结构实际首班的连续班次偏移
-     * @return 比较用小时偏移，不改变生产时间轴
-     */
-    static int resolveOffsetHours(Integer waitNotify, int shiftOffset) {
-        if (shiftOffset == 1 || (shiftOffset == 2 && Objects.equals(1, waitNotify))) {
-            return shiftOffset * SHIFT_OFFSET_HOURS;
-        }
-        return 0;
-    }
 }

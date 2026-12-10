@@ -1,5 +1,6 @@
 package com.zlt.aps.lh.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.zlt.aps.lh.api.constant.LhScheduleConstant;
 import com.zlt.aps.lh.api.constant.LhScheduleParamConstant;
 import com.zlt.aps.lh.api.domain.dto.CleaningScheduleDateFillItem;
@@ -90,11 +91,7 @@ public class LhDeviceStopPlanScheduleService {
                 // 未执行维修不得清空旧日期，兼容调用方的空日期也不触发数据库更新。
                 continue;
             }
-            MdmDevicePlanShut update = new MdmDevicePlanShut();
-            update.setId(entry.getKey());
-            update.setScheduleDate(entry.getValue());
-            // 仅更新来源日期，更新条数异常只记录应用日志，不把校验升级为排程中断。
-            int affectedRows = mdmDevicePlanShutMapper.updateById(update);
+            int affectedRows = this.updateScheduleDate(entry.getKey(), entry.getValue());
             if (affectedRows != 1) {
                 log.warn("设备停机排程日期回填条数异常，不阻断排程, 计划ID: {}, 排程日期: {}, 更新条数: {}",
                         entry.getKey(), entry.getValue(), affectedRows);
@@ -102,6 +99,20 @@ public class LhDeviceStopPlanScheduleService {
             updatedCount += affectedRows;
         }
         return updatedCount;
+    }
+
+    /**
+     * 按来源计划主键回填排程日期，保留设备停机计划的更新人和更新时间。
+     *
+     * @param planId 来源设备停机计划主键
+     * @param scheduleDate 本次应回填的排程日期
+     * @return 实际更新条数
+     */
+    private int updateScheduleDate(Long planId, Date scheduleDate) {
+        // 空实体跳过审计字段自动填充，排程只写自己的日期字段。
+        return mdmDevicePlanShutMapper.update(null, new LambdaUpdateWrapper<MdmDevicePlanShut>()
+                .eq(MdmDevicePlanShut::getId, planId)
+                .set(MdmDevicePlanShut::getScheduleDate, scheduleDate));
     }
 
     /**
@@ -422,11 +433,7 @@ public class LhDeviceStopPlanScheduleService {
         for (CleaningScheduleDateFillItem fillItem : dedupMap.values()) {
             // 设备停机计划排程日期只保留业务自然日，所有清洗处置场景统一归零时分秒。
             Date scheduleDate = LhScheduleTimeUtil.clearTime(fillItem.getScheduleDate());
-            // 仅按主键更新 SCHEDULE_DATE，MyBatis-Plus updateById 默认不覆盖 null 字段
-            MdmDevicePlanShut updateEntity = new MdmDevicePlanShut();
-            updateEntity.setId(fillItem.getPlanId());
-            updateEntity.setScheduleDate(scheduleDate);
-            mdmDevicePlanShutMapper.updateById(updateEntity);
+            this.updateScheduleDate(fillItem.getPlanId(), scheduleDate);
             updatedCount++;
             log.info("清洗排程日期回填, 设备停机计划ID: {}, 机台: {}, 清洗类型: {}, 回填日期: {}, 原因: {}",
                     fillItem.getPlanId(), fillItem.getMachineCode(), fillItem.getCleanType(),
